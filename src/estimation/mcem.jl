@@ -358,8 +358,9 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior` and `:deferred`.
 - `laplace_finish::Bool = false`: `true` ends with a [`Laplace`](@ref) fit from the MCEM estimate and keeps its
   estimate if the likelihood sampled at both is not lower; see [`SAEM`](@ref).
-- `refinements`: symbols of the parts `:nested_sums`, `:mixtures` (start values only), `:small_units` (lower bound of
-  the SDs only), `:curvature_guard`, `:curvature` and `:step_limit`, all on by default; see [`SAEM`](@ref).
+- `refinements`: symbols of the parts `:nested_sums` and `:mixtures` (start values only), on by default, and
+  `:small_units` (lower bound of the SDs only), `:curvature_guard`, `:curvature` and `:step_limit`, off by default;
+  see [`SAEM`](@ref).
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     optimizer::O
@@ -431,7 +432,7 @@ function MCEM(;
         louis::Union{Bool, Symbol} = :deferred,
         louis_draws::Int = _LOUIS_DRAWS,
         laplace_finish::Bool = false,
-        refinements = _EM_REFINEMENTS_ON
+        refinements = _MCEM_REFINEMENTS_ON
     )
     refinements = _em_refinements("MCEM", refinements)
     louis = _louis_mode("MCEM", louis, louis_draws)

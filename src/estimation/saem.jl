@@ -956,7 +956,8 @@ struct SAEM{O, K, A, SO, L, U} <: FittingMethod
 end
 
 const _EM_REFINEMENTS = (:nested_sums, :mixtures, :small_units, :curvature_guard, :curvature, :step_limit)
-const _EM_REFINEMENTS_ON = _EM_REFINEMENTS    # the default of SAEM and MCEM
+const _EM_REFINEMENTS_ON = _EM_REFINEMENTS    # the default of SAEM
+const _MCEM_REFINEMENTS_ON = (:nested_sums, :mixtures)    # the others gained no good fits with MCEM (#753)
 _em_names(x) = x isa Union{Symbol, AbstractString} ? [Symbol(x)] : Symbol[Symbol(s) for s in x]
 _em_has(x, name::Symbol) = name in _em_names(x)
 function _em_refinements(label, x)
