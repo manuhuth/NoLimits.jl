@@ -337,6 +337,20 @@ let
             dm, NoLimits.MLE(optim_kwargs = (; iterations = 2)); constants = (σ = 0.2,)
         )
         @test NoLimits.get_params(res; scale = :untransformed).σ == 0.2
+        # the estimate of such a fit is a valid start for the next one
+        θ = NoLimits.get_params(res; scale = :untransformed)
+        m = NoLimits.MLE(optim_kwargs = (; iterations = 2))
+        @test fit_model(dm, m; constants = (σ = 0.2,), theta_0_untransformed = θ) isa FitResult
+    end
+
+    # an estimate at a bound can lie beyond it by rounding, and is a start inside of the box
+    @testset "start beyond a bound by rounding" begin
+        m = NoLimits.MLE(optim_kwargs = (; iterations = 2))
+        logs, res = Test.collect_test_logs() do
+            fit_model(dm, m; theta_0_untransformed = (; a = 0.1, σ = prevfloat(0.3)))
+        end
+        @test res isa FitResult
+        @test !any(l -> occursin("outside the bounds", string(l.message)), logs)
     end
 end
 
