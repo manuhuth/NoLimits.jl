@@ -1989,7 +1989,7 @@ end
     @test abs(gσ(dmr)) < 1.0e-6
     @test abs(gσ(dm0)) > 1.0e-3
     llc0 = NoLimits.build_ll_cache(dm0; serialization = ser, force_saveat = true)
-    saem = NoLimits.SAEM(; louis_draws = 50, maxiters = 3, q_store_max = 2)
+    saem = NoLimits.SAEM(; louis_draws = 50, maxiters = 3, q_store_max = 2, laplace_finish = false)   # weights switch the finish off
     fit_s(d) = fit_model(d, saem; serialization = ser, rng = Random.Xoshiro(2), store_eb_modes = false)
     @test collect(NoLimits.get_params(fit_s(dm1); scale = :transformed)) ==
         collect(NoLimits.get_params(fit_s(dm0); scale = :transformed))

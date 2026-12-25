@@ -9,7 +9,7 @@ using Random
 # ---------------------------------------------------------------------------
 
 """
-    SaemixMH(; n_kern1=2, n_kern2=2, n_kern3=2,
+    SaemixMH(; n_kern1=2, n_kern2=2, n_kern3=2, n_learned=0,
                proba_mcmc=0.4, stepsize_rw=0.4, rw_init=0.5,
                cold_start_sweeps=50, target_accept=nothing, adapt_rate=nothing)
 
@@ -38,6 +38,10 @@ saemix: kernel 1 also proposes all of them at once from their priors, and the bl
 kernel 3 run across them. Kernel 2 moves one coordinate at a time. Simplex-valued random
 effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
 
+Random effects of two grouping levels that enter the model only as a sum (`η_site + η_id`) are also
+moved against each other: each sweep ends with one exact draw of the shift between them, which
+leaves the likelihood unchanged and needs no evaluation of it.
+
 Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
 **not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
 eliminating interpreter and compilation overhead.
@@ -49,7 +53,13 @@ eliminating interpreter and compilation overhead.
 - `n_kern3::Int = 2`: block RW steps per sweep, matching saemix default.
   With all three counts 0 the chains never move (a warning is emitted), so SAEM/MCEM
   estimates stay at the initial random effects.
-- `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
+- `n_learned::Int = 0`: steps per sweep that propose all random effects of the same individuals at once
+  from a normal distribution learned from the past draws of the chain. From iteration 50 they replace
+  kernel 3, unless fewer than one in five is accepted. Learning ends at iteration 306, so that the later
+  draws come from fixed proposals. At most 20 random effects per vector; other models keep kernel 3.
+  The default sampler of [`SAEM`](@ref) uses 4.
+- `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target. A lower value gives longer steps: use 0.1 when
+  the likelihood jumps in a random effect, as with a random lag time before a bolus dose.
 - `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the
   proposal scales; `0` turns the adaptation off. saemix keeps one scale per random effect,
   adapted with a constant gain to the acceptance rate over all subjects. Here every level
@@ -88,6 +98,7 @@ struct SaemixMH
     stepsize_rw::Float64
     rw_init::Float64
     cold_start_sweeps::Int
+    n_learned::Int
 end
 
 function SaemixMH(;
@@ -98,6 +109,7 @@ function SaemixMH(;
         stepsize_rw::Real = 0.4,
         rw_init::Real = 0.5,
         cold_start_sweeps::Int = 50,
+        n_learned::Int = 0,
         target_accept = nothing,
         adapt_rate = nothing
     )
@@ -106,6 +118,7 @@ function SaemixMH(;
     rw_init = Float64(rw_init)
     min(n_kern1, n_kern2, n_kern3) >= 0 ||
         throw(ArgumentError("SaemixMH: n_kern1, n_kern2, n_kern3 must be >= 0."))
+    n_learned >= 0 || throw(ArgumentError("SaemixMH: n_learned must be >= 0, got $n_learned."))
     n_kern1 + n_kern2 + n_kern3 == 0 &&
         @warn "SaemixMH: n_kern1 = n_kern2 = n_kern3 = 0, so the chains never move and SAEM/MCEM estimates are biased."
     0 < p_mcmc <= 1 || throw(ArgumentError("SaemixMH: proba_mcmc must be in (0, 1], got $p_mcmc."))
@@ -113,7 +126,7 @@ function SaemixMH(;
     rw_init > 0 || throw(ArgumentError("SaemixMH: rw_init must be > 0, got $rw_init."))
     cold_start_sweeps >= 0 ||
         throw(ArgumentError("SaemixMH: cold_start_sweeps must be >= 0, got $cold_start_sweeps."))
-    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init, cold_start_sweeps)
+    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init, cold_start_sweeps, n_learned)
 end
 
 # ---------------------------------------------------------------------------
@@ -148,6 +161,39 @@ struct _SaemixMHBlock
     plp::Vector{Float64}              # prior log-pdf per level at the proposal
 end
 
+# Independence proposals from the running mean and covariance of the chain's own draws, on the
+# scale of the normal. `μ0`, `Ω0`: running mean of the prior moments in force; the proposal keeps
+# the likelihood part and takes the prior part from the current θ.
+mutable struct _SaemixMHLearned
+    blk::_SaemixMHBlock
+    t::Int
+    m::Vector{Float64}
+    S::Matrix{Float64}
+    μ0::Vector{Float64}
+    Ω0::Matrix{Float64}
+    tP::Int                           # `t` at which P and h were computed
+    P::Matrix{Float64}                # likelihood part of the learned precision ...
+    h::Vector{Float64}                # ... and of precision times mean
+    rate::Float64                     # running acceptance rate while learning
+    # workspace: prior at the current θ with its factor; factor and centre of the proposal; draws
+    μ::Vector{Float64}
+    Ω::Matrix{Float64}
+    L0::Matrix{Float64}
+    K::Matrix{Float64}
+    c::Vector{Float64}
+    z::Vector{Float64}
+    x::Vector{Float64}
+    w::Vector{Float64}
+end
+
+# Levels of normal random effects of two grouping columns that enter the model only as sums: adding
+# `sign * d[sum]` to every listed coordinate leaves each likelihood unchanged.
+struct _SaemixMHShift
+    levels::Vector{Int}                             # indices into `levels`
+    terms::Vector{Vector{Tuple{Int, Int, Int}}}     # per level: (coordinate, sum, sign +1 or -1)
+    n_sums::Int
+end
+
 mutable struct _SaemixMHState
     b::Vector{Float64}         # current flat b (all free RE levels)
     b_prop::Vector{Float64}         # preallocated proposal buffer (same length as b)
@@ -159,6 +205,7 @@ mutable struct _SaemixMHState
     ll_scratch::Vector{Float64}     # per-proposal lls for multi-individual levels
     blocks::Vector{_SaemixMHBlock}  # levels moved jointly (two or more per block)
     in_block::Vector{Bool}          # per level: member of a block
+    shifts::Vector{_SaemixMHShift}  # levels shifted against each other
     n_accept::Int
     n_total::Int
     # (θ, b, data model) of the last `_saemixmh_sync_ll!`: the next E-step takes `indiv_ll`
@@ -166,6 +213,7 @@ mutable struct _SaemixMHState
     ll_θ::Vector{Float64}
     ll_b::Vector{Float64}
     ll_dm::UInt
+    learned::Vector{_SaemixMHLearned}
 end
 
 # True when a sampler chain state certifies that its current sample has a finite
@@ -412,6 +460,100 @@ function _saemixmh_build_blocks(levels::Vector{_SaemixMHLevel}, domega2)
     end
 end
 
+# number of `+` calls that have both random-effect terms as direct arguments
+function _cs_count_term_pairs(ex, r1::Symbol, k1::Int, r2::Symbol, k2::Int)
+    ex isa Expr || return 0
+    args = ex.head === :call ? ex.args[2:end] : ex.args
+    hit = ex.head === :call && ex.args[1] === :+ && count(a -> _cs_is_term(a, r1, k1), args) == 1 &&
+        count(a -> _cs_is_term(a, r2, k2), args) == 1
+    return hit + sum((_cs_count_term_pairs(a, r1, k1, r2, k2) for a in args); init = 0)
+end
+
+# Sums (r1, k1, r2, k2) of two normal random-effect terms of different grouping columns (component k,
+# 0 for a scalar effect) whose every use in the model is as two direct arguments of one `+`.
+function _saemixmh_sum_pairs(dm::DataModel, re_names::Vector{Symbol})
+    model = get_model(dm)
+    types, cols = get_re_types(get_random(model)), get_re_groups(get_random(model))
+    pairs = Tuple{Symbol, Int, Symbol, Int}[]
+    length(unique(getproperty(cols, re) for re in re_names)) > 1 || return pairs
+    lines = Any[]
+    append!(lines, get_formulas_ir(get_formulas(model)).lines)
+    excluded = Set{Symbol}()
+    de = model.de
+    if de !== nothing
+        de.prede !== nothing && append!(lines, de.prede.meta.lines)
+        de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
+        de.initial !== nothing && union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
+    end
+    lines = map(_cs_normal_form, lines)
+    count_all(f) = sum((f(l) for l in lines); init = 0)
+    n_term(re, k) = count_all(l -> _cs_count_term(l, re, k))
+    dims = get_laplace_cache(get_re_group_info(dm)).dims
+    terms = Tuple{Symbol, Int}[]
+    for (ri, re) in enumerate(re_names)
+        type = get(types, re, :Unknown)
+        re in excluded && continue
+        if type === :Normal
+            push!(terms, (re, 0))
+        elseif type === :MvNormal && count_all(l -> _cs_count_sym(l, re)) == sum(k -> n_term(re, k), 1:dims[ri])
+            append!(terms, [(re, k) for k in 1:dims[ri]])
+        end
+    end
+    for (j, (r2, k2)) in enumerate(terms), (r1, k1) in terms[1:(j - 1)]
+        getproperty(cols, r1) === getproperty(cols, r2) && continue
+        n = count_all(l -> _cs_count_term_pairs(l, r1, k1, r2, k2))
+        n >= 1 && n == n_term(r1, k1) == n_term(r2, k2) && push!(pairs, (r1, k1, r2, k2))
+    end
+    return pairs
+end
+
+# One shift per connected set of levels of two grouping columns: a site and its patients, or all persons
+# and all items of a crossed design. Sums with a level held constant in the set are left out.
+function _saemixmh_build_shifts(
+        dm::DataModel, batch_info::REBatchInfo, levels::Vector{_SaemixMHLevel}, re_names::Vector{Symbol}
+    )
+    shifts = _SaemixMHShift[]
+    ids = get_ind_level_ids(get_laplace_cache(get_re_group_info(dm)))
+    cols = get_re_groups(get_random(get_model(dm)))
+    inds = get_inds(batch_info)
+    pairs = _saemixmh_sum_pairs(dm, re_names)
+    colset(p) = Set((getproperty(cols, p[1]), getproperty(cols, p[3])))
+    for cs in unique(map(colset, pairs))
+        sums = filter(p -> colset(p) == cs, pairs)
+        members = findall(lv -> any(p -> re_names[lv.ri] in (p[1], p[3]), sums), levels)
+        parent = collect(eachindex(inds))
+        root(p) = (
+            while parent[p] != p
+                p = parent[p]
+            end; p
+        )
+        n_free = zeros(Int, length(inds), length(re_names))
+        for k in members, q in levels[k].group_pos
+            parent[root(q)] = root(first(levels[k].group_pos))
+            n_free[q, levels[k].ri] += 1
+        end
+        roots = map(root, eachindex(inds))
+        for s in unique(roots)
+            isfree(re) = (r = findfirst(==(re), re_names); all(p -> roots[p] != s || n_free[p, r] == length(unique(ids[inds[p]][r])), eachindex(inds)))
+            use = filter(p -> isfree(p[1]) && isfree(p[3]), sums)
+            isempty(use) && continue
+            sh = _SaemixMHShift(Int[], Vector{Tuple{Int, Int, Int}}[], length(use))
+            for k in members
+                roots[first(levels[k].group_pos)] == s || continue
+                re = re_names[levels[k].ri]
+                terms = Tuple{Int, Int, Int}[]
+                for (j, (r1, k1, r2, k2)) in enumerate(use)
+                    re === r1 && push!(terms, (max(k1, 1), j, 1))
+                    re === r2 && push!(terms, (max(k2, 1), j, -1))
+                end
+                isempty(terms) || (push!(sh.levels, k); push!(sh.terms, terms))
+            end
+            push!(shifts, sh)
+        end
+    end
+    return shifts
+end
+
 function _saemixmh_init_state(
         dm::DataModel,
         batch_info::REBatchInfo,
@@ -421,7 +563,7 @@ function _saemixmh_init_state(
         rng::AbstractRNG,
         re_names::Vector{Symbol},
         rw_init::Float64;
-        b0 = nothing
+        b0 = nothing, learned::Bool = false
     )
     nb = get_n_b(batch_info)
     n_inds = length(get_inds(batch_info))
@@ -446,7 +588,8 @@ function _saemixmh_init_state(
     return _SaemixMHState(
         b, similar(b), indiv_ll, level_plp, levels,
         domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group),
-        blocks, in_block, 0, 0, Float64[], Float64[], UInt(0)
+        blocks, in_block, _saemixmh_build_shifts(dm, batch_info, levels, re_names),
+        0, 0, Float64[], Float64[], UInt(0), learned ? _saemixmh_build_learned(levels) : _SaemixMHLearned[]
     )
 end
 
@@ -954,7 +1097,311 @@ function _saemixmh_kern3_block!(
     return
 end
 
-# One sweep: kernels 1, 2 and 3 in turn.
+# ---------------------------------------------------------------------------
+# Independence proposals learned from the chain
+# ---------------------------------------------------------------------------
+
+const _SAEMIXMH_LEARN_FROM = 7      # first iteration after the burn-in of SAEM
+const _SAEMIXMH_LEARN_USE = 50      # kernel 3 runs until here
+const _SAEMIXMH_LEARN_UNTIL = 306   # shortcut: fixed to the default schedule of SAEM (maxiters = 600)
+const _SAEMIXMH_LEARN_MAX_DIM = 20
+const _SAEMIXMH_LEARN_MIN_ACCEPT = 0.2    # below, kernel 3 stays (network weights)
+
+# Plain loops for the small matrices of one block: BLAS calls from many threads wait for each other.
+# Lower Cholesky factor in place; false when A is not positive definite.
+function _small_chol!(A::Matrix{Float64})
+    n = size(A, 1)
+    @inbounds for j in 1:n
+        s = A[j, j]
+        for k in 1:(j - 1)
+            s -= A[j, k]^2
+        end
+        (s > 0 && isfinite(s)) || return false
+        A[j, j] = d = sqrt(s)
+        for i in (j + 1):n
+            t = A[i, j]
+            for k in 1:(j - 1)
+                t -= A[i, k] * A[j, k]
+            end
+            A[i, j] = t / d
+        end
+    end
+    return true
+end
+function _small_fsub!(L::Matrix{Float64}, x::AbstractVector{Float64})    # x <- L \ x
+    n = size(L, 1)
+    @inbounds for i in 1:n
+        s = x[i]
+        for k in 1:(i - 1)
+            s -= L[i, k] * x[k]
+        end
+        x[i] = s / L[i, i]
+    end
+    return x
+end
+function _small_bsub!(L::Matrix{Float64}, x::AbstractVector{Float64})    # x <- L' \ x
+    n = size(L, 1)
+    @inbounds for i in n:-1:1
+        s = x[i]
+        for k in (i + 1):n
+            s -= L[k, i] * x[k]
+        end
+        x[i] = s / L[i, i]
+    end
+    return x
+end
+# |L \ (x - c)|^2 and |L' (x - c)|^2, `w` is workspace
+function _small_quad_inv(L::Matrix{Float64}, x, c, w)
+    @inbounds for i in eachindex(w)
+        w[i] = x[i] - c[i]
+    end
+    return sum(abs2, _small_fsub!(L, w))
+end
+function _small_quad(L::Matrix{Float64}, x, c)
+    n = size(L, 1); q = 0.0
+    @inbounds for j in 1:n
+        s = 0.0
+        for i in j:n
+            s += L[i, j] * (x[i] - c[i])
+        end
+        q += s^2
+    end
+    return q
+end
+_small_logdet(L::Matrix{Float64}) = sum(i -> log(L[i, i]), axes(L, 1))
+
+# Vectors of normal-type random effects (two or more entries): all effects of the batch when one of them
+# is common to all its individuals (one individual, or a nested design) and they are few, else those that
+# belong to the same individuals. The first level of a block has all individuals of the block.
+function _saemixmh_build_learned(levels::Vector{_SaemixMHLevel})
+    ok(lv) = lv.re_type in (:Normal, :LogNormal, :MvNormal, :MvLogNormal)
+    groups = Vector{Int}[]
+    if all(ok, levels) && sum(lv -> lv.dim, levels; init = 0) <= _SAEMIXMH_LEARN_MAX_DIM
+        n = length(union(Int[], (lv.group_pos for lv in levels)...))
+        top = findfirst(lv -> length(lv.group_pos) == n, levels)
+        top === nothing || push!(groups, vcat(top, setdiff(eachindex(levels), top)))
+    end
+    if isempty(groups)
+        same = Dict{Vector{Int}, Vector{Int}}()
+        for (k, lv) in enumerate(levels)
+            ok(lv) && push!(get!(same, lv.group_pos, Int[]), k)
+        end
+        append!(groups, sort!(collect(values(same))))
+    end
+    out = _SaemixMHLearned[]
+    for g in groups
+        coords = [(k, d) for k in g for d in 1:(levels[k].dim)]
+        D = length(coords)
+        1 < D <= _SAEMIXMH_LEARN_MAX_DIM || continue
+        blk = _SaemixMHBlock(g, coords, zeros(D, 0), zeros(Int, D, 0), zeros(length(g)))
+        v() = zeros(D)
+        M() = zeros(D, D)
+        push!(out, _SaemixMHLearned(blk, 0, v(), M(), v(), M(), 0, M(), v(), 0.5, v(), M(), M(), M(), v(), v(), v(), v()))
+    end
+    return out
+end
+
+_saemixmh_islog(lv::_SaemixMHLevel) = lv.re_type === :LogNormal || lv.re_type === :MvLogNormal
+
+# Prior mean and covariance of a block on the scale of the normal.
+function _saemixmh_prior_moments!(μ, Ω, blk::_SaemixMHBlock, levels, dists)
+    fill!(Ω, 0.0)
+    o = 0
+    for (j, k) in enumerate(blk.levels)
+        lv, dist = levels[k], dists[j]
+        if lv.is_scalar
+            μ[o + 1] = lv.re_type === :LogNormal ? dist.μ : mean(dist)
+            Ω[o + 1, o + 1] = lv.re_type === :LogNormal ? dist.σ^2 : var(dist)
+        else
+            r = (o + 1):(o + lv.dim)
+            nd = lv.re_type === :MvLogNormal ? dist.normal : dist
+            μ[r] .= mean(nd)
+            Ω[r, r] .= cov(nd)
+        end
+        o += lv.dim
+    end
+    return nothing
+end
+
+function _saemixmh_learn!(l::_SaemixMHLearned)
+    l.t += 1
+    g = 2 / (l.t + 1)
+    w = l.w
+    D = length(w)
+    @inbounds for i in 1:D
+        w[i] = l.z[i] - l.m[i]
+        l.m[i] += g * w[i]
+        l.μ0[i] += g * (l.μ[i] - l.μ0[i])
+    end
+    @inbounds for j in 1:D, i in 1:D
+        l.S[i, j] = (1 - g) * (l.S[i, j] + g * w[i] * w[j])
+        l.Ω0[i, j] += g * (l.Ω[i, j] - l.Ω0[i, j])
+    end
+    return nothing
+end
+
+# Likelihood part of the learned moments: their precision minus that of the prior in force while
+# they were learned. Renewed when the chain has 10 % more draws, fixed once learning ends.
+function _saemixmh_learned_refresh!(l::_SaemixMHLearned)
+    l.tP > 0 && l.t - l.tP <= l.t ÷ 10 && return true
+    D = length(l.m)
+    F0 = cholesky(Symmetric(l.Ω0); check = false)
+    FS = cholesky(Symmetric(l.S + Diagonal(diag(l.Ω0)) * (0.05 * (D + 2) / (l.t + D + 2))); check = false)
+    issuccess(F0) && issuccess(FS) || return false
+    R = Matrix(F0.L)
+    # in units of the prior; negative directions carry no information
+    e = eigen(Symmetric(R' * (FS \ R) - I))
+    keep = e.values .> 1.0e-8
+    W = R' \ e.vectors[:, keep]
+    l.P .= W * Diagonal(e.values[keep]) * W'
+    l.h .= W * (e.vectors[:, keep]' * (R' * (FS \ l.m) - F0.L \ l.μ0))
+    l.tP = l.t
+    return true
+end
+
+# Centre `c` and lower factor `K` of the precision of the proposal at the prior moments in force.
+function _saemixmh_learned_proposal!(l::_SaemixMHLearned)
+    _saemixmh_learned_refresh!(l) || return false
+    D = length(l.m)
+    fill!(l.K, 0.0)
+    @inbounds for j in 1:D          # inverse of the prior covariance, column by column
+        c = view(l.K, :, j)
+        c[j] = 1.0
+        _small_bsub!(l.L0, _small_fsub!(l.L0, c))
+    end
+    @inbounds for i in 1:D
+        s = l.h[i]
+        for j in 1:D
+            s += l.K[i, j] * l.μ[j]
+        end
+        l.c[i] = s
+    end
+    l.K .+= l.P
+    _small_chol!(l.K) || return false
+    _small_bsub!(l.K, _small_fsub!(l.K, l.c))
+    return true
+end
+
+# Independence proposals 0.9 N(c, 1.44 inv(K K')) + 0.1 prior for every learned block. True when every
+# random effect of the batch is in a block that had them and accepts them often enough.
+function _saemixmh_kern_learned!(
+        state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
+        const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
+        re_names::Vector{Symbol}, n_steps::Int, outer_iter::Int, anneal_sds::NamedTuple;
+        xtab = nothing
+    )
+    b, b_prop = state.b, state.b_prop
+    all_used = sum(l -> length(l.blk.levels), state.learned; init = 0) == length(state.levels)
+    for l in state.learned
+        blk = l.blk
+        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds; xtab)
+        _saemixmh_prior_moments!(l.μ, l.Ω, blk, state.levels, dists)
+        copyto!(l.L0, l.Ω)
+        if !_small_chol!(l.L0)
+            all_used = false
+            continue
+        end
+        entry(k, d) = state.levels[k].range[d]
+        z, x = l.z, l.x
+        for (i, (k, d)) in enumerate(blk.coords)
+            z[i] = _saemixmh_islog(state.levels[k]) ? log(b[entry(k, d)]) : b[entry(k, d)]
+        end
+        if outer_iter > _SAEMIXMH_LEARN_USE && l.t > 0 && _saemixmh_learned_proposal!(l)
+            # log densities up to the same constant
+            ld0, ld1 = _small_logdet(l.L0), _small_logdet(l.K) - length(z) * log(1.2)
+            lprior(x) = -0.5 * _small_quad_inv(l.L0, x, l.μ, l.w) - ld0
+            function lq(x, lp)
+                a = log(0.9) - 0.5 * _small_quad(l.K, x, l.c) / 1.44 + ld1
+                p = log(0.1) + lp
+                return max(a, p) + log1p(exp(-abs(a - p)))
+            end
+            lp = lprior(z)
+            n_acc = 0
+            for _ in 1:n_steps
+                from_prior = rand(rng) < 0.1
+                randn!(rng, x)
+                if from_prior
+                    for i in length(x):-1:1
+                        x[i] = l.μ[i] + sum(k -> l.L0[i, k] * x[k], 1:i)
+                    end
+                else
+                    _small_bsub!(l.K, x)
+                    x .= l.c .+ 1.2 .* x
+                end
+                copyto!(b_prop, b)
+                for (i, (k, d)) in enumerate(blk.coords)
+                    b_prop[entry(k, d)] = _saemixmh_islog(state.levels[k]) ? exp(x[i]) : x[i]
+                end
+                for (j, k) in enumerate(blk.levels)
+                    lv = state.levels[k]
+                    blk.plp[j] = lv.is_scalar ? logpdf(dists[j], b_prop[first(lv.range)]) :
+                        logpdf(dists[j], view(b_prop, lv.range))
+                end
+                lp_x = lprior(x)
+                Δ = (lp_x - lq(x, lp_x)) - (lp - lq(z, lp))
+                if _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, Δ; xtab)
+                    copyto!(z, x)
+                    lp = lp_x
+                    n_acc += 1
+                end
+            end
+            outer_iter <= _SAEMIXMH_LEARN_UNTIL && (l.rate += 0.1 * (n_acc / n_steps - l.rate))
+            all_used &= l.rate >= _SAEMIXMH_LEARN_MIN_ACCEPT
+        else
+            all_used = false
+        end
+        _SAEMIXMH_LEARN_FROM <= outer_iter <= _SAEMIXMH_LEARN_UNTIL && _saemixmh_learn!(l)
+    end
+    return all_used
+end
+
+# Shift of two grouping levels against each other, drawn from its exact conditional: with the sums fixed the
+# density of d is the product of the normal priors at b_k + S_k d (S_k: the signs in `terms`), so d is normal
+# with precision P = Σ S_k' Λ_k S_k and mean P \ Σ S_k' Λ_k (μ_k - b_k). No likelihood call, always accepted.
+function _saemixmh_shift!(
+        state::_SaemixMHState, dm::DataModel, θ_re::ComponentArray, cache::_LLCache,
+        rng::AbstractRNG, re_names::Vector{Symbol}, anneal_sds::NamedTuple; xtab = nothing
+    )
+    isempty(state.shifts) && return
+    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
+    function prior(k)
+        lv = state.levels[k]
+        re = re_names[lv.ri]
+        const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
+        dist = getproperty(dists_builder(θ_re, const_cov, _tab_mf(cache.model_funs, xtab, lv.rep_ind), cache.helpers), re)
+        return haskey(anneal_sds, re) ? _saem_apply_anneal_dist(dist, getfield(anneal_sds, re)) : dist
+    end
+    for sh in state.shifts
+        P, h = zeros(sh.n_sums, sh.n_sums), zeros(sh.n_sums)
+        dists = map(prior, sh.levels)
+        for (k, terms, dist) in zip(sh.levels, sh.terms, dists)
+            b = view(state.b, state.levels[k].range)
+            Λ = dist isa Normal ? 1 / var(dist) : invcov(dist)
+            r = dist isa Normal ? Λ * (mean(dist) - b[1]) : Λ * (mean(dist) .- b)
+            for (c, j, s) in terms
+                h[j] += s * r[c]
+                for (c2, j2, s2) in terms
+                    P[j, j2] += s * s2 * Λ[c, c2]
+                end
+            end
+        end
+        C = cholesky!(Symmetric(P); check = false)
+        issuccess(C) || continue
+        d = C \ h + C.U \ randn(rng, sh.n_sums)
+        all(isfinite, d) || continue
+        for (k, terms, dist) in zip(sh.levels, sh.terms, dists)
+            lv = state.levels[k]
+            b = view(state.b, lv.range)
+            for (c, j, s) in terms
+                b[c] += s * d[j]
+            end
+            state.level_plp[k] = logpdf(dist, lv.is_scalar ? b[1] : b)
+        end
+    end
+    return
+end
+
+# One sweep: kernels 1, 2 and 3 (or the learned proposals) in turn, then the shift between levels.
 function _saemixmh_sweep!(
         state, dm::DataModel, info::REBatchInfo, θ_re, const_cache::REConstantsCache,
         cache::_LLCache, rng::AbstractRNG, re_names::Vector{Symbol}, sampler::SaemixMH,
@@ -973,16 +1420,24 @@ function _saemixmh_sweep!(
         sampler.n_kern2, sampler.proba_mcmc, sampler.stepsize_rw,
         anneal_sds; xtab
     )
-    _saemixmh_kern3!(
+    # kernel 3 stays until every random effect has learned proposals
+    learned = sampler.n_learned > 0 && _saemixmh_kern_learned!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
-        sampler.n_kern3, outer_iter, sampler.proba_mcmc,
-        sampler.stepsize_rw, anneal_sds; xtab
+        sampler.n_learned, outer_iter, anneal_sds; xtab
     )
-    _saemixmh_kern3_block!(
-        state, dm, info, θ_re, const_cache, cache, rng, re_names,
-        sampler.n_kern3, outer_iter, sampler.proba_mcmc,
-        sampler.stepsize_rw, anneal_sds; xtab
-    )
+    if !learned
+        _saemixmh_kern3!(
+            state, dm, info, θ_re, const_cache, cache, rng, re_names,
+            sampler.n_kern3, outer_iter, sampler.proba_mcmc,
+            sampler.stepsize_rw, anneal_sds; xtab
+        )
+        _saemixmh_kern3_block!(
+            state, dm, info, θ_re, const_cache, cache, rng, re_names,
+            sampler.n_kern3, outer_iter, sampler.proba_mcmc,
+            sampler.stepsize_rw, anneal_sds; xtab
+        )
+    end
+    _saemixmh_shift!(state, dm, θ_re, cache, rng, re_names, anneal_sds; xtab)
     return nothing
 end
 
@@ -1025,7 +1480,8 @@ function _mcem_sample_batch(
         # A flat b (the `re_0` seed of `fit_model`) is the chain's start; else a prior draw.
         _saemixmh_init_state(
             dm, info, θ, const_cache, cache, rng, re_names, sampler.rw_init;
-            b0 = last_params isa AbstractVector{<:Real} ? last_params : nothing
+            b0 = last_params isa AbstractVector{<:Real} ? last_params : nothing,
+            learned = sampler.n_learned > 0
         )
     end
 

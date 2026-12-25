@@ -99,14 +99,14 @@ using LineSearches
 method = NoLimits.SAEM(;
     # M-step optimizer
     optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
-    optim_kwargs=(; iterations=4, g_abstol=1e-4, f_reltol=1e-6),
+    optim_kwargs=(; iterations=4, g_abstol=1e-4, f_reltol=0.0, f_abstol=1e-3),
     adtype=Optimization.AutoForwardDiff(),
 
     # E-step sampler
-    sampler=SaemixMH(),
+    sampler=SaemixMH(n_learned=4),
     turing_kwargs=NamedTuple(),
     warm_start=true,
-    mcmc_steps=nothing,   # SaemixMH: max(1, cld(n_b, 3)) sweeps; 80 otherwise
+    mcmc_steps=nothing,   # resolved at fit time, see below
 
     # SA schedule
     sa_schedule=:robbins_monro,
@@ -135,8 +135,8 @@ method = NoLimits.SAEM(;
     var_lb_value=1e-5,
 
     # Convergence and stopping
-    rtol_theta=1e-3,
-    atol_theta=1e-4,
+    rtol_theta=0.0,
+    atol_theta=5e-3,
     rtol_Q=1e-3,
     atol_Q=1e-4,
     consecutive_params=4,
@@ -208,6 +208,9 @@ method = NoLimits.SAEM(;
     # Observed information for Wald UQ (Louis' identity)
     louis=:deferred,
     louis_draws=500,
+
+    # Final Laplace fit
+    laplace_finish=true,
 )
 ```
 
@@ -229,6 +232,7 @@ The constructor arguments are organized into the following functional groups.
 | Built-in statistics hooks | `builtin_stats`, `builtin_mean`, `resid_var_param`, `re_cov_params`, `re_mean_params` | Automatic closed-form parameter updates for supported distribution structures. |
 | M-step variant | `mstep_sa_on_params` | Use current-iteration samples (not ring buffer) with Robbins-Monro parameter update (default). |
 | E-step retry | `max_estep_retries`, `retry_mcmc_steps` | Re-sample batches that yield a non-finite objective when `mstep_sa_on_params=true`. |
+| Laplace finish | `laplace_finish` | Final Laplace fit from the SAEM estimate, kept if its sampled likelihood is not lower (see [Laplace Finish](#Laplace-Finish)). |
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
 | RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd`, `anneal_iters` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd` over iterations `1:anneal_iters`. `:exponential` and `:linear` reach it, collapsing those effects to fixed; `:gamma` ends at about 4% of the initial SD with the defaults. The stopping test uses only later iterations. |
@@ -246,12 +250,12 @@ These arguments configure the MCMC sampling of random effects at each SAEM itera
 
 - `sampler`
   - Sampler used for the random-effect E-step.
-  - Default: `SaemixMH()`. See [Samplers](#samplers) for all available options.
+  - Default: `SaemixMH(n_learned = 4)`. See [Samplers](#samplers) for all available options.
 - `turing_kwargs`
   - Additional keyword arguments passed to Turing sampling calls. `SaemixMH` and `AdaptiveNoLimitsMH` read only `n_samples`, the number of sweeps or steps per E-step. `n_samples` is set by `mcmc_steps`, so a value given here is overridden.
 - `mcmc_steps`
   - Number of MCMC samples drawn per iteration.
-  - Default: `nothing`. For `SaemixMH` (the default sampler) this resolves at fit time to `max(1, cld(n_b, 3))` sweeps, where `n_b` is the number of random-effect dimensions of the largest batch (one sweep per three dimensions, so batches with at most three dimensions use one sweep). For any other sampler it resolves to `80`.
+  - Default: `nothing`. For `SaemixMH` (the default sampler) this resolves at fit time to one sweep if learned proposals cover all random effects, and else to `max(1, cld(n_b, 3))` sweeps, where `n_b` is the number of random-effect dimensions of the largest batch (one sweep per three dimensions, so batches with at most three dimensions use one sweep). When all individuals share all levels of a second grouping column (crossed random effects) and normal effects of both columns enter as a sum, only the dimensions that belong to the same individuals count in `n_b`. For any other sampler it resolves to `80`.
   - Must be at least `1`.
 - `warm_start`
   - When `true`, reuses latent-state sampler state between iterations where available.
@@ -265,7 +269,7 @@ When the M-step is performed numerically (i.e., no closed-form update is provide
 
 - `optim_kwargs`
   - Keyword arguments forwarded to `Optimization.solve`.
-  - Default: `(; iterations=4, g_abstol=1e-4, f_reltol=1e-6)`. The inner LBFGS is capped at 4 iterations per SAEM step; the outer SA loop provides the global convergence trajectory.
+  - Default: `(; iterations=4, g_abstol=1e-4, f_reltol=0.0, f_abstol=1e-3)`. The inner LBFGS is capped at 4 iterations per SAEM step; the outer SA loop provides the global convergence trajectory. `f_abstol` is a change of the log-likelihood. A relative limit would depend on the units of the outcome.
 - `mstep_sa_on_params`
   - When `true` (default), the M-step optimizes only the current iteration's samples and applies a Robbins-Monro parameter update: `θ_new = θ_old + γ*(θ̂ - θ_old)`. The ring buffer is capped to capacity 1, eliminating storage and reweighting overhead from previous snapshots. This is significantly more memory-efficient than the ring-buffer path and is the recommended mode.
   - The SDs of normal and log-normal outcomes without a closed-form update, for example both SDs in the combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`, average their variances with a step of at most 0.3, also while γ = 1. For one set of draws such an SD can be zero at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave it again. This applies to fixed effects on the `:log` scale that the SD grows with (not to a precision) and that occur nowhere else in the model, except with `builtin_mean = :glm`.
@@ -282,7 +286,11 @@ SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/
 
 When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `γ·δ` and the stored random-effect samples by `-γ·δ`. Here `δ` is the mean over levels and chains of `η` minus its prior mean, weighted by the batch weights (levels with weight 0 are skipped), and `γ` is the current step size, so the shift does not carry one iteration's Monte Carlo noise into the fixed effect. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. A fixed effect with a `penalty` or a finite user `lb`/`ub`, a random effect with levels pinned by `constants_re`, and any fit with an `extra_objective` are not centered.
 
-A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, `a` is a free scalar fixed effect that does not appear in any random-effect distribution, and in `@formulas`/`@preDifferentialEquation` both occur only as the two arguments of the same sum `a + η` (or `a + η[k]`), never in `@DifferentialEquation` or `@initialDE`. For a vector random effect, every component must be paired. `a` must either be on the identity scale and unbounded (additive shift), or on the log scale with lower bound 0 and appear as `a * exp(η)` (the shift is applied to `log a`). A `LogNormal` random effect qualifies when it enters only as `a * η` with `a` on the log scale and lower bound 0; the shift then acts on `log a` and `log η`.
+A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, `a` is a free scalar fixed effect that does not appear in any random-effect distribution, and in `@formulas`/`@preDifferentialEquation` both occur only as arguments of the same sum `a + η` (or `a + η[k]`), never in `@DifferentialEquation` or `@initialDE`. Brackets inside a sum do not matter, and a product `exp(a) * exp(η)` counts as `exp(a + η)`. For a vector random effect, every component must be paired. `a` must either be on the identity scale and unbounded (additive shift), or on the log scale with lower bound 0 and appear as `a * exp(η)` or `a * exp(η + ...)` (the shift is applied to `log a`). A `LogNormal` random effect qualifies when it enters only as `a * η` with `a` on the log scale and lower bound 0; the shift then acts on `log a` and `log η`.
+
+If the sum also contains a normal random effect of another grouping column, as in `a + η_id + η_site` or `a * exp(η_id + η_occasion)`, SAEM and MCEM center this second effect in the same way. This includes a mean that stands in the distribution of the first effect, `η_id = RandomEffect(Normal(a, ω); column = :ID)`.
+
+Covariate effects in the formulas, as in `exp(μ + β * x.w + η)`, are not centered, and SAEM can need far more iterations for them. Write them into the distribution of the random effect instead, `η = RandomEffect(Normal(μ + β * x.w, ω); column = :ID)` with `exp(η)` in the formulas. The model is the same.
 
 Covariate effects in the formulas, as in `exp(μ + β * x.w + η)`, are not centered, and SAEM can need far more iterations for them. If the covariate is constant within the individual, write its effect into the distribution of the random effect instead, `η = RandomEffect(Normal(μ + β * x.w, ω); column = :ID)` with `exp(η)` in the formulas. The model is the same. The effect of a covariate that changes within the individual has to stay in the formulas.
 
@@ -412,7 +420,7 @@ SA variance annealing is distinct from `anneal_to_fixed`. The latter collapses a
 A hard, permanent lower bound is applied to scalar RE covariance and residual SD parameters after every M-step update. Unlike SA variance annealing, this floor does not decay - it is enforced for the entire run. The bound in effect is `min(var_lb_value, anneal_min_sd)`; with the default `anneal_min_sd = 1e-5`, a larger `var_lb_value` has no effect unless `anneal_min_sd` is raised as well.
 
 - `auto_var_lb::Bool = true`: when `true`, automatically applies the lower bound to all scalar RE cov params (Normal, LogNormal, MvNormal scalar covariance) and the residual variance parameter.
-- `var_lb_value::Float64 = 1e-5`: minimum value for the targeted parameters on the natural (untransformed) scale, capped at `anneal_min_sd` as described above.
+- `var_lb_value::Float64 = 1e-5`: minimum value for the targeted parameters on the natural (untransformed) scale, capped at `anneal_min_sd` as described above. With outcomes in small units the estimates can lie below `1e-5`, so the default goes down to 1 % of the smallest start value of these parameters.
 
 ### Convergence and Early Stopping
 
@@ -431,7 +439,7 @@ The drift tests detect stationarity only: a slow drift can pass them, and correl
 
 During the fit, a short check of 50 E-steps runs at the mean of the last `h = convergence_window ÷ 2` iterates, in the first iteration past stabilization and in iterations `h`, `2h`, `4h`, ... past stabilization, as long as at least `4h` iterates exist and a full terminal phase still fits (iterations 307, 331, 356, 406 and 506 with the default settings). It passes when `d ≤ 0.75` and `m ≤ 0.5` for all coordinates and when the mean of the `h` iterates that lie `3h` iterations further back is also within 1.5 standard errors of the estimated maximum. The last condition excludes fits that still move slowly towards the maximum, where the small steps of the terminal phase would stop the parameters on the way. It can also delay or prevent the early stop after a start value far above the estimate: in test fits that started with SDs far too large, the fits ran about as long as without the score check. The check works on copies of the chains and of the random-number generators, so a check that does not pass leaves the fit unchanged. The short check gives no result when the estimated Monte Carlo error of a standard error exceeds 10 %, the limit that `compute_uq` also uses, or when `A` is not positive definite (typical for a weakly identified random-effect SD); later short checks still run. After a check without finite draws or with an error, no further short check runs in that fit. Its cost grows with the number of free coordinates: in a test model each short check took 10 % of the run time of a fit with `louis = false` and 30 free coordinates. There is none with more than 30, and none during the fit when `atol_theta` and `rtol_theta`, or `atol_Q` and `rtol_Q`, are both 0. There is also none during the fit when the [scale step](#Scale-Step-of-the-Random-Effects) does not cover the spread of a random effect: the spread then moves slowly, and the terminal phase would be too short.
 
-After the fit, the check decides on `converged`. With `louis = :posterior` it uses the draws of that phase at the returned estimate. With `louis = :deferred` (the default), `false` or `:online` it uses a short check, which is not stored as information for `compute_uq`: the one that ended the fit if there is one, with the distance taken from the returned estimate, and otherwise a new one at the returned estimate. When the Monte Carlo error of that new check exceeds 10 %, it is repeated at the same point with 100 and then 200 E-steps. A [mini-batch fit](minibatch.md) uses the short check with every `louis` option except `false`, which leaves the check out; such a fit is never marked as converged. The fit is marked as converged when
+After the fit, the check decides on `converged`, unless the [Laplace finish](#Laplace-Finish) ran, which then decides. With `louis = :posterior` it uses the draws of that phase at the returned estimate. With `louis = :deferred` (the default), `false` or `:online` it uses a short check, which is not stored as information for `compute_uq`: the one that ended the fit if there is one, with the distance taken from the returned estimate, and otherwise a new one at the returned estimate. When the Monte Carlo error of that new check exceeds 10 %, it is repeated at the same point with 100 and then 200 E-steps. A [mini-batch fit](minibatch.md) uses the short check with every `louis` option except `false`, which leaves the check out; such a fit is never marked as converged. The fit is marked as converged when
 
 - `d ≤ 0.75` and `m ≤ 0.5` for all coordinates, also when the fit ran to `maxiters`, or
 - the stopping test passed and `d - 2m ≤ 0.5` for all coordinates.
@@ -445,11 +453,17 @@ With `louis = :posterior` the check after the fit uses `A` also when `compute_uq
 A check that ended the fit is listed twice in `get_notes(res).score_checks`: at its iteration, and at the end with `draws = 0`, for the distance from the returned estimate.
 
 - `convergence_window::Int = 50`: window length (must be ≥ 4; the compared halves have length `convergence_window ÷ 2`) and maximum length of the terminal phase after the drift tests (after the score check 1.5 times as long). The score check can first pass in the first iteration past stabilization and the drift tests after `convergence_window + consecutive_params - 1`; the terminal phase follows.
-- `rtol_theta = 1e-3`, `atol_theta = 1e-4`: tolerances for the θ drift test.
+- `rtol_theta = 0.0`, `atol_theta = 5e-3`: tolerances for the θ drift test. With `rtol_theta > 0` the limit of all coordinates grows with the largest of them, and so depends on the units of the data.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: tolerances for the Q drift test.
 - `consecutive_params::Int = 4`: consecutive passing iterations required of both tests.
 
 Set `rtol_theta = atol_theta = 0` (or the Q pair) to disable early stopping and always run the full `maxiters` iterations. The per-iteration drift values are recorded in the fit diagnostics as `drift_θ` and `drift_Q` (`NaN` until the window first fills) and are shown in the `verbose` per-iteration log.
+
+### Laplace Finish
+
+Monte Carlo noise leaves the SAEM estimate short of the maximum along flat directions of the likelihood. With `laplace_finish = true` (the default) SAEM therefore ends with a [`Laplace`](@ref) fit that starts at its estimate. The marginal likelihood of Laplace is an approximation, so its estimate is kept only if the likelihood is not lower there: it is sampled at both estimates by importance sampling with the same 128 standard draws per batch. Otherwise the SAEM estimate stays.
+
+The fit also counts as converged if the Laplace fit converged and its sampled -2 log-likelihood is at most 1 above that of the SAEM estimate; if the spread of a random effect has no full scale step, only the score check counts. `get_notes(res).laplace_finish` stores `(; accepted, converged, m2ll_em, m2ll_laplace)`. The finish is skipped, and this note is `nothing`, for mini-batches, conditional-likelihood weights, user `suffstats`, `anneal_to_fixed`, `MixtureModel` random effects, more than 200 free parameters, and models that Laplace cannot fit. `laplace_finish = false` turns it off.
 
 ### Custom Statistics Inputs
 

@@ -12,7 +12,7 @@ using ComponentArrays
 using ForwardDiff
 using JLD2
 
-const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2)
+const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2, laplace_finish = false)
 
 # Part 1 of 2 (part 2: estimation_saem2_tests.jl, split for CI shard balance —
 # the halves run in different shards; the HMM/LTS fixtures moved with part 2).
@@ -513,7 +513,7 @@ end
                 sampler = MH(), turing_kwargs = tk, sa_burnin_iters = 0,
                 t0 = 0, q_store_max = 2, maxiters = 8, convergence_window = 4,
                 consecutive_params = 1, atol_theta = Inf, rtol_theta = Inf,
-                atol_Q = 0.0, rtol_Q = 0.0
+                atol_Q = 0.0, rtol_Q = 0.0, laplace_finish = false
             )
         )
         @test res.result.iterations == 8
@@ -527,7 +527,7 @@ end
             NoLimits.MCEM(;
                 sampler = MH(), turing_kwargs = tk, maxiters = 8,
                 convergence_window = 4, consecutive_params = 1,
-                atol_theta = Inf, rtol_theta = Inf, atol_Q = 0.0, rtol_Q = 0.0
+                atol_theta = Inf, rtol_theta = Inf, atol_Q = 0.0, rtol_Q = 0.0, laplace_finish = false
             )
         )
         @test res.result.iterations == 8
@@ -731,7 +731,7 @@ end
     @test res isa FitResult
     # SaemixMH (default sampler), both variants; the scaled one fits a private weighted
     # copy of the DataModel and reports the user's.
-    fast = (maxiters = 6, sa_burnin_iters = 1, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false)
+    fast = (maxiters = 6, sa_burnin_iters = 1, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false, laplace_finish = false)
     for variant in (:incremental, :scaled)
         r = fit_model(
             dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis_draws = 50, store_diagnostics = true, fast...); schedule = 2, em_variant = variant);
@@ -933,8 +933,9 @@ end
     @test isapprox(v[3], v_post[3]; rtol = 0.015) && v[3] < 0.7 * v_lik[3]
 
     # SAEM keeps ignoring the priors: bitwise the fit of the prior-free twin
-    r_prior = fit_model(fx_re_prior_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
-    r_free = fit_model(fx_re_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
+    # (without the Laplace finish: the twins declare different bounds, which its optimizer sees)
+    r_prior = fit_model(fx_re_prior_dm(), SAEM(; progress = false, maxiters = 40, laplace_finish = false); rng = Xoshiro(3))
+    r_free = fit_model(fx_re_dm(), SAEM(; progress = false, maxiters = 40, laplace_finish = false); rng = Xoshiro(3))
     @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
     @test NoLimits.get_objective(r_prior) == NoLimits.get_objective(r_free)
 

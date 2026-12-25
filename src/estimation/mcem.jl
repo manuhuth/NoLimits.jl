@@ -356,6 +356,8 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   likelihood (`curvature`); a difference above 15 % has the same effect. The error is large
   for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior` and `:deferred`.
+- `laplace_finish::Bool = true`: end with a [`Laplace`](@ref) fit from the MCEM estimate and keep its
+  estimate if the likelihood sampled at both is not lower; see [`SAEM`](@ref).
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     optimizer::O
@@ -379,6 +381,7 @@ struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     re_mean_params::RM
     louis::Symbol
     louis_draws::Int
+    laplace_finish::Bool
 end
 
 function MCEM(;
@@ -423,7 +426,8 @@ function MCEM(;
         re_cov_params = NamedTuple(),
         re_mean_params = NamedTuple(),
         louis::Union{Bool, Symbol} = :deferred,
-        louis_draws::Int = _LOUIS_DRAWS
+        louis_draws::Int = _LOUIS_DRAWS,
+        laplace_finish::Bool = true
     )
     louis = _louis_mode("MCEM", louis, louis_draws)
     diagnostics_every >= 1 ||
@@ -465,7 +469,7 @@ function MCEM(;
         optimizer, _optim_kwargs_nt("MCEM", optim_kwargs), _normalize_adtype(adtype), e_step_actual, em, ebe, ebe_rescue,
         lb, ub, :all, verbose, progress, store_diagnostics,
         diagnostics_every, precondition, _as_symbol(builtin_stats), resid_var_param,
-        re_cov_params, re_mean_params, louis, louis_draws
+        re_cov_params, re_mean_params, louis, louis_draws, laplace_finish
     )
 end
 
@@ -507,6 +511,7 @@ struct MCEMMAP{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     re_mean_params::RM
     louis::Symbol
     louis_draws::Int
+    laplace_finish::Bool
 end
 
 MCEMMAP(; kwargs...) = _as_map_method(MCEMMAP, MCEM(; kwargs...))
@@ -534,11 +539,6 @@ function _mcem_saem_opts(method::_MCEMLike)
         re_mean_params = method.re_mean_params
     ).saem
 end
-
-# Floor for closed-form variance/scale updates, mirroring SAEM's `auto_var_lb` /
-# `var_lb_value = 1e-5`: a Monte Carlo variance can come out at zero with few subjects or
-# few draws, and the `:log` transform would then produce `log(0) = -Inf`.
-const _MCEM_VAR_LB = 1.0e-5
 
 mutable struct _MCEMDiagnostics{T}
     θ_hist::Vector{AbstractVector{T}}
@@ -648,6 +648,20 @@ function _re_dists_for_info(
         pairs[ri] = re => dists
     end
     return NamedTuple(pairs)
+end
+
+# The distributions of `re` at the levels of a batch, as a function of the batch. Built once if they
+# use fixed effects only, since all levels then have the same.
+function _re_dists_by_batch(dm::DataModel, θ::ComponentArray, cache::_LLCache, re::Symbol)
+    model = get_model(dm)
+    all(in(get_names(get_fixed(model))), getfield(get_re_syms(get_random(model)), re)) ||
+        return info -> getproperty(_re_dists_for_info(dm, info, θ, cache), re)
+    ri = findfirst(==(re), get_re_names(get_laplace_cache(get_re_group_info(dm))))
+    dists = create_random_effect_distribution(get_random(model))(
+        _symmetrize_psd_params(θ, get_fixed(model)), get_const_cov(first(get_individuals(dm))),
+        cache.model_funs, cache.helpers
+    )
+    return info -> fill(getproperty(dists, re), length(get_levels(get_re_map(get_re_info(info)[ri]))))
 end
 
 function _filter_b_samples_by_prior(
@@ -1732,6 +1746,8 @@ function _fit_model(
         end
         θ0_u = theta_0_untransformed
     end
+    mix = _saem_mixture_init(dm, θ0_u, _saem_mixture_names(dm, free_names, prior_names, penalty, extra_objective, method))
+    θ0_u = _saem_mixture_start(dm, θ0_u, mix, re_0, constants_re, rng; constants, penalty, ode_args, ode_kwargs, serialization)
     transform = get_transform(fe)
     inv_transform = get_inverse_transform(fe)
     θ0_t = transform(θ0_u)
@@ -1828,6 +1844,9 @@ function _fit_model(
     numeric_targets = Tuple(n for n in free_names if !(n in cf_target_set))
     var_lb_targets = cf_on ?
         _saem_build_var_lb_target_set(cf_cov, _cf_cfg.re_family_map, cf_resid, θ0_u) : ()
+    # Mirrors SAEM's `auto_var_lb`: a Monte Carlo variance can come out at zero with few subjects or
+    # few draws, and the `:log` transform would then produce `log(0) = -Inf`.
+    var_lb = _em_var_lb(θ0_u, var_lb_targets)
     closed_form_used = false
     numeric_mstep_used = false
 
@@ -1889,6 +1908,11 @@ function _fit_model(
         dm, free_names; lognormal = true, penalty = penalty,
         extra_objective = extra_objective, lb = user_lb, ub = user_ub,
         constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm)
+    )
+    level_pairs = _saem_level_pairs(
+        dm, free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
+        lb = user_lb, ub = user_ub, constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm),
+        map_fit = _is_em_map(method)
     )
     # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
     cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]
@@ -2120,7 +2144,7 @@ function _fit_model(
                 updates = _saem_clamp_constants_to_bounds(updates, fe)
                 if !isempty(var_lb_targets)
                     updates = _saem_apply_var_lb_to_constants(
-                        updates, var_lb_targets, _MCEM_VAR_LB
+                        updates, var_lb_targets, var_lb
                     )
                 end
                 mstep_constants = merge(mstep_constants, updates)
@@ -2289,7 +2313,7 @@ function _fit_model(
             # trial point, and each M-step's LBFGS starts from the curvature of the last ones.
             optf = _saem_mstep_optf(
                 obj_only, method.adtype, length(θt_free_iter);   # coordinates, not names
-                hess_prototype = _hess_prototype(method.optimizer),
+                hess_prototype = _hess_prototype(method.optimizer), curv = mstep_curv,
                 split = _mstep_split(
                     z -> θu_q1_of(_θt_from_z(z)), dm, batch_infos, const_cache, ll_cache,
                     method.adtype, length(θt_free_iter)
@@ -2332,11 +2356,15 @@ function _fit_model(
         end
 
         # Centering step (post M-step): jump to the best point of the a + η ridge.
-        if !isempty(center_pairs) && !mstep_skipped
+        if !(isempty(center_pairs) && isempty(level_pairs)) && !mstep_skipped
             θu_new = _mcem_center!(
                 center_pairs, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params,
                 const_cache, ll_cache_single, re_names; prior = prior_term
+            )
+            θu_new = _mcem_center_levels!(
+                level_pairs, θu_new, dm, batch_infos, samples_by_batch,
+                use_mcmc ? nothing : weights_by_batch, last_params, ll_cache_single, re_names
             )
         end
 
@@ -2413,6 +2441,21 @@ function _fit_model(
     # Reconstruct final parameter estimates from the last full θu
     θ_hat_u = θu_last
     θ_hat_t = transform(θ_hat_u)
+    finish = method.laplace_finish && _em_finish_applies(dm, method.update_schedule, length(θ_hat_t[free_names]), θ_hat_u) ?
+        _em_laplace_finish(
+            dm, θ_hat_u, ll_cache, "MCEM"; lb = method.lb, ub = method.ub, constants, constants_re, penalty,
+            extra_objective = fit_extra, ode_args, ode_kwargs, serialization, seed = rand(rng, 1:typemax(Int))
+        ) : nothing
+    if finish !== nothing
+        converged |= finish.converged
+        if finish.accepted
+            θ_hat_u, θ_hat_t = finish.θ, transform(finish.θ)
+            Q_prev = _mcem_Q(
+                dm, batch_infos, θ_hat_u, const_cache, ll_cache, samples_by_batch,
+                prev_use_mcmc === true ? nothing : weights_store; serialization = serialization, q_cache = q_cache
+            )
+        end
+    end
 
     # See the SAEM driver: a non-finite Q is reported as-is so the objective always
     # belongs to the returned parameters; the count records how often it happened.
@@ -2517,6 +2560,7 @@ function _fit_model(
             diagnostics_every = method.diagnostics_every,
             louis = louis_note,
             louis_deferred = louis_deferred,
+            laplace_finish = _em_finish_note(finish),
         )
     )
 

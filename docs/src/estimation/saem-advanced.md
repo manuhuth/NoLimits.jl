@@ -28,6 +28,10 @@ A lightweight Turing-free MH sampler that directly operates on the flat random-e
 
 Random effects that belong to the same individuals (for example several scalar random effects grouped by the same column) form one vector, as the individual parameters of a subject in saemix: kernel 1 also proposes all of them at once from their priors, and the blocks of kernel 3 run across them. Simplex-valued random effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
 
+With `n_learned > 0` (4 in the default sampler of `SAEM`) the chain also proposes this vector from a normal distribution that it learns from its own past draws. The proposal keeps the likelihood part of the learned mean and covariance and takes the prior part from the current parameters. These steps replace kernel 3 from iteration 50 on, unless fewer than one in five is accepted. Learning ends at iteration 306, so later draws come from fixed proposals. Vectors with more than 20 random effects, and distributions other than `Normal`, `LogNormal`, `MvNormal` and `MvLogNormal`, keep kernel 3.
+
+When normal random effects of two grouping columns enter the model only as a sum, as in `η_site + η_id`, each sweep ends with an exact draw of the shift between them. It leaves the likelihood unchanged, so it costs no model evaluation.
+
 Because `SaemixMH` bypasses Turing entirely it avoids interpreter and compilation overhead, making it significantly faster per iteration for large models.
 
 ```julia
@@ -42,7 +46,10 @@ Constructor keywords:
 - `n_kern1::Int = 2`: prior-proposal steps per sweep. An E-step runs `mcmc_steps` sweeps, by default one per 3 random-effect dimensions of the largest batch.
 - `n_kern2::Int = 2`: coordinate random-walk steps per sweep.
 - `n_kern3::Int = 2`: block random-walk steps per sweep, matching saemix default.
-- `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
+- `n_learned::Int = 0`: steps per sweep with learned proposals. A sampler that you construct yourself has none unless you set this.
+- `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target. A lower value gives longer steps. Use
+  `SaemixMH(n_learned = 4, proba_mcmc = 0.1)` when the likelihood jumps in a random effect, as with a random
+  lag time before a bolus dose; short steps do not cross the jump.
 - `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the proposal scales; `0` turns the adaptation off. saemix keeps one scale per random effect, adapted with a constant gain to the acceptance rate over all subjects. `SaemixMH` adapts the scales of every level separately, where a constant gain would bias the draws, so the gain decreases: it is `stepsize_rw * min(1, 20 / j)^0.7` at the `j`-th adaptation of a scale. The count continues across E-steps and starts anew when a chain is restarted (`warm_start = false`).
 - `rw_init::Float64 = 0.5`: saemix initial random-walk scale multiplier.
 - `cold_start_sweeps::Int = 50`: burn-in sweeps run and discarded each time an existing chain is replaced by a new one started from a prior draw, which happens at every E-step after the first with `warm_start = false`.
@@ -241,6 +248,9 @@ Built-in blockwise closed-form updates are available for:
 - Random-effect distribution parameters in `Normal`, `MvNormal`, `LogNormal`, `MvLogNormal`, `MvLogitNormal`, and `Exponential` blocks (through `re_mean_params` and `re_cov_params`). A mean with a declared bound (`lower` or `upper` in `@fixedEffects`) stays within it, and the covariance update centers on the bounded mean. A vector mean with such a bound and a non-diagonal covariance is updated numerically, together with the covariance.
 - Structured scalar `Normal`/`LogNormal` means of the form `β + offset`, where `β` is a fixed effect and the offset carries none (for example the allometric `CL_mean + 0.75 * log(wt / 70)`). The per-level offset is subtracted before the moments are formed, so `β` is updated in closed form and the covariance update centers on the structured mean. A mean with two free fixed effects in it (`μ0 + β * x`) is not eligible and stays numeric.
 - Observation distribution parameters in `Normal`, `LogNormal`, `Exponential`, `Bernoulli`, and `Poisson` blocks (through `resid_var_param`, including named outcome-specific mappings).
+- Weights, means and SDs of a `MixtureModel` of `Normal` or of `LogNormal` components as the distribution of a scalar random effect, in any parameterization without covariates. Each draw counts for every component with its probability at the current parameters. Parameters with a prior, a penalty or a bound in `lb`/`ub` are updated numerically.
+
+For such a mixture, SAEM and MCEM do not start from the given components alone, because EM often keeps a poor split of the individuals. They first fit the model with equal components by `Laplace`, draw the random effects from that fit, and run EM on these draws from the given components and from 10 random splits. The split with the largest likelihood is the start; its components keep the order of the given means. With `re_0` this step is skipped.
 
 These updates are compatible with arbitrarily nonlinear model structure, including ODE-based dynamics and function-approximator components, provided that the updated parameters appear in the supported distribution blocks.
 

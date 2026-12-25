@@ -264,6 +264,9 @@ method = NoLimits.MCEM(;
     # Observed information for Wald UQ (Louis' identity)
     louis=:deferred,
     louis_draws=500,
+
+    # Final Laplace fit
+    laplace_finish=true,
 )
 ```
 
@@ -283,6 +286,7 @@ Mini-batch MCEM (the E-step on a random subset of batches per iteration) is a wr
 | Diagnostics storage | `store_diagnostics`, `diagnostics_every` | Per-iteration parameter history stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). |
 | Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`MCEM`](@ref) docstring). |
 | Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ. |
+| Laplace finish | `laplace_finish` | Final Laplace fit from the MCEM estimate, kept if its sampled likelihood is not lower (see [SAEM](saem.md#Laplace-Finish)). |
 
 ## Behavioral Notes
 

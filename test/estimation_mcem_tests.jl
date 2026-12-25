@@ -129,7 +129,7 @@ end
             sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
             maxiters = 3, convergence_window = 4, consecutive_params = 1,
             atol_theta = Inf, rtol_theta = Inf, atol_Q = Inf, rtol_Q = Inf,
-            progress = false
+            progress = false, laplace_finish = false
         )
     )
     @test !NoLimits.get_converged(res)
@@ -280,7 +280,7 @@ end
     mk(m) = fit_model(
         _MCEM_DM4, m; serialization = EnsembleSerial(), rng = MersenneTwister(3)
     )
-    base = NoLimits.MCEM(; maxiters = 3, progress = false)
+    base = NoLimits.MCEM(; maxiters = 3, progress = false, laplace_finish = false)
     r0 = mk(base)
     for variant in (:incremental, :scaled)
         r1 = mk(NoLimits.MiniBatch(base; schedule = 4, em_variant = variant))
@@ -1595,8 +1595,8 @@ end
     @test isapprox(v[2], v_post[2]; rtol = 0.15) && v[2] < 0.7 * v_lik[2]
     @test isapprox(v[3], v_post[3]; rtol = 0.03) && v[3] < 0.7 * v_lik[3]
 
-    r_prior = fit_model(fx_re_prior_dm(), MCEM(; progress = false, maxiters = 15); rng = Xoshiro(3))
-    r_free = fit_model(fx_re_dm(), MCEM(; progress = false, maxiters = 15); rng = Xoshiro(3))
+    r_prior = fit_model(fx_re_prior_dm(), MCEM(; progress = false, maxiters = 15, laplace_finish = false); rng = Xoshiro(3))
+    r_free = fit_model(fx_re_dm(), MCEM(; progress = false, maxiters = 15, laplace_finish = false); rng = Xoshiro(3))
     @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
     @test_throws r"MCEMMAP requires priors" fit_model(fx_re_dm(), MCEMMAP(; progress = false, maxiters = 2))
 end

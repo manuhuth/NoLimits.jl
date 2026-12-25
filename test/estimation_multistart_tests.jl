@@ -845,8 +845,8 @@ end
         )
         return sel, sc
     end
-    mcem = NoLimits.MCEM(; maxiters = 2, progress = false, louis = false)
-    saem = NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 0, q_store_max = 2, progress = false, louis = false)
+    mcem = NoLimits.MCEM(; maxiters = 2, progress = false, louis = false, laplace_finish = false)
+    saem = NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 0, q_store_max = 2, progress = false, louis = false, laplace_finish = false)
     ms(dists) = NoLimits.Multistart(; dists, n_draws_requested = 2, n_draws_used = 2, progress = false)
 
     # nested design: exact marginal of the linear Gaussian model, one block per site
