@@ -266,11 +266,23 @@ end
     @test res_ln isa FitResult
     @test isfinite(NoLimits.get_params(res_ln; scale = :untransformed).σ)
 
+    # A start covariance that differs from its transpose in the last digit is made symmetric first.
+    θa = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(_SFX_MVLN_MODEL)))
+    θa.Ω = [1.0 0.3; nextfloat(0.3, 4) 1.0]
+    θs = NoLimits._symmetrize_psd_params(θa, NoLimits.get_fixed(_SFX_MVLN_MODEL))
+    @test !issymmetric(Matrix(θa.Ω)) && issymmetric(Matrix(θs.Ω))
+    for m in (NoLimits.SAEM(; louis = false, maxiters = 3, progress = false), NoLimits.MCEM(; louis = false, maxiters = 2, progress = false))
+        ra, rs = (fit_model(dm_ln, m; theta_0_untransformed = θ, rng = Xoshiro(1), store_eb_modes = false) for θ in (θa, θs))
+        @test collect(NoLimits.get_params(ra; scale = :transformed)) == collect(NoLimits.get_params(rs; scale = :transformed))
+    end
+
     # MvLogitNormal with default SaemixMH
     etas_lit = rand(MvLogitNormal([0.0, 0.0], Omega_true), n_id)
     df_lit = DataFrame(ID = ids, t = ts, y = etas_lit[1, ids] .+ 0.05 .* randn(length(ids)))
     dm_lit = DataModel(_SFX_MVLIT_MODEL, df_lit; primary_id = :ID, time_col = :t)
-    res_lit = fit_model(dm_lit, NoLimits.SAEM(louis_draws = 50, maxiters = 3, progress = false))
+    # no Laplace finish: its sampled likelihood can miss the posterior of a simplex-valued effect
+    res_lit = fit_model(dm_lit, NoLimits.SAEM(louis_draws = 50, maxiters = 3, progress = false, laplace_finish = true))
+    @test NoLimits.get_notes(res_lit).laplace_finish === nothing
     @test res_lit isa FitResult
     @test isfinite(NoLimits.get_params(res_lit; scale = :untransformed).σ)
 
@@ -495,9 +507,145 @@ end
     @test !pass
     @test d ≈ 2.0
     @test s ≈ 10.0
+    # A coordinate that stays infinite (a mean clamped to 0 on the log scale) does not count, one that jumps there does.
+    ok = [[-Inf, 1.0], [-Inf, 1.01], [-Inf, 0.99], [-Inf, 1.0]]
+    @test NoLimits._half_window_test(ok, 1.0e-4, 1.0e-3) == NoLimits._half_window_test([v[2:2] for v in ok], 1.0e-4, 1.0e-3)
+    @test first(NoLimits._half_window_test(ok, 1.0e-4, 1.0e-3))
+    @test first(NoLimits._half_window_test([v[1:1] for v in ok], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[-Inf, 10.0], [-Inf, 10.0], [-Inf, 12.0], [-Inf, 12.0]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[0.0], [0.0], [-Inf], [-Inf]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[-Inf, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [-Inf, 1.0]], 1.0e-4, 1.0e-3))
     # Scale floor of 1 for small-magnitude trajectories.
     _, _, s = NoLimits._half_window_test([0.1, 0.1, 0.2, 0.2], 1.0e-4, 1.0e-3)
     @test s == 1.0
+end
+
+@testset "SAEM/MCEM: a mean at the limit of its scale, location step" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(0.2, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    data(y) = DataModel(
+        model, DataFrame(ID = repeat(1:(length(y) ÷ 2); inner = 2), t = repeat([0.0, 1.0], length(y) ÷ 2), y = y);
+        primary_id = :ID, time_col = :t
+    )
+    P(res) = NoLimits.get_params(res; scale = :untransformed)
+    # All outcomes are negative: the best mean is 0, which is -Inf on the log scale (#754).
+    dm = data([-2.1, -1.8, -2.0, -1.9, -2.2, -1.7])
+    for m in (NoLimits.SAEM(; progress = false), NoLimits.SAEM(; progress = false, louis = :posterior), NoLimits.MCEM(; progress = false))
+        res = @test_logs (:info, r"μ ended at a limit of its scale") match_mode = :any fit_model(dm, m; rng = Xoshiro(1))
+        @test P(res).μ == 0
+        @test P(res).ω ≈ 1.943 rtol = 0.1
+        @test NoLimits.get_converged(res)
+        @test NoLimits.get_notes(res).at_limit == [:μ]
+    end
+    # The Newton form of the location step ends at the same estimates, here by hand (balanced linear normal model).
+    y = 2 .+ [0.5, 0.7, -0.4, -0.5, 1.1, 0.8, -1.0, -0.8, 0.1, -0.1, 0.3, 0.6, -0.3, -0.1, 0.9, 0.7]
+    m = mean(reshape(y, 2, :); dims = 1)
+    σ2 = sum(abs2, reshape(y, 2, :) .- m) / 8
+    ml = [mean(y), sqrt(mean(abs2, m .- mean(y)) - σ2 / 2), sqrt(σ2)]
+    for location_step in (:optimize, :newton)
+        res = fit_model(data(y), NoLimits.SAEM(; progress = false, louis = false, location_step); rng = Xoshiro(1), theta_0_untransformed = (; μ = 40.0))
+        @test NoLimits.get_converged(res) && isempty(NoLimits.get_notes(res).at_limit)
+        @test collect(P(res)) ≈ ml rtol = 0.1
+        @test NoLimits.get_notes(res).closed_form_mstep_mode == :closed_form_only     # the location step does not count
+    end
+    @test_throws ArgumentError NoLimits.SAEM(; location_step = :exact)
+    @test_throws ArgumentError NoLimits.SAEM(; refinements = (:mixture,))
+    @test_throws ArgumentError NoLimits.MCEM(; refinements = :mixture)
+    @test NoLimits.SAEM(; refinements = ()).saem.atol_theta == 1.0e-4 && NoLimits.SAEM().saem.atol_theta == 5.0e-3
+
+    # One step on a quadratic function ends at its minimum, in any units; the step is at most 1 long, never climbs, and a
+    # direction of negative curvature is followed downhill.
+    A, c, s_pc = [4.0 1.0; 1.0 3.0], [0.3, -0.2], [1.0, 100.0]
+    nw = NoLimits._SAEMNewton()
+    f(z) = (z - c)' * A * (z - c) / 2
+    step!(nw, f, z) = NoLimits._saem_newton_step!(nw, (G, z) -> (ForwardDiff.gradient!(G, f, z); f(z)), f, z, s_pc, [:a, :b])
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3          # with the Hessian kept
+    @test nw.age == 3
+    @test maximum(abs, step!(nw, f, [9.0, 9.0]).u .- 9) ≈ 1
+    @test step!(nw, f, copy(c)).u == c
+    h(z) = -z[1]^2 + z[2]^4
+    r = step!(NoLimits._SAEMNewton(), h, [0.1, 1.0])
+    @test r.objective == h(r.u) < h([0.1, 1.0]) && r.u[1] > 0.1
+    # Without curvature the optimizer takes over, and the next step computes the Hessian again.
+    nw = NoLimits._SAEMNewton()
+    @test step!(nw, z -> sum(abs, z .- 5), zeros(2)) === nothing && nw.age == 0
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3
+    # 0 on the log scale is the maximum only if the likelihood does not rise there, whose score in log μ is 0 in any case.
+    fe = NoLimits.get_fixed(model)
+    θu = ComponentArray(μ = 0.0, ω = 0.5, σ = 0.3)
+    θt = NoLimits.get_transform(fe)(θu)
+    at(best) = NoLimits._em_limit_fails(θ -> -5 * abs2(best - θ.μ), "SAEM", fe, θt, θu, [:μ, :ω, :σ])
+    @test θt.μ == -Inf
+    @test (@test_logs (:warn, r"rises away") at(2.0)) == [:μ]
+    @test isempty(at(-2.0))
+    impossible = @test_logs (:warn, r"rises away") NoLimits._em_limit_fails(θ -> oftype(θ.μ, -Inf), "SAEM", fe, θt, θu, [:μ])
+    @test impossible == [:μ]
+    # A check in which a coordinate was left out at -Inf does not cover a finite value of it.
+    sc = (; mc_sd = zeros(3), target = [-Inf, 1.0, 2.0], se = [Inf, Inf, 0.5])
+    @test NoLimits._saem_score_at(sc, [-Inf, 1.0, 1.0]).distance == [0.0, 0.0, 2.0]
+    @test NoLimits._saem_score_at(sc, [0.3, -Inf, 2.0]).distance == [Inf, Inf, 0.0]
+    @test isempty(NoLimits._em_limit_fails(θ -> error("not called"), "SAEM", fe, θt, θu, [:ω, :σ]))
+end
+
+@testset "SAEM/MCEM: a parameter that the data do not determine stays in range" begin
+    # A coordinate goes back to its start if the objective hardly notices, and keeps its move if it does,
+    # also when only the move of two coordinates together is good.
+    hold(f, z0, u) = NoLimits._em_hold_undetermined(f, z0, (; u, objective = f(u)))
+    r = hold(z -> abs2(z[1] - 1) + 1.0e-3 * exp(z[2]), [-1.0, 0.0], [1.0, -4.0])
+    @test r.u == [1.0, 0.0] && r.objective == 1.0e-3
+    @test hold(z -> abs2(z[1] + z[2]) + abs2(z[1] - 3), [0.0, 0.0], [3.0, -3.0]).u == [3.0, -3.0]
+    @test hold(z -> 0.0, [0.0], [1.0]).u == [1.0]            # small moves are never touched
+    # never worse than the start of the M-step: values 0.05 at the start, 0 at the solution, 0.09 with the move taken back
+    jumps(z) = z == [0.0, 0.0] ? 0.05 : z == [2.0, 0.5] ? 0.0 : 0.09
+    @test hold(jumps, [0.0, 0.0], [2.0, 0.5]) == (; u = [2.0, 0.5], objective = 0.0)
+    @test hold(z -> jumps(z) + 0.05 * (z == [0.0, 0.0]), [0.0, 0.0], [2.0, 0.5]) == (; u = [0.0, 0.5], objective = 0.09)
+    @test hold(z -> 0.0, [0.0], [NaN]).u[1] |> isnan
+    # The best slope exp(k) is 0, so the likelihood is flat for every small k.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(1.0)
+            k = RealNumber(-1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + exp(k) * t, σ)
+        end
+    end
+    rng = Xoshiro(2)
+    df = DataFrame(ID = repeat(1:20, inner = 3), t = repeat(0.0:2.0, 20))
+    df.y = 2 .+ 0.5 .* randn(rng, 20)[df.ID] .- 0.1 .* df.t .+ 0.3 .* randn(rng, 60)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    all_parts = NoLimits._EM_REFINEMENTS
+    without = filter(!=(:step_limit), all_parts)
+    for mk in (kw -> NoLimits.SAEM(; maxiters = 100, progress = false, louis = false, kw...), kw -> NoLimits.MCEM(; maxiters = 30, progress = false, louis = false, kw...))
+        k(kw) = NoLimits.get_params(fit_model(dm, mk(kw); rng = Xoshiro(1), store_eb_modes = false); scale = :untransformed).k
+        held = k((; refinements = all_parts))
+        @test -15 < held < -2
+        @test k((; refinements = without)) < held
+    end
 end
 
 @testset "SAEM/MCEM convergence requires both parameter and Q stabilization" begin

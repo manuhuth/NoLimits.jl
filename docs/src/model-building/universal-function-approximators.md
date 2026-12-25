@@ -64,6 +64,30 @@ Reach for `NNParameters` with a Lux `Chain` or a SimpleChains `SimpleChain` when
     z_nn = NNParameters(chain; function_name=:NN1, calculate_se=false)
     ```
 
+### Scale the inputs, penalize the weights
+
+A network starts with weights that suit inputs of size 1, and it has more weights than most data sets
+can determine. Two steps make a fit from one start reliable:
+
+```julia
+dm = scale_inputs(DataModel(model, df; primary_id = :ID, time_col = :t))
+res = fit_model(dm, FOCEI(); penalty = (; ζ = :auto))
+get_notes(res).auto_penalty                    # strength λ and effective number of weights
+dm_new = DataModel(get_model(dm), df_new; primary_id = :ID, time_col = :t)   # keeps the scaling
+```
+
+[`scale_inputs`](@ref) centres each input of every network and soft tree and divides it by twice its
+standard deviation, both fixed numbers from the data. `penalty = (; ζ = :auto)` adds `λ/2 Σ ζ²` with one
+`λ` for each layer and estimates it from the same data. Use both together: with scaled inputs and no
+penalty a network can overfit far more than with raw ones. The penalty expects outputs of the network near
+size 1, so subtract the mean of an outcome with large values and divide it by its standard deviation.
+Without a penalty, do not choose among several starts by the objective: the lowest one often overfits most.
+
+The estimate of `λ` trusts the rest of the model. If covariates differ between individuals and the random
+effects are too simple, the network can learn the individuals. With few individuals use
+`penalty = (; ζ = :cv)`: it multiplies `λ` by 0.1, 10 or 100 if this predicts left-out individuals clearly
+better, and takes about 25 fits. Then compare with the model without the network ([`fit_cv`](@ref)).
+
 ## Where They Can Be Used
 
 Model functions created from `NNParameters` and `SoftTreeParameters` are available throughout the model specification. Specifically, they can appear in:

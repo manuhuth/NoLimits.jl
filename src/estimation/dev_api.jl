@@ -76,7 +76,7 @@ function _dev_check_simplex(fname::Symbol, dm::DataModel, cbatch::REBatchInfo, b
     pos = 0
     for (ri, rinfo) in enumerate(get_re_info(cbatch)), _ in rinfo.ranges
         n = rinfo.nat_dim
-        if _is_chart(rinfo)
+        if rinfo.chart === :alr
             x = [Float64(_scalar_value(b[pos + k])) for k in 1:n]
             tol = max(1.0e-6, n * Float64(eps(typeof(_scalar_value(b[pos + 1])))))
             (all(>=(0), x) && abs(sum(x) - 1) <= tol) || throw(
@@ -211,16 +211,22 @@ batch form returns the density in the `d` additive-log-ratio coordinates
 `u_k = log(x_k / x_{d+1})`, `log p(u | θ) = log p(x | θ) + Σ_k log x_k`; `b` is passed on the
 natural scale. The per-individual form returns `log p(x | θ)`, the density with respect to
 `x_1, ..., x_d`.
+
+For a `LogNormal` or `MvLogNormal` random effect all forms return the density of `b` itself. `Laplace`
+and `FOCEI` expand such effects in `u = log(b)`: [`empirical_bayes`](@ref) returns `exp` of the mode of
+`log p(u | θ) = log p(b | θ) + Σ_k log b_k` plus the log-likelihood, and
+[`empirical_bayes_covariance`](@ref) refers to `u`.
 """
 function re_logprior(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
         const_cache::REConstantsCache, cache = nothing,
         anneal_sds::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
+    _check_re_correlation(dm, "re_logprior")
     _dev_check_b(:re_logprior, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(:re_logprior, dm, batch, b)
+        cbatch, u = _dev_chart(:re_logprior, dm, batch, b; logs = false)
         return _re_logpdf_batch(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache); anneal_sds = anneal_sds
         )::promote_type(eltype(θ), eltype(b))
@@ -231,6 +237,7 @@ function re_logprior(
 end
 
 function re_logprior(dm::DataModel, idx::Integer, θ::ComponentArray, η; cache = nothing)
+    _check_re_correlation(dm, "re_logprior")
     _dev_check_idx(:re_logprior, dm, idx)
     model = get_model(dm)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(model))
@@ -286,7 +293,7 @@ function complete_data_loglikelihood(
     _dev_check_b(:complete_data_loglikelihood, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(:complete_data_loglikelihood, dm, batch, b)
+        cbatch, u = _dev_chart(:complete_data_loglikelihood, dm, batch, b; logs = false)
         return _laplace_logf_batch(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache);
             anneal_sds = anneal_sds, tctx = tctx
@@ -325,7 +332,7 @@ function complete_data_loglikelihood_gradient(
     )
     _dev_check_b(:complete_data_loglikelihood_gradient, batch, b)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(:complete_data_loglikelihood_gradient, dm, batch, b)
+        cbatch, u = _dev_chart(:complete_data_loglikelihood_gradient, dm, batch, b; logs = false)
         return _dev_logf_gradient(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache)
         )::Vector{promote_type(eltype(θ), eltype(b))}
@@ -363,8 +370,9 @@ function complete_data_loglikelihood_hessian(
         const_cache::REConstantsCache, cache = nothing,
         curvature::AbstractCurvature = ExactHessianCurvature()
     )
+    _check_re_correlation(dm, "complete_data_loglikelihood_hessian")
     _dev_check_b(:complete_data_loglikelihood_hessian, batch, b)
-    batch, b = _dev_chart(:complete_data_loglikelihood_hessian, dm, batch, b)
+    batch, b = _dev_chart(:complete_data_loglikelihood_hessian, dm, batch, b; logs = false)
     return inner_curvature(
         curvature, dm, batch, θ, b, const_cache,
         _dev_ll_cache(dm, cache, curvature), CurvatureWorkspace()
@@ -441,10 +449,11 @@ end
 # ── Posterior / empirical Bayes / marginal ───────────────────────────────────
 
 # Laplace batch forms take a natural-layout batch and mode; simplex REs are evaluated in
-# the ALR chart (see re_batch.jl). The identity for every other model. The chart map is
+# the ALR chart and log-normal ones in log b (see re_batch.jl). The identity for every other model. The chart map is
 # invariant under scaling, so a value off the simplex is rejected here.
-function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star)
-    cbatch = _chart_batch_info(dm, batch)
+function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star; logs::Bool = true)
+    any(_is_chart, get_re_info(batch)) && return batch, b_star     # already converted, and so is b_star
+    cbatch = _chart_batch_info(dm, batch; logs)
     cbatch === batch && return batch, b_star
     _dev_check_simplex(fname, dm, cbatch, b_star)
     return cbatch, _chart_from_natural(cbatch, b_star)
@@ -481,7 +490,8 @@ function _dev_bstars(dm::DataModel, infos, θ_re::ComponentArray, constants_re, 
     ebe_cache = _init_laplace_eval_cache(length(infos), T)
     ebe_cache.edge = _edge_possible(dm)
     bstars, _ = _compute_bstars(
-        dm, θ_re, constants_re, cache, ebe_options, rng; rescue = rescue, ebe_cache = ebe_cache
+        dm, θ_re, constants_re, cache, ebe_options, rng; rescue = rescue, ebe_cache = ebe_cache,
+        logs = true
     )
     return bstars::Vector{Vector{T}}
 end
@@ -548,8 +558,10 @@ matrix for a batch whose random effects are all fixed through `constants_re`.
 For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components `H`
 and `Σ` refer to its `d` additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})`: `Σ` is the
 inverse of the negative [`complete_data_loglikelihood_hessian`](@ref), with `d` rows per
-simplex level instead of `d + 1`. `b_star` is passed on the natural scale. A value outside the
-support of its random effect raises an `ArgumentError`.
+simplex level instead of `d + 1`. For a `LogNormal` or `MvLogNormal` random effect they refer to
+`log(b)`, while [`complete_data_loglikelihood_hessian`](@ref) refers to `b`: do not combine the two
+without a change of scale. `b_star` is passed on the natural scale. A value outside the support of its random effect
+raises an `ArgumentError`.
 """
 function empirical_bayes_covariance(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -557,6 +569,7 @@ function empirical_bayes_covariance(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    _check_re_correlation(dm, "empirical_bayes_covariance")
     _dev_check_b(:empirical_bayes_covariance, batch, b_star)
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     get_batch_re_dim(batch) == 0 && return zeros(T, 0, 0)
@@ -649,8 +662,9 @@ end
 # the Laplace value does not split (#607).
 function _dev_laplace_kink_warn(fname, dm::DataModel, infos, θ::ComponentArray, bstars, cc, c)
     (c isa AbstractVector ? c[1] : c).re_kink || return nothing
-    charts = [_chart_batch_info(dm, info) for info in infos]
-    bs = [_chart_from_natural(charts[bi], bstars[bi]) for bi in eachindex(charts)]
+    charts = [_chart_batch_info(dm, info; logs = true) for info in infos]
+    # batches of the population form are in the chart layout already, and so are their modes
+    bs = [charts[bi] === infos[bi] ? bstars[bi] : _chart_from_natural(charts[bi], bstars[bi]) for bi in eachindex(charts)]
     _warn_re_kink(string(fname), _re_kink_count(dm, charts, θ, bs, cc, c; ghq = false)[2]; ghq = false)
     return nothing
 end
@@ -661,6 +675,7 @@ function _laplace_marginal_batch(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    _check_re_correlation(dm, "laplace_marginal")
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
@@ -777,6 +792,7 @@ function laplace_marginal_gradient(
         use_trace_logdet_grad::Bool = true, use_hutchinson::Bool = false,
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
+    _check_re_correlation(dm, "laplace_marginal_gradient of one batch")
     _dev_check_b(:laplace_marginal_gradient, batch, b_star)
     _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     scale = _dev_check_scale(scale)
@@ -824,7 +840,7 @@ end
 
 function _dev_laplace_setup(dm::DataModel, constants_re, ode_args, ode_kwargs, serialization)
     constants_re = _as_namedtuple(constants_re)
-    _, infos, cc = _build_re_chart_batch_infos(dm, constants_re)
+    _, infos, cc = _build_re_chart_batch_infos(dm, constants_re; logs = true)
     cache = build_likelihood_cache(
         dm; ode_args = ode_args, ode_kwargs = _as_namedtuple(ode_kwargs),
         serialization = serialization, force_saveat = true
@@ -884,7 +900,7 @@ function _dev_laplace_population(
             multistart.k, multistart.max_rounds, multistart.sampling
         )
         _compute_bstars(
-            dm, θ_re, constants_re, cache, ebe_opts, rng; rescue = rescue, ebe_cache = ebe
+            dm, θ_re, constants_re, cache, ebe_opts, rng; rescue = rescue, ebe_cache = ebe, logs = true
         )
     end
     obj, grad, bstars = _laplace_objective_and_grad(
@@ -1093,6 +1109,7 @@ function sample_random_effect_draws(
         n_adapt::Int = 50, const_cache::REConstantsCache, cache = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
+    _check_re_correlation(dm, "sample_random_effect_draws")
     _dev_check_n_samples(:sample_random_effect_draws, n_samples)
     method === :mcmc || _dev_check_b(:sample_random_effect_draws, batch, b_star)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
@@ -1781,6 +1798,7 @@ end
 function _mcem_q_setup(
         dm::DataModel, draws, constants_re, serialization::SciMLBase.EnsembleAlgorithm, cache
     )
+    _check_re_correlation(dm, "mcem_q_objective_and_gradient")
     constants_re = _as_namedtuple(constants_re)
     _, batch_infos, const_cache = build_re_batch_infos(dm, constants_re)
     _dev_check_draws(:mcem_q_objective_and_gradient, batch_infos, draws)
@@ -1931,6 +1949,7 @@ const _MCEMLastParams = Union{Nothing, NamedTuple, AbstractVector, _AdaptiveMHSt
 # prior mean exactly as the fit's pre-loop does (`_em_seed_batch_b`/`_b_to_last_params`).
 # Only Turing samplers start there; the native samplers draw their first start from the prior.
 function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::AbstractRNG, constants_re)
+    _check_re_correlation(dm, "mcem_e_step")
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error("mcem_e_step requires random effects; MLE/MAP are for fixed-effects models.")
     re_types = get_re_types(get_random(get_model(dm)))
@@ -2098,6 +2117,7 @@ function saem_closed_form_eligibility(
         method::_SAEMLike = SAEM(),
         extra_objective = nothing
     )
+    _check_re_correlation(dm, "saem_closed_form_eligibility")
     _em_no_map(method, "saem_closed_form_eligibility", "SAEM")
     constants = _as_namedtuple(constants)
     fe = get_fixed(get_model(dm))
@@ -2179,6 +2199,7 @@ function _saem_weighted_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
 end
 
 function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
+    _check_re_correlation(dm, "saem_sufficient_statistics")
     constants_re = _as_namedtuple(constants_re)
     _, batch_infos, const_cache = build_re_batch_infos(dm, constants_re)
     _dev_check_draws(:saem_sufficient_statistics, batch_infos, draws)
@@ -2302,6 +2323,7 @@ function saem_closed_form_mstep(
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         method::_SAEMLike = SAEM()
     )
+    _check_re_correlation(dm, "saem_closed_form_mstep")
     _em_no_map(method, "saem_closed_form_mstep", "SAEM")
     constants = _as_namedtuple(constants)
     cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = constants)
@@ -2344,6 +2366,7 @@ function em_centering_pairs(
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         penalty::Union{NamedTuple, AbstractDict} = NamedTuple(), extra_objective = nothing
     )
+    _check_re_correlation(dm, "em_centering_pairs")
     constants = _as_namedtuple(constants)
     fe = get_fixed(get_model(dm))
     free = [n for n in get_names(fe) if !(n in keys(constants))]
@@ -2353,7 +2376,7 @@ function em_centering_pairs(
         dm, free; lognormal = true, penalty = _as_namedtuple(penalty), extra_objective = extra_objective,
         lb = _em_named_bounds(method.lb, θt, free, label), ub = _em_named_bounds(method.ub, θt, free, label),
         constants_re = _normalize_constants_re(dm, _as_namedtuple(constants_re)),
-        skip_res = _cs_mixed_weight_res(dm)
+        skip_res = _cs_mixed_weight_res(dm), sums = _em_nested_sums(method)
     )
 end
 
@@ -2562,7 +2585,7 @@ Resolve the free fixed effects (those not in `constants`), the transform pair, t
 constants-applied transformed vector, the free parameters' initial transformed values, and the
 free→full index map. `theta0_untransformed` overrides the model's initial natural-scale values.
 """
-function free_parameter_layout(
+@once function free_parameter_layout(
         fe::FixedEffects; constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         theta0_untransformed = nothing
     )
@@ -2852,7 +2875,7 @@ end
 end
 
 _dev_laplace_setup(ctx::FitContext, _...) = (
-    ctx.dm, _chart_batch_infos(ctx.dm, ctx.batch_infos), ctx.const_cache, ctx.cache,
+    ctx.dm, _chart_batch_infos(ctx.dm, ctx.batch_infos; logs = true), ctx.const_cache, ctx.cache,
     ctx.constants_re, EnsembleSerial(),
 )
 

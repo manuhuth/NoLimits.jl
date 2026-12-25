@@ -1035,7 +1035,7 @@ end
     @test err isa ArgumentError
     @test occursin("not ForwardDiff-differentiable", err.msg)
     @test occursin("AutoFiniteDiff", err.msg)
-    @test occursin("censored/truncated", err.msg)
+    @test occursin("Rmath-backed", err.msg)
     # the same Dual MethodError from a threaded likelihood arrives wrapped (#484)
     obj_threaded(z, p) = fetch(Threads.@spawn Float64(z[1]))
     @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(
@@ -1181,6 +1181,9 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     )
     df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
     dmn = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # the gradient in the weights keeps the penalty: a very large one pulls them to 0
+    pulled = fit_model(dmn, NoLimits.MLE(); penalty = (; ζ = 1.0e6))
+    @test maximum(abs, NoLimits.get_params(pulled; scale = :untransformed).ζ) < 1.0e-3
     dm32 = NoLimits._float32_data_model(dmn)
     fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))
     θt = NoLimits.get_θ0_transformed(fe32)

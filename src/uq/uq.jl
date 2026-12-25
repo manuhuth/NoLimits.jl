@@ -32,6 +32,18 @@ uq_family(::BayesVEM) = :chain
 uq_family(::MCMC) = :chain
 uq_family(::VI) = :chain
 
+# The leverage correction is derived for the likelihood alone: no weights, priors, penalties.
+function _check_cr_fit(res::FitResult, vcov::Symbol, penalty)
+    m, dm = get_method(res), get_data_model(res)
+    m isa Union{MLE, Laplace, FOCEI, GHQuadrature} ||
+        throw(ArgumentError("vcov = :$(vcov) is available for MLE, Laplace, FOCEI and GHQuadrature fits, not for $(nameof(typeof(m))). Use vcov = :sandwich or :hessian."))
+    pen = _resolve_fit_kw(res, penalty, :penalty, NamedTuple())
+    what = dm !== nothing && (dm.weights !== nothing || _has_likelihood_weights(dm)) ? "weights" :
+        !isempty(pen) ? "a penalty" :
+        _fit_kw(res, :extra_objective, nothing) !== nothing ? "an `extra_objective`" : return nothing
+    throw(ArgumentError("vcov = :$(vcov) is not derived for fits with $(what). Use vcov = :sandwich."))
+end
+
 """
     compute_uq(res::FitResult; method, interval, vcov, re_approx, re_approx_method,
                level, pseudo_inverse, hessian_backend, fd_abs_step, fd_rel_step,
@@ -83,7 +95,7 @@ no draw reached.
   `:chain`; profile accepts `:auto`, `:profile`. Each backend implements one interval type,
   so the aliases select the backend's interval rather than a variant of it, and a
   cross-backend alias (e.g. `method=:wald, interval=:equaltail`) is an error.
-- `vcov::Symbol = :auto`: covariance source for Wald UQ (`:hessian` or `:sandwich`).
+- `vcov::Symbol = :auto`: covariance source for Wald UQ (`:hessian`, `:sandwich`, `:cr2` or `:cr3`).
   `:auto` uses `:sandwich` when the `DataModel` has `weights` or `likelihood_weights` and
   `:hessian` otherwise. The sandwich counts an `extra_objective` of the fit as a penalty, not
   as data (with a warning).
@@ -96,6 +108,9 @@ no draw reached.
   intervals and draws of the parameters that load on its negative directions are `NaN`, for
   both choices; a warning names them and the diagnostics list them as
   `indefinite_parameters`.
+  `:cr2` and `:cr3` are sandwiches corrected for the leverage of each batch, with t(N - 1)
+  quantiles for N batches, for fits with few individuals. They are available for `MLE`,
+  `Laplace`, `FOCEI` and `GHQuadrature` fits without weights, penalty and `extra_objective`.
 - `re_approx::Symbol = :auto`: random-effects approximation of the Wald Hessian for `MCEM`/`SAEM`
   (and custom `:wald_re`) fits: `:auto` selects `FOCEI`, or `Laplace` when an outcome
   distribution has no closed-form Fisher information; `:focei` or `:laplace` select one.
@@ -212,7 +227,7 @@ function compute_uq(
     profile_method = _as_symbol(profile_method)
     profile_local_alg = _as_symbol(profile_local_alg)
     for (name, v, allowed) in (
-            ("vcov", vcov, (:auto, :hessian, :sandwich)),
+            ("vcov", vcov, (:auto, :hessian, :sandwich, _WALD_CR...)),
             ("re_approx", re_approx, (:auto, :focei, :laplace)),
             ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :ad_gradient, :fd_gradient)),
         )
@@ -258,10 +273,19 @@ function compute_uq(
             throw(_weighted_uq_error("vcov = :hessian"))
     end
 
+    if dm_w !== nothing && _re_corr(dm_w) !== nothing
+        # one batch only, so there is no sandwich estimate
+        backend in (:wald, :profile) ||
+            _check_re_correlation(dm_w, "compute_uq with method = :$(backend)")
+        backend == :wald && (vcov in (:sandwich, _WALD_CR...) || (vcov == :auto && weighted)) &&
+            _check_re_correlation(dm_w, "compute_uq with vcov = :$(vcov == :auto ? :sandwich : vcov)")
+        re_approx_method isa GHQuadrature &&
+            _check_re_correlation(dm_w, "compute_uq with re_approx_method = GHQuadrature")
+    end
+
     if backend == :wald
         vcov == :auto && (vcov = weighted ? :sandwich : :hessian)
-        vcov in (:hessian, :sandwich) ||
-            error("For Wald UQ, vcov must be :hessian or :sandwich.")
+        vcov in _WALD_CR && _check_cr_fit(res, vcov, penalty)
         vcov == :sandwich && _fit_kw(res, :extra_objective, nothing) !== nothing &&
             @warn "compute_uq: vcov = :sandwich counts the fit's `extra_objective` as a penalty, not as data: it adds curvature, but no variability of the scores. If it stands for data, such as a published result, the standard errors are too small; without weights, vcov = :hessian is then the right choice."
         # every :wald_re Hessian except GHQuadrature's is a Laplace/FOCEI one

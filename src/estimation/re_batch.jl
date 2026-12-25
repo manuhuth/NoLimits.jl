@@ -125,7 +125,7 @@ function _build_constants_cache(dm::DataModel, constants_re::NamedTuple)
     end
     return REConstantsCache(is_const, scalar_vals, vector_vals, owner)
 end
-function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
+@light function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
     cache = dm.re_group_info.laplace_cache
     cache === nothing && return dm.pairing
     re_names = cache.re_names
@@ -135,6 +135,11 @@ function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
     uf = UnionFind(n)
     for ri in eachindex(re_names)
         const_mask = const_cache.is_const[ri]
+        if cache.re_corr !== nothing && haskey(cache.re_corr, re_names[ri])
+            any(const_mask) &&
+                throw(ArgumentError("constants_re cannot fix levels of $(re_names[ri]): its levels are correlated (`re_correlation` of the DataModel)."))
+            foreach(i -> _uf_union!(uf, i, 1), 2:n)
+        end
         seen = zeros(Int, length(const_mask))
         for i in 1:n
             ids = cache.ind_level_ids[i][ri]
@@ -174,11 +179,12 @@ struct RELevelInfo{A, R, P}
     dim::Int
     is_scalar::Bool
     nat_dim::Int
+    chart::Symbol     # :none, :alr (simplex effects) or :log (LogNormal, MvLogNormal)
 end
 RELevelInfo(map, ranges, reps, dim::Int, is_scalar::Bool) =
-    RELevelInfo(map, ranges, reps, dim, is_scalar, dim)
+    RELevelInfo(map, ranges, reps, dim, is_scalar, dim, :none)
 const _REInfo = RELevelInfo
-@inline _is_chart(info::RELevelInfo) = info.nat_dim != info.dim
+@inline _is_chart(info::RELevelInfo) = info.chart !== :none
 
 """
     REBatchInfo
@@ -205,7 +211,7 @@ effects. `batch_infos` is a `Vector{REBatchInfo}`; `const_cache` is the `REConst
 levels fixed through `constants_re` (pass `NamedTuple()` for none). This is the entry point for
 walking the random-effect structure when assembling a custom estimator.
 """
-function build_re_batch_infos(dm::DataModel, constants_re::Union{NamedTuple, AbstractDict})
+@light function build_re_batch_infos(dm::DataModel, constants_re::Union{NamedTuple, AbstractDict})
     constants_re = _normalize_constants_re(dm, _as_namedtuple(constants_re))
     const_cache = _build_constants_cache(dm, constants_re)
     pairing = _build_re_batches(dm, const_cache)
@@ -325,7 +331,10 @@ function _chart_dims(dm::DataModel)
     ]
 end
 
-# Whether the model has a simplex RE (allocation-free form of `_chart_dims(dm) != dims`).
+const _LOG_RE_TYPES = (:LogNormal, :MvLogNormal)
+_has_log_chart(dm::DataModel) = any(in(_LOG_RE_TYPES), values(get_re_types(dm.model.random.random)))
+
+# Whether some random effect is simplex-valued. Log-normal effects: `_has_log_chart`.
 function _has_chart(dm::DataModel)
     cache = dm.re_group_info.laplace_cache
     cache === nothing && return false
@@ -337,10 +346,36 @@ function _has_chart(dm::DataModel)
     return false
 end
 
+# Chart per random effect. `logs`: LogNormal and MvLogNormal effects in log b, where their prior is
+# Gaussian. For everything that belongs to the objective of Laplace and FOCEI; quadrature, VEM and
+# the EM methods keep b.
+function _chart_kinds(dm::DataModel, logs::Bool)
+    cache = dm.re_group_info.laplace_cache
+    types = get_re_types(dm.model.random.random)
+    cdims = _chart_dims(dm)
+    return Symbol[
+        cdims[ri] != cache.dims[ri] ? :alr :
+            logs && getfield(types, re) in _LOG_RE_TYPES ? :log : :none
+            for (ri, re) in enumerate(cache.re_names)
+    ]
+end
+
+# Writes the natural value of the chart coordinates u[r] into vals[pos:...].
+@inline function _chart_inverse!(vals, pos::Int, u, r::UnitRange{Int}, chart::Symbol)
+    if chart === :log
+        @inbounds for (j, k) in enumerate(r)
+            vals[pos + j - 1] = exp(u[k])
+        end
+    else
+        _rare(_alr_inverse!)(vals, pos, u, r)
+    end
+    return vals
+end
+
 # Chart layout of a natural-layout batch: same levels and order, simplex REs on `nat_dim - 1`
 # coordinates. Returns `info` itself when nothing changes.
-function _chart_batch_info(info::REBatchInfo, cdims::Vector{Int})
-    all(ri -> get_dim(info.re_info[ri]) == cdims[ri], eachindex(cdims)) && return info
+function _chart_batch_info(info::REBatchInfo, cdims::Vector{Int}, kinds::Vector{Symbol})
+    all(ri -> info.re_info[ri].chart === kinds[ri], eachindex(kinds)) && return info
     pos = 0
     re_info = map(eachindex(cdims)) do ri
         ninfo = info.re_info[ri]
@@ -350,24 +385,25 @@ function _chart_batch_info(info::REBatchInfo, cdims::Vector{Int})
             ranges[li] = (pos + 1):(pos + d)
             pos += d
         end
-        RELevelInfo(ninfo.map, ranges, ninfo.reps, d, ninfo.is_scalar, ninfo.nat_dim)
+        RELevelInfo(ninfo.map, ranges, ninfo.reps, d, ninfo.is_scalar, ninfo.nat_dim, kinds[ri])
     end
     return REBatchInfo(info.inds, identity.(re_info), pos)
 end
 
-function _chart_batch_infos(dm::DataModel, infos::AbstractVector)
+@once function _chart_batch_infos(dm::DataModel, infos::AbstractVector; logs::Bool = false)
     cache = dm.re_group_info.laplace_cache
     (cache === nothing || isempty(infos)) && return infos
-    cdims = _chart_dims(dm)
-    cdims == cache.dims && return infos
-    return REBatchInfo[_chart_batch_info(info, cdims) for info in infos]
+    cdims, kinds = _chart_dims(dm), _chart_kinds(dm, logs)
+    all(==(:none), kinds) && return infos
+    return REBatchInfo[_chart_batch_info(info, cdims, kinds) for info in infos]
 end
-_chart_batch_info(dm::DataModel, info::REBatchInfo) = only(_chart_batch_infos(dm, REBatchInfo[info]))
+_chart_batch_info(dm::DataModel, info::REBatchInfo; logs::Bool = false) =
+    only(_chart_batch_infos(dm, REBatchInfo[info]; logs))
 
 # Chart-layout batch infos of the Laplace family (as `build_re_batch_infos`).
-function _build_re_chart_batch_infos(dm::DataModel, constants_re)
+@once function _build_re_chart_batch_infos(dm::DataModel, constants_re; logs::Bool = false)
     pairing, infos, const_cache = build_re_batch_infos(dm, constants_re)
-    return pairing, _chart_batch_infos(dm, infos), const_cache
+    return pairing, _chart_batch_infos(dm, infos; logs), const_cache
 end
 
 _natural_n_b(info::REBatchInfo) =
@@ -381,7 +417,7 @@ function _natural_from_chart(cinfo::REBatchInfo, u::AbstractVector)
     pos = 0
     for ri in cinfo.re_info, r in ri.ranges
         if _is_chart(ri)
-            _rare(_alr_inverse!)(b, pos + 1, u, r)
+            _chart_inverse!(b, pos + 1, u, r, ri.chart)
         else
             copyto!(b, pos + 1, u, first(r), ri.nat_dim)
         end
@@ -393,13 +429,18 @@ end
 # Inverse of `_natural_from_chart`. A vector that already has the chart length is returned.
 function _chart_from_natural(cinfo::REBatchInfo, b::AbstractVector)
     any(_is_chart, cinfo.re_info) || return b
-    (isempty(b) || length(b) == get_n_b(cinfo)) && return b
+    # a log chart has the natural length: the caller must know the layout of b
+    (isempty(b) || (length(b) == get_n_b(cinfo) && !any(ri -> ri.chart === :log, cinfo.re_info))) && return b
     length(b) == _natural_n_b(cinfo) ||
         error("Random-effect vector of length $(length(b)) does not match the batch (natural length $(_natural_n_b(cinfo))).")
     u = Vector{eltype(b)}(undef, get_n_b(cinfo))
     pos = 0
     for ri in cinfo.re_info, r in ri.ranges
-        if _is_chart(ri)
+        if ri.chart === :log
+            for (j, k) in enumerate(r)
+                u[k] = log(max(b[pos + j], zero(eltype(b))))   # outside the support: -Inf
+            end
+        elseif _is_chart(ri)
             lref = log(b[pos + ri.nat_dim])
             for (j, k) in enumerate(r)
                 u[k] = log(b[pos + j]) - lref
@@ -491,10 +532,10 @@ function _build_eta_ind_fast!(
                 error("Missing random effect value for $(re) level $(cache.re_index[ri].levels[id]).")
             r = info.ranges[b_idx]
             if info.is_scalar
-                @inbounds vals[out_pos] = b[first(r)]
+                @inbounds vals[out_pos] = info.chart === :log ? exp(b[first(r)]) : b[first(r)]
                 out_pos += 1
             elseif _is_chart(info)
-                _rare(_alr_inverse!)(vals, out_pos, b, r)
+                _chart_inverse!(vals, out_pos, b, r, info.chart)
                 out_pos += info.nat_dim
             else
                 d = info.dim
@@ -561,10 +602,10 @@ function _build_eta_ind_het(
                     error("Missing random effect value for $(re) level $(cache.re_index[ri].levels[id]).")
                 r = info.ranges[b_idx]
                 if info.is_scalar
-                    vals[pos] = b[first(r)]
+                    vals[pos] = info.chart === :log ? exp(b[first(r)]) : b[first(r)]
                     pos += 1
                 elseif _is_chart(info)
-                    _rare(_alr_inverse!)(vals, pos, b, r)
+                    _chart_inverse!(vals, pos, b, r, info.chart)
                     pos += info.nat_dim
                 else
                     for k in r

@@ -363,6 +363,64 @@ end
     @test maximum(abs.(g1 .- g3)) > 1.0e-6
 end
 
+# The inner solve stops at a small step. Next to a collapsed random-effect SD such a step can be
+# a whole SD long; value and outer gradient must not depend on that.
+@testset "value and outer gradient with a collapsed random-effect SD" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            ω = RealNumber(0.4, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+            κ = RandomEffect(Normal(0.0, ω); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η + κ, σ)
+        end
+    end
+    id = repeat(1:6; inner = 3)
+    y = [0.2 + 0.05 * i + 0.03 * j for i in 1:6 for j in 1:3]
+    # one site per individual: dense batches; three individuals per site: block-arrow batches
+    for site in (id, (id .+ 2) .÷ 3)
+        df = DataFrame(ID = id, SITE = site, t = repeat(1.0:3.0, 6), y = y)
+        dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+        exact(θ) = logpdf(
+            MvNormal(fill(θ[1], 18), Symmetric(θ[3]^2 * I + θ[2]^2 .* ((id .== id') .+ (site .== site')))), y
+        )
+        for ω in (0.4, 1.0e-3, 1.0e-5), curvature in (ExactHessianCurvature(), FisherInformationCurvature(true))
+            θ = ComponentArray(a = 0.5, ω = ω, σ = 0.3)
+            # no multistart: the solve starts at the prior mean, at 1e-5 less than 1e-8 from the mode
+            inner = NewtonInner(; curvature = curvature, x_abstol = 1.0e-8)
+            opts = EBEOptions(; optimizer = inner, grad_tol = 1.0e10)
+            value, grad = laplace_marginal_gradient(dm, θ; curvature = curvature, ebe_options = opts)
+            @test value ≈ exact([0.5, ω, 0.3]) rtol = 1.0e-8
+            # at 1e-5 the derivative for ω itself still depends on how exact the mode is
+            k = ω > 1.0e-4 ? (1:3) : [1, 3]
+            @test collect(grad)[k] ≈ ForwardDiff.gradient(exact, [0.5, ω, 0.3])[k] rtol = 1.0e-6
+        end
+        # objective at x, at y2 with dual numbers, at x: the modes stored in between belong to y2
+        lap = NoLimits.Laplace()
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+        ebe() = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        obj(θ, e) = NoLimits._laplace_objective_only(
+            dm, infos, θ, cc, llc, e; inner = lap.inner, hessian = lap.hessian, cache_opts = lap.cache,
+            multistart = lap.multistart, rng = Xoshiro(1), serialization = NoLimits.EnsembleSerial()
+        )
+        partials(θ, e) = ForwardDiff.gradient(v -> obj(ComponentArray(v, getaxes(θ)), e), collect(θ))
+        x, y2, e = ComponentArray(a = 0.5, ω = 0.4, σ = 0.3), ComponentArray(a = 0.8, ω = 0.2, σ = 0.3), ebe()
+        fx = obj(x, e)
+        @test partials(x, e) ≈ partials(x, ebe())
+        partials(y2, e)
+        @test obj(x, e) ≈ fx rtol = 1.0e-10
+    end
+end
+
 # ── NewtonInner inner optimizer (folded from estimation_newton_inner) ────────
 # NewtonInner is the default inner-EBE optimizer of Laplace and FOCEI. These tests
 # check that (1) NewtonInner() gives the fits of the default within inner-solver
@@ -1185,6 +1243,25 @@ end
         @test NoLimits.get_objective(r) == Inf
         @test NoLimits.get_converged(r) === false
     end
+
+    # Finite only in the solve after the optimizer, which saw a constant and reports success.
+    dm = fx_pois_dm()
+    n, from, to = Ref(0), Ref(typemax(Int)), Ref(typemax(Int))
+    extra(θ) = (n[] += 1; from[] <= n[] <= to[] ? 0.0 : Inf)
+    fit(m) = (n[] = 0; fit_model(dm, m; extra_objective = extra))
+    m = NoLimits.Laplace()
+    from[] = 0
+    ref = fit(m)
+    from[] = typemax(Int)
+    @test !NoLimits.get_converged(fit(m))
+    from[] = n[]      # its last call: the fit goes on from there
+    r = fit(m)
+    @test NoLimits.get_converged(r)
+    @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+    to[] = from[]     # and stops where the objective is infinite again
+    logs, r = Test.collect_test_logs(() -> fit(m); min_level = Base.CoreLogging.Warn)
+    @test NoLimits.get_converged(r) === false
+    @test any(l -> occursin("never became finite", string(l.message)), logs)
 end
 
 # Optimization.jl builds a fused AD `fg!` from the objective whenever the
@@ -1362,4 +1439,176 @@ end
         @test NoLimits.get_params(res2; scale = :transformed) ==
             NoLimits.get_params(res; scale = :transformed)
     end
+end
+
+@testset "small Cholesky factorization agrees with LAPACK" begin
+    rng = Random.Xoshiro(1)
+    for n in (1, 3, 16, 17)      # LAPACK above 16
+        X = randn(rng, n, n)
+        A = Matrix(Symmetric(X * X' + I))
+        b = randn(rng, n)
+        C, L = NoLimits._small_cholesky(Symmetric(A)), cholesky(Symmetric(A))
+        @test C.info == 0 && C.U ≈ L.U
+        @test NoLimits._small_ldiv(C, b) ≈ L \ b
+        @test NoLimits._small_ldiv(C, A) ≈ I(n)
+        for d in (-1.0, 0.0, NaN, Inf)
+            A[n, n] = d
+            @test NoLimits._small_cholesky(Symmetric(A)).info == cholesky(Symmetric(A); check = false).info
+        end
+    end
+end
+
+@testset "Laplace gradient on fixed-size arrays (laplace_static.jl)" begin
+    for dm in (fx_re_dm(), fx_pois_dm(), fx_recov_dm())
+        θ = NoLimits.get_params(dm; scale = :untransformed)
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        cache = build_ll_cache(dm)
+        plan = NoLimits._st_plan(dm, infos, θ, cc, cache)
+        @test plan isa NoLimits._StPlan
+        ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        b = [0.1]      # not the mode: the first-order term of the gradient counts
+        H = ForwardDiff.hessian(x -> NoLimits._laplace_logf_batch(dm, infos[2], θ, x, cc, cache), b)
+        NoLimits._laplace_store_mode_hess!(ebe.hess_cache, 2, b, H, NaN, ExactHessianCurvature())
+        rs = NoLimits._st_grad_term(plan, dm, infos[2], θ, b, cache, ebe, 2)
+        rd = NoLimits._laplace_grad_batch(
+            dm, infos[2], θ, b, cc, cache, nothing, 2; hmode = NoLimits.ExactHessianCurvature()
+        )
+        @test rs.logf ≈ rd.logf && rs.logdet ≈ rd.logdet
+        @test collect(rs.grad) ≈ collect(rd.grad)
+    end
+    # shared effects take the general way
+    dm = fx_mg_dm()
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test NoLimits._st_plan(dm, infos, NoLimits.get_params(dm; scale = :untransformed), cc, build_ll_cache(dm)) === nothing
+end
+
+@testset "second phase of the default outer optimizer (newton_end.jl)" begin
+    H, g = [2.0 0.3; 0.3 1.0], [1.0, -2.0]
+    p, decrease, pd = NoLimits._trust_region_step(H, g, 100.0)
+    @test pd && p ≈ -(H \ g) && decrease ≈ dot(g, H \ g) / 2
+    # on the boundary; the others are not convex, with (almost) no gradient along the negative curvature
+    N = [-1.0 0.0; 0.0 1.0]
+    for (A, g, Δ) in (
+            (H, g, 0.5), ([1.0 0.0; 0.0 -0.5], g, 0.5), (N, [1.0e-10, 0.0], 1.0), (N, [0.0, 0.0], 1.0),
+            (N, [0.0, 1.0], 1.0), (N, [-1.0e-20, 0.5], 2.0),
+        )
+        q(x) = dot(g, x) + dot(x, A * x) / 2
+        p, decrease, _ = NoLimits._trust_region_step(A, g, Δ)
+        @test norm(p) ≈ Δ && decrease ≈ -q(p)
+        @test all(a -> q(p) <= q(Δ .* [cos(a), sin(a)]) + 1.0e-8, range(0, 2π; length = 200))
+    end
+    @test NoLimits._trust_region_step(N, [1.0e-10, 0.0], 1.0)[2] ≈ 0.5
+    # negative curvature within the noise of the Hessian is no direction: the log of an SD at 0
+    @test NoLimits._trust_region_step([-1.0e-6 0.0; 0.0 1.0], [0.0, 0.5], 1.0)[1] ≈ [0.0, -0.5] atol = 1.0e-5
+    # minimum at log.(c), from a start where LBFGS needs more than 5 iterations
+    c = [1.0, 20.0, 300.0]
+    f(x) = sum(exp.(x) .- c .* x)
+    calls = Ref(0)
+    prob = OptimizationProblem(OptimizationFunction((x, _) -> f(x), Optimization.AutoForwardDiff()), zeros(3))
+    sol = NoLimits._newton_end_solve(
+        (cb, u) -> solve(SciMLBase.remake(prob; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+        (G, x) -> (calls[] += 1; G .= exp.(x) .- c; f(x)), zeros(3), 200
+    )
+    @test SciMLBase.successful_retcode(sol) && calls[] > 3     # three for the Hessian, then the steps
+    @test sol.u ≈ log.(c) atol = 1.0e-2
+    @test sol.objective ≈ f(log.(c)) atol = 1.0e-4
+    # started next to a saddle at 0 in its first coordinate, it does not end there
+    fs(x) = x[1]^4 / 4 - x[1]^2 / 2 + sum(exp.(x[2:3]) .- c[2:3] .* x[2:3])
+    gs(x) = [x[1]^3 - x[1]; exp.(x[2:3]) .- c[2:3]]
+    u0 = [1.0e-10, 0.0, 0.0]
+    probs = OptimizationProblem(OptimizationFunction((x, _) -> fs(x), Optimization.AutoForwardDiff()), u0)
+    sol = NoLimits._newton_end_solve(
+        (cb, u) -> solve(SciMLBase.remake(probs; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+        (G, x) -> (G .= gs(x); fs(x)), u0, 200
+    )
+    @test abs(sol.u[1]) ≈ 1 atol = 1.0e-2
+    # nor at (0, 0), where the curvature in the second coordinate turns negative after the start:
+    # the first phase is replaced by its end at u0
+    fv(x) = x[1]^2 / 2 + (x[1] - 0.5) * x[2]^2 + x[2]^4
+    gv(x) = [x[1] + x[2]^2, 2 * (x[1] - 0.5) * x[2] + 4 * x[2]^3]
+    u0 = [1.02, 1.0e-6]
+    probv = OptimizationProblem(OptimizationFunction((x, _) -> fv(x), Optimization.AutoForwardDiff()), u0)
+    sol = NoLimits._newton_end_solve(
+        function (cb, u)
+            s = solve(SciMLBase.remake(probv; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200)
+            u == u0 && ((cb.x, cb.g, cb.f, cb.k, cb.switched) = (copy(u), gv(u), fv(u), 5, true))
+            return s
+        end, (G, x) -> (G .= gv(x); fv(x)), u0, 200
+    )
+    @test sol.objective ≈ -0.125 atol = 1.0e-6
+    # accept! gets the steps that were taken, not the points of the Hessian or rejected steps
+    steps = Tuple{Vector{Float64}, Float64}[]
+    sol = NoLimits._newton_end_solve(
+        (cb, u) -> solve(SciMLBase.remake(prob; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+        (G, x) -> (G .= exp.(x) .- c; f(x)), zeros(3), 200, 3, (x, v) -> push!(steps, (copy(x), v))
+    )
+    @test steps[end] == (sol.u, sol.objective)
+    @test all(((x, v),) -> v == f(x), steps) && issorted(last.(steps); rev = true)
+    # no Hessian: the optimizer alone
+    calls[] = 0
+    sol = NoLimits._newton_end_solve(
+        (cb, u) -> solve(SciMLBase.remake(prob; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+        (G, x) -> (calls[] += 1; f(x)), zeros(3), 200, 0
+    )
+    @test calls[] == 0 && sol.u ≈ log.(c)
+    # a whole fit against the optimizer alone
+    res = fit_model(fx_pois_dm(), NoLimits.Laplace())
+    ref = fit_model(fx_pois_dm(), NoLimits.Laplace(; optim_kwargs = (; maxiters = 500, reltol = 1.0e-10)))
+    @test NoLimits.get_converged(res)
+    @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+end
+
+struct _PersonCurvature <: AbstractCurvature end
+
+@testset "random effects inside the person: one individual per combination of levels (cells.jl)" begin
+    df(sites) = DataFrame(
+        ID = repeat(1:3, inner = 2sites), SITE = repeat(1:(3sites), inner = 2), t = repeat(0.0:1.0, 3sites),
+        y = 1 .+ 0.4 .* sin.(1.3 .* (1:(6sites))), w = 1.0
+    )
+    mk(sites = 8; kw...) = DataModel(fx_mg_model(), df(sites); primary_id = :ID, time_col = :t, kw...)
+    dm, dmw = mk(), mk(; weights = :w)     # weights take the way per person
+    cells(dm, min_effects) = NoLimits._cell_data_model(dm, (min_effects, 10))
+    @test length(get_individuals(cells(dm, 7))) == 24
+    @test cells(mk(4), 7) === nothing      # five effects per person: slower
+    @test cells(dmw, 0) === nothing
+    @test cells(fx_re_dm(), 0) === nothing
+    # messages name the individuals by the columns of the user
+    @test NoLimits.get_primary_id(cells(dm, 7)) === Symbol("ID, SITE")
+    @test NoLimits._individual_id(cells(dm, 7), 1) == "(1, 1)"
+    @test NoLimits._cell_data_model(dm, ExactHessianCurvature()) isa DataModel
+    @test NoLimits._cell_data_model(dm, _PersonCurvature()) === nothing     # may index persons
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        r, rw = fit_model(dm, method), fit_model(dmw, method)
+        @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(rw) rtol = 1.0e-6
+        @test collect(NoLimits.get_params(r; scale = :untransformed)) ≈
+            collect(NoLimits.get_params(rw; scale = :untransformed)) rtol = 1.0e-3
+        re, rew = NoLimits.get_random_effects(r), NoLimits.get_random_effects(rw)
+        @test keys(re) == keys(rew)
+        for k in keys(re)
+            @test re[k][!, 1] == rew[k][!, 1]
+            @test re[k][!, end] ≈ rew[k][!, end] rtol = 1.0e-3
+        end
+        # standard errors at the same estimate: by person, and from the exact likelihood
+        θ̂ = NoLimits.get_params(r; scale = :untransformed)
+        V(d; kw...) = NoLimits.get_uq_vcov(
+            compute_uq(NoLimits.build_fit_result(d, method, θ̂; objective = 1.0); n_draws = 2, kw...); scale = :transformed
+        )
+        @test V(dm; vcov = :sandwich) ≈ V(dmw; vcov = :sandwich) rtol = 1.0e-5
+        d = df(8)
+        S = (d.ID .== d.ID') .+ (d.SITE .== d.SITE')
+        exact(x) = -logpdf(MvNormal(fill(x[1], length(d.y)), Symmetric(exp(2 * x[2]) * I + S)), d.y)
+        @test V(dm) ≈ inv(ForwardDiff.hessian(exact, [θ̂.a, log(θ̂.σ)])) rtol = 1.0e-6
+    end
+    # no effect of the person (P), so the combinations are batches of their own: the sandwich sums
+    # its scores per person
+    person(d) = (d.P = (d.ID .+ 1) .÷ 2; d)
+    dp = DataModel(
+        fx_mg_model(), person(vcat(df(8), DataFrames.transform(df(8), :ID => (x -> x .+ 3) => :ID, :SITE => (x -> x .+ 24) => :SITE)));
+        primary_id = :P, time_col = :t
+    )
+    curv = ExactHessianCurvature()
+    @test NoLimits._cells_or_persons(dp, curv, NamedTuple()) !== dp
+    @test NoLimits._cells_or_persons(dp, curv, NamedTuple(), true) === dp
+    @test NoLimits._cells_or_persons(dm, curv, NamedTuple(), true) !== dm
+    @test NoLimits._cells_or_persons(dmw, curv, NamedTuple()) === dmw
 end

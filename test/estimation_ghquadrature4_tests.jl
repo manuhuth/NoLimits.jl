@@ -664,7 +664,17 @@ end
             @test log(sum(p -> exp(p[1]) * pdf(p[2], x), ps)) ≈ logpdf(d, x) rtol = 1.0e-10
         end
     end
-    @test !any(NoLimits._kink_composite, (L, truncated(L, -1.0, 2.0), MixtureModel([Normal(), Normal(1.0)])))
+    @test !any(NoLimits._kink_composite, (L, truncated(L, -1.0, 2.0), MixtureModel([Normal()], [1.0]), Normal()))
+    @test NoLimits._kink_composite(MixtureModel([Normal(), Normal(1.0)]))
+    @test NoLimits._nest_mix_possible(MixtureModel([Normal(), Normal(1.0)]))
+    @test !NoLimits._nest_mix_possible(MixtureModel([Cauchy(), Cauchy(1.0)]))
+    # exact and expected curvature of a component: a term far above the other one is bounded
+    bounded(v) = NoLimits._kink_bounded((v = v, g = [5.0]), grad -> (v = 1.0, g = grad ? [2.0] : nothing))
+    @test bounded(1.2) == (v = 1.2, g = [5.0])
+    @test bounded(9.0).v ≈ 1.5 && bounded(-9.0).v == -9.0 && bounded(Inf) == (v = 1.5, g = [2.0])
+    for v in (1.3, 1.6, 0.6)
+        @test (bounded(v + 1.0e-6).v - bounded(v - 1.0e-6).v) / 2.0e-6 ≈ (bounded(v).g[1] - 2) / 3 rtol = 1.0e-6
+    end
     # the weights are the masses of the components between the bounds, by the midpoint rule
     # over the components (#629)
     m = [w * sum(x -> pdf(c, x), -0.4995:0.001:2.0) for (w, c) in zip(probs(tmix), components(tmix))]
@@ -742,6 +752,83 @@ end
     for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5, o = 0.01), ComponentArray(a = 1.0, σ = 0.2, b = 500.0, o = 0.5))
         @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ)
         @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dms, θ; level = 2)
+    end
+end
+
+@testset "mixtures of normal random effects are integrated by component" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            m = RealNumber(0.6)
+            s = RealNumber(0.25; scale = :log)
+            o = RealNumber(0.3; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(-0.8, s), Normal(m, 0.5)], [0.4, 0.6]); column = :ID)
+            γ = RandomEffect(Normal(0.0, o); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η + γ, 0.4)
+        end
+    end
+    id, y = repeat(1:4; inner = 2), [-0.9, -0.4, 0.8, 1.1, 0.1, -0.2, 0.3, 0.9]
+    # linear in the random effects: sum over all combinations of the components of a site
+    function exact(v, site)
+        m, s, o = v
+        return sum(unique(site)) do u
+            r = findall(==(u), site)
+            ids = unique(id[r])
+            l = map(vec(collect(Iterators.product(fill(1:2, length(ids))...)))) do c
+                k = [c[findfirst(==(id[i]), ids)] for i in r]
+                S = [o^2 + (i == j) * 0.16 + (id[i] == id[j]) * (k[p] == 1 ? s : oftype(s, 0.5))^2 for (p, i) in enumerate(r), j in r]
+                sum(j -> log((0.4, 0.6)[j]), c) + logpdf(MvNormal([j == 1 ? oftype(m, -0.8) : m for j in k], Symmetric(S)), y[r])
+            end
+            maximum(l) + log(sum(exp, l .- maximum(l)))
+        end
+    end
+    θ = ComponentArray(m = 0.6, s = 0.25, o = 0.3)
+    for site in (id, [1, 1, 1, 1, 2, 2, 2, 2])   # one and two persons per site
+        dm = DataModel(model, DataFrame(ID = id, SITE = site, t = repeat(1.0:2.0, 4), y = y); primary_id = :ID, time_col = :t)
+        gx = ForwardDiff.gradient(v -> exact(v, site), collect(θ))
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
+            v, g = NoLimits.objective_and_gradient(m, dm, θ)
+            @test v ≈ exact(collect(θ), site) rtol = 1.0e-8
+            @test collect(g) ≈ gx rtol = 1.0e-6
+        end
+    end
+
+    # Data that contradict a component: with the exact curvature it has no integral (two persons at
+    # a site), and a weight of 0 adds nothing to the value, but its derivative counts.
+    steep = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            q = RealNumber(0.1)
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(0.0, 0.1), Normal(0.0, 3.0)], [1 - q, q]); column = :ID)
+            γ = RandomEffect(Normal(0.0, 0.3); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(exp(η + γ), 3.0)
+        end
+    end
+    z = -12.0:0.005:12.0
+    person(q, y, g) = 0.005 * sum(((1 - q) * pdf(Normal(0, 0.1), x) + q * pdf(Normal(0, 3), x)) * pdf(Normal(exp(x + g), 3), y) for x in z)
+    log_lik(q, ys) = log(0.05 * sum(pdf(Normal(0, 0.3), g) * prod(y -> person(q, y, g), ys) for g in -1.8:0.05:1.8))
+    for site in ([1, 1], [1, 2])
+        dm = DataModel(steep, DataFrame(ID = 1:2, SITE = site, t = 0.0, y = [4.0, 4.2]); primary_id = :ID, time_col = :t)
+        ex(q) = site[1] == site[2] ? log_lik(q, [4.0, 4.2]) : log_lik(q, [4.0]) + log_lik(q, [4.2])
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 5))
+            f(q) = NoLimits.objective_and_gradient(m, dm, ComponentArray(q = q))
+            @test f(0.1)[1] ≈ ex(0.1) atol = 0.3
+            v, g = f(0.0)
+            @test v ≈ ex(0.0) atol = 0.05
+            @test g.q ≈ (f(1.0e-6)[1] - v) / 1.0e-6 rtol = 1.0e-3
+        end
     end
 end
 

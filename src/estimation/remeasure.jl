@@ -1686,6 +1686,7 @@ not checked.
 function _ghq_validate_re_distributions(
         dm::DataModel, method_label::AbstractString = "GHQuadrature", infos = nothing
     )
+    _check_re_correlation(dm, method_label)
     re = get_random(get_model(dm))
     re_t = get_re_types(re)
     isempty(re_t) && return

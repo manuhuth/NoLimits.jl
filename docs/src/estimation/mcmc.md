@@ -65,13 +65,58 @@ df = DataFrame(
 
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
-method = NoLimits.MCMC(;
-    sampler=Turing.NUTS(0.75),
-    turing_kwargs=(n_samples=500, n_adapt=250, progress=false),
-)
-
-res = fit_model(dm, method)
+res = fit_model(dm, NoLimits.MCMC())
 ```
+
+## Default Sampler
+
+`MCMC()` runs one chain of Turing's NUTS (the no-U-turn sampler), `NUTS(0.75)`, with 500 warm-up
+iterations and 1000 kept draws. The chain starts at the initial values declared in `@fixedEffects` or at
+`theta_0_untransformed`, for example the estimate of another fit, and random effects start at draws from their
+distribution.
+
+## Sampler from a BayesVEM Fit
+
+For a model with random effects, `MCMC(; sampler = :bayesvem)` first fits [`BayesVEM`](bayesvem.md) and
+then samples with NUTS in coordinates taken from that fit:
+
+1. The fit gives a Gaussian approximation of the posterior: of the fixed effects on their
+   transformed scale, and of the random effects of each batch of individuals given the fixed effects.
+2. Four chains start at draws of this approximation. Each runs `n_adapt ÷ 3` warm-up iterations and
+   `n_adapt ÷ 3` pilot iterations. The pilot draws of all chains correct location, scale and
+   correlations of the coordinates.
+3. Each chain adapts its step size in the corrected coordinates for the rest of `n_adapt` (300 in
+   total by default) and then keeps `n_samples` draws (1000 by default).
+
+The draws follow the exact posterior also where the approximation is poor; a poor approximation only
+costs time. The time per gradient grows linearly with the number of individuals. The chains run in
+parallel if Julia has several threads (`julia -t 4`), unless `turing_kwargs` has
+`parallel = MCMCSerial()` or `serialization` is `EnsembleSerial()`.
+`get_notes(res).time_fit` is the time of the BayesVEM fit in seconds.
+
+An `ArgumentError` names the reason if this sampler cannot be used. It needs
+
+- a model with random effects, with at least one free fixed effect and one free level,
+- no `adtype`, no `extra_objective`, no `weights` other than 1, and no key of `turing_kwargs` other than
+  `n_samples`, `n_adapt`, `n_chains`, `nchains`, `parallel` (`MCMCSerial()` or `MCMCThreads()`),
+  `progress` and `verbose`,
+- no `RealLiePSDMatrix` with `blocks` or `fix_eigenvalues`,
+- priors without mass outside the domain of the parameter's scale, so for example no `Normal`
+  prior with `scale = :log`,
+- at most 50 random effects in each batch of individuals that share some (no large crossed designs),
+- a BayesVEM fit that succeeds.
+
+## Convergence
+
+`get_converged(res)` is `true` if the largest R-hat of the fixed effects is at most 1.05 and their
+smallest effective sample size (bulk and tail) is at least 400 (Vehtari et al. 2021). Otherwise it is
+`false` and a warning gives both numbers, which `get_diagnostics(res).convergence` stores as `rhat`
+and `ess`. A run with fewer than 10 kept draws is never converged.
+
+R-hat compares the halves of all chains. With a single chain, the default, it finds a chain that still drifts, but it
+cannot show that the chain has missed a part of the posterior. Run several chains for results that
+matter: `MCMC(; turing_kwargs = (; n_chains = 4))`. Chains that all start at the same values
+can still miss the same mode and agree. Compare fits from different `theta_0_untransformed` if you expect several modes.
 
 ## Constructor Options
 
@@ -95,7 +140,8 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 
 | Sampler kind | Default `n_samples` | Default `n_adapt` |
 | --- | --- | --- |
-| `NUTS` | `1000` | `500` |
+| `NUTS` (the default) | `1000` | `500` |
+| `:bayesvem` | `1000` | `300` |
 | `HMC` | `1500` | `0` |
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
@@ -110,7 +156,8 @@ Turing discards the adaptation iterations by default. If they are kept (`discard
 
 - `sampler` is passed directly to `Turing.sample`. For `NUTS`, the adaptation count comes from `n_adapt` (see above), not from the sampler.
 - `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples`, `n_adapt`, `n_chains`, `nchains` and `parallel`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
-- `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
+- `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The default is one chain, and four with `sampler = :bayesvem`. The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
+- The free fixed effects start at `theta_0_untransformed` or, without it, at the initial values declared in `@fixedEffects`; the random effects start at draws from their distribution. If a declared value lies outside the support of its prior, Turing starts at random (uniform on (-2, 2) in the unconstrained space).
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
 - `adtype` sets the automatic differentiation backend of the default `NUTS(0.75)` sampler. A gradient-based sampler you pass carries its own backend (e.g. `NUTS(0.75; adtype = AutoForwardDiff())`); an `adtype` that differs from it raises an error, and a gradient-free sampler ignores it with a warning.
@@ -124,27 +171,12 @@ The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword 
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
-- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects. Otherwise they start at random values, not at the initial values of the model (see [Start Values and Convergence](#Start-Values-and-Convergence)). Each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
+- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects: of the BayesVEM fit with [`sampler = :bayesvem`](#Sampler-from-a-BayesVEM-Fit), of every chain otherwise. For Turing's samplers each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
 - **`store_data_model`** - If `true`, stores the `DataModel` inside the `FitResult` for use by downstream accessor functions.
 
 Not supported:
 
 - **`penalty`** - Raises an error. Use `MAP` for penalized inference.
-
-## Start Values and Convergence
-
-By default one chain runs, and it starts at random values: for gradient-based samplers such as `NUTS`, Turing draws every fixed and random effect uniformly from (-2, 2) on the unconstrained scale. In nonlinear models such a start can be far from the posterior, and the chain can stay there. NoLimits does not check this: `get_converged(res)` is `missing`. Start at a fit, run several chains and compare them:
-
-```julia
-fit = fit_model(dm, NoLimits.Laplace())
-res = fit_model(
-    dm, NoLimits.MCMC(; turing_kwargs=(n_samples=1000, n_adapt=500, n_chains=4));
-    theta_0_untransformed=get_params(fit; scale=:untransformed),
-)
-
-using MCMCChains   # add it once with Pkg.add("MCMCChains")
-summarystats(get_chain(res))   # the `rhat` values should be close to 1
-```
 
 ## Pattern: Fix Known Random-Effect Levels (`constants_re`)
 
@@ -276,7 +308,7 @@ observed = get_observed(res)
 diagnostics = get_diagnostics(res)
 ```
 
-There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density), and `get_converged(res)` returns `missing`.
+There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density). `get_converged(res)` is described under [Convergence](#Convergence).
 
 The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean (for a structured `RealLiePSDMatrix` with pinned eigenvalues mapped back into the structured set, see [Structured Lie Covariance Blocks](#Structured-Lie-Covariance-Blocks)). For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
 

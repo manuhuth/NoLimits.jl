@@ -348,6 +348,7 @@ function _ghq_batch_ll(
         fallback::Bool = true, inner::NamedTuple = NamedTuple(),
         n_prior::Union{Nothing, Base.RefValue{Int}} = nothing,   # counts batches whose rule misses the mode
         scale::NamedTuple = NamedTuple(),   # `_ghq_scale_kwargs` of the method
+        fisher::Bool = false,   # scale the nodes by the expected curvature
         xtab = nothing   # `_refree_table` at θu_re (#406)
     )
     level === :auto && (level = _ghq_auto_batch_level(dm, info))
@@ -384,7 +385,7 @@ function _ghq_batch_ll(
     re_measure = try
         m = build_re_measure_from_batch(info, θu_re, const_cache, dm, ll_cache)
         mc = _ghq_adaptive_measure(
-            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner, scale = scale
+            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner, scale = scale, fisher = fisher
         )
         mc === nothing && n_prior !== nothing &&
             _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner) && (n_prior[] += 1)
@@ -405,11 +406,15 @@ function _ghq_kink_mixture_ll(dm, info, θ, const_cache, ll_cache, level, b_star
     v = _kink_foreach_part(dm, info, θ, const_cache, ll_cache, b_star, mix) do dmc, ebe, cc
         bc = ebe.bstar_cache.b_star[1]
         _kink_leaves(mix) ? _ghq_mix_ll(dm, dmc, info, θ, cc, ll_cache, level, bc, mix, fallback) :
-            _ghq_batch_ll(dmc, info, θ, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior, scale = scale)
+            _ghq_batch_ll(
+                dmc, info, θ, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior, scale = scale,
+                fisher = _kink_has_fisher(dmc, info, θ, bc, cc, ll_cache)
+            )
     end
     any(isnothing, v) && return nothing
-    any(==(-Inf), v) && return -Inf
-    return _edge_lse(v .+ _kink_logweights(dm, info, θ, ll_cache, mix))
+    lw = _kink_logweights(dm, info, θ, ll_cache, mix)
+    any(k -> v[k] == -Inf && _kink_weighs(lw[k]), eachindex(v)) && return -Inf
+    return _kink_lse(lw, v)
 end
 
 # One combination of components of a batch with mixtures that have several levels (#607): the
@@ -438,7 +443,6 @@ function _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b_star, mix)
     coords = something(_edge_coords(dmc, info, θf, b, ll_cache), (Int[], Int[], Bool[]))
     ef = _edge_values(dmc, info, θf, ll_cache, coords)
     b = Vector{Float64}(_edge_snap(b, coords, ef))
-    H0 = _laplace_hessian_b(dmc, info, θf, b, const_cache, ll_cache, nothing, 1)
     F = _LaplaceLogfBatch(dmc, info, θ, const_cache, ll_cache)
     dual = eltype(θ) <: ForwardDiff.Dual
     lvf = _nest_mix_leaves(dm, info, θf, ll_cache, mix)
@@ -446,7 +450,12 @@ function _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b_star, mix)
     e = dual ? _edge_values(dmc, info, θ, ll_cache, coords) : ef
     prior = _NestMixPrior(_CenteredPriorLogf(dmc, info, θ, ll_cache), lv)
     leaves(v) = v === ef ? lvf : lv
-    pieces = _ghq_kink_rule(F, b, H0, coords, ef, e, prior; leaves = leaves)
+    rule(H0) = _ghq_kink_rule(F, b, H0, coords, ef, e, prior; leaves = leaves)
+    pieces = rule(_laplace_hessian_b(dmc, info, θf, b, const_cache, ll_cache, nothing, 1))
+    # with the exact curvature, a component that the data contradict can have no integral
+    pieces === nothing && _kink_has_fisher(dmc, info, θf, b, const_cache, ll_cache) && (
+        pieces = rule(-Matrix{Float64}(_focei_negH_batch(dmc, info, θf, b, const_cache, ll_cache; interaction = true)))
+    )
     return pieces === nothing ? nothing : _KinkSplitREs(pieces)
 end
 
@@ -533,7 +542,12 @@ struct _NestMixPrior{P, L}
     prior::P
     leaves::L
 end
-(f::_NestMixPrior)(b) = f.prior(b) + sum(_logpdf_ad(d, b[j]) - logpdf(s, b[j]) for (j, d, s) in f.leaves)
+(f::_NestMixPrior)(b) = f.prior(b) + sum(_nest_mix_logpdf(d, b[j]) - logpdf(s, b[j]) for (j, d, s) in f.leaves)
+# by component: the derivative of `logpdf` of the mixture in a weight of 0 is NaN
+function _nest_mix_logpdf(d, x)
+    v = [lw + logpdf(c, x) for (lw, c) in _kink_parts(d)]
+    return any(l -> _laplace_value(l) > -Inf, v) ? _edge_lse(v) : first(v)
+end
 
 # Function barrier (#515): the measure is one of several types (prior-centered or adaptive),
 # so everything after its construction runs here with all types known.
@@ -620,7 +634,7 @@ function _ghq_adaptive_measure(
         dm::DataModel, info::REBatchInfo,
         θu_re::ComponentArray, const_cache::REConstantsCache, ll_cache::_LLCache,
         prior_measure::AbstractREMeasure, b_star, H_star = nothing;
-        inner::NamedTuple = NamedTuple(), scale::NamedTuple = NamedTuple()
+        inner::NamedTuple = NamedTuple(), scale::NamedTuple = NamedTuple(), fisher::Bool = false
     )
     # The center and scale are found at Float64 θ; under ForwardDiff they are then lifted
     # to the outer Duals (`_ghq_lift_mode`), so the gradient is that of the rule's value.
@@ -636,15 +650,17 @@ function _ghq_adaptive_measure(
     (b === nothing || length(b) != get_n_b(info)) && return nothing
     mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b)
     mk === nothing || return mk
+    H = fisher ? -Matrix{Float64}(
+            _focei_negH_batch(dm, info, θ_val, Vector{Float64}(b), const_cache, ll_cache; interaction = true)
+        ) : b_star === nothing ? nothing : H_star
     mc = build_centered_re_measure(
-        b, info, 1, θ_val, const_cache, dm, ll_cache;
-        θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star
+        b, info, 1, θ_val, const_cache, dm, ll_cache; θ_prior = θu_re, H_star = H
     )
     mc === nothing && !isempty(scale) && return _ghq_fallback_measure(
         dm, info, θu_re, const_cache, ll_cache, prior_measure, b, scale
     )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
-    cls = _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
+    cls = fisher ? Int8(1) : _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
     if cls != 0
         kinked = Base.invokelatest(_ghq_lift_nonsmooth, dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
         return kinked === nothing ? mc : CenteredREMeasure(kinked..., mc.re_prior_logf, mc.n_b)
@@ -1660,7 +1676,7 @@ end
 # ---------------------------------------------------------------------------
 # The struct is now defined, so this method can reference it safely.
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::GHQuadrature, args...;
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         kwargs...

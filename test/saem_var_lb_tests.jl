@@ -9,6 +9,13 @@ using Random
 
 # ── unit tests ────────────────────────────────────────────────────────────────
 
+@testset "_em_var_lb: the default floor follows small start values" begin
+    θ0 = ComponentArray(σ = 1.0e-6, ω = [0.5, 0.0], a = 1.0e-9)
+    @test NoLimits._em_var_lb(θ0, (:σ, :ω)) ≈ 1.0e-8
+    @test NoLimits._em_var_lb(θ0, (:ω,)) == 1.0e-5
+    @test NoLimits._em_var_lb(θ0, ()) == 1.0e-5
+end
+
 @testset "_saem_build_var_lb_target_set: Normal RE auto-detect" begin
     re_cov_params = (; η = :σ_η)
     re_family_map = (; η = :normal)

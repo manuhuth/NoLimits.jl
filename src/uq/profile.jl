@@ -247,8 +247,8 @@ function _build_uq_obj_re(
         serialization_use::SciMLBase.EnsembleAlgorithm,
         rng::AbstractRNG
     )
-    dm = get_data_model(res)
     method = get_method(res)
+    dm = _cells_or_persons(get_data_model(res), method isa GHQuadrature ? nothing : _ExactHess(), constants_re_use)
     fe = get_fixed(get_model(dm))
     free_names = _free_fixed_names(fe, constants_use)
     θ_hat_u = get_params(res; scale = :untransformed)
@@ -265,7 +265,7 @@ function _build_uq_obj_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
 
     ll_cache = _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use)
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use; logs = !(method isa GHQuadrature))
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))

@@ -52,13 +52,94 @@ function _ba_sub_batch(dm::DataModel, info::REBatchInfo, i::Int, const_cache::RE
             pos += d
             append!(glob, get_ranges(pinfo)[pidx])
         end
-        re_info[ri] = RELevelInfo(_REMap(levels, lti), ranges, reps, d, get_is_scalar(pinfo), pinfo.nat_dim)
+        re_info[ri] = RELevelInfo(_REMap(levels, lti), ranges, reps, d, get_is_scalar(pinfo), pinfo.nat_dim, pinfo.chart)
         lidx[ri] = pl
     end
     return REBatchInfo([i], identity.(re_info), pos), glob, lidx
 end
 
-function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstantsCache)
+# Normal random effects whose levels have a known correlation matrix K (`re_correlation` of the
+# DataModel): joint prior = independent prior * exp(c) with
+# c = -1/2 log det K - 1/2 u'(inv(K) - I)u, u = (b - μ) ./ σ. The coupling is one more term of
+# the block-arrow sum: a last block without own effects that touches the whole shared block.
+
+# Per correlated effect: positions in b, means and SDs of the levels at θ, inv(K) - I.
+function _corr_terms(dm::DataModel, info::REBatchInfo, θ, cache)
+    corr = _re_corr(dm)
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
+    return map([(ri, re) for (ri, re) in enumerate(names) if haskey(corr, re)]) do (ri, re)
+        rinfo = get_re_info(info)[ri]
+        ids = get_levels(get_re_map(rinfo))
+        c = corr[re]
+        ds = [getproperty(_level_re_dists(nothing, dm, rinfo, ri, li, θ_re, cache), re)::Normal for li in eachindex(ids)]
+        (; p = [first(r) for r in get_ranges(rinfo)], μ = [d.μ for d in ds], σ = [d.σ for d in ds], K1 = c.K1[ids, ids], c.ld)
+    end
+end
+
+# The terms at θ and their b-Hessian on the shared block, built once per θ.
+function _ba_corr(st, dm::DataModel, θ, cache)
+    _re_corr(dm) === nothing && return nothing
+    terms = _corr_terms(dm, st.info, θ, cache)
+    H = zeros(length(st.shared), length(st.shared))
+    for t in terms
+        q = [searchsortedfirst(st.shared, j) for j in t.p]
+        H[q, q] .= .-t.K1 ./ (t.σ .* t.σ')
+    end
+    return (; terms, H)
+end
+
+_corr_value(terms, b) = sum(terms) do t
+    u = (b[t.p] .- t.μ) ./ t.σ
+    -(t.ld + dot(u, t.K1, u)) / 2
+end
+function _corr_grad!(g, terms, b)
+    for t in terms
+        g[t.p] .-= (t.K1 * ((b[t.p] .- t.μ) ./ t.σ)) ./ t.σ
+    end
+    return g
+end
+# θ-derivatives of the coupling: of its value, of its b-gradient and of log det(-H) at fixed b.
+function _corr_theta!(grad_logf, Gθ, gld_θ, terms, dm, info, θ, b, cache, Sinv, shared)
+    axs = getaxes(θ)
+    J = ForwardDiff.jacobian(collect(θ)) do x
+        reduce(vcat, [vcat(t.μ, t.σ) for t in _corr_terms(dm, info, ComponentArray(x, axs), cache)])
+    end
+    pos = 0
+    for t in terms
+        n = length(t.p)
+        dμ, dσ = J[(pos + 1):(pos + n), :], J[(pos + n + 1):(pos + 2n), :]
+        pos += 2n
+        u = (b[t.p] .- t.μ) ./ t.σ
+        Ku = t.K1 * u
+        du = .-(dμ .+ u .* dσ) ./ t.σ
+        q = [searchsortedfirst(shared, j) for j in t.p]
+        grad_logf .-= du' * Ku
+        Gθ[t.p, :] .+= Ku ./ t.σ .^ 2 .* dσ .- (t.K1 * du) ./ t.σ
+        w = vec(sum(Sinv[q, q] .* t.K1 ./ (t.σ .* t.σ'); dims = 2))
+        gld_θ .-= 2 .* (dσ' * (w ./ t.σ))
+    end
+    return nothing
+end
+
+# Cold start of a batch with correlated effects: the mode of every individual alone, averaged
+# over the individuals of a level. From the prior means the joint search can end in a worse mode.
+function _corr_own_start(st::_BAStructure, dm::DataModel, θ, const_cache, cache, b0, tctx; kwargs...)
+    s, n = zero(b0), zero(b0)
+    for (k, sub) in enumerate(st.subs)
+        m = st.maps[k]
+        isempty(m) && continue
+        sol = _laplace_try_solve(
+            dm, sub, θ, const_cache, cache, _init_laplace_ad_cache(1), 1, b0[m];
+            tctx = _ba_sub_ctx(st, tctx, k), structure = nothing, pool = nothing, kwargs...
+        )
+        s[m] .+= sol === nothing ? b0[m] : sol.u
+        n[m] .+= 1
+    end
+    return s ./ n
+end
+
+@once function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstantsCache)
     inds = get_inds(info)
     nb = get_n_b(info)
     length(inds) >= 2 || return nothing
@@ -69,23 +150,30 @@ function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstant
     for m in maps, j in m
         count[j] += 1
     end
+    corr = _re_corr(dm)
+    if corr !== nothing      # correlated levels are shared, also when one individual touches them
+        for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm)))), r in get_ranges(get_re_info(info)[ri])
+            haskey(corr, re) && (count[r] .+= 1)
+        end
+    end
     shared = findall(>=(2), count)
     ns = length(shared)
     # The saving is the small sub-batches, also when most effects are shared (crossed groups).
-    ns >= 1 && 2 * min(ns, maximum(length, maps)) <= nb || return nothing
+    # Correlated effects always take this path: the dense one leaves K out of FOCEI's curvature.
+    corr !== nothing || (ns >= 1 && 2 * min(ns, maximum(length, maps)) <= nb) || return nothing
     shpos = zeros(Int, nb)
     shpos[shared] .= 1:ns
     own = [findall(j -> count[j] == 1, m) for m in maps]
     shl = [findall(j -> count[j] >= 2, m) for m in maps]
     return _BAStructure(
-        info, subs, maps, [l for (_, _, l) in built], own, [m[o] for (m, o) in zip(maps, own)], shl,
+        info, subs, corr === nothing ? maps : vcat(maps, [shared]), [l for (_, _, l) in built], own, [m[o] for (m, o) in zip(maps, own)], shl,
         [shpos[m[s]] for (m, s) in zip(maps, shl)], shared,
         maximum(length, maps)
     )
 end
 
 # Structures of `batch_infos`, memoized in the EBE cache (keyed by the batch vector).
-function _ba_structures!(
+@once function _ba_structures!(
         ebe::_LaplaceCache, dm::DataModel, batch_infos::Vector{REBatchInfo},
         const_cache::REConstantsCache
     )
@@ -144,9 +232,12 @@ _ba_shift(jit, d) = Diagonal([jit * (iszero(x) ? one(x) : abs(x)) for x in d])
 function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
     T = eltype(first(Hs))
     ns = length(st.shared)
-    n = length(Hs)
-    D = zeros(T, ns, ns)
-    dD = zeros(T, ns)
+    n = length(st.subs)
+    # a last block beyond the individuals: the correlation term, on the shared block only
+    corr = length(Hs) > n
+    corr && !all(isfinite, last(Hs)) && return nothing
+    D = corr ? Matrix{T}(-last(Hs)) : zeros(T, ns, ns)
+    dD = diag(D)
     chols = Vector{Cholesky{T, Matrix{T}}}(undef, n)
     Ms = Vector{Matrix{T}}(undef, n)
     Bs = Vector{Matrix{T}}(undef, n)
@@ -158,17 +249,17 @@ function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
         o, sl, sg = st.own[k], st.shl[k], st.shg[k]
         Aoo = A[o, o]
         iszero(jit) || (Aoo += _ba_shift(jit, diag(Aoo)))
-        c = cholesky(Symmetric(Aoo), check = false)
+        c = _small_cholesky(Symmetric(Aoo))
         issuccess(c) || return nothing
         Bk = A[o, sl]
-        Mk = c \ Bk
+        Mk = _small_ldiv(c, Bk)
         @views D[sg, sg] .+= A[sl, sl] .- Bk' * Mk
         @views dD[sg] .+= diag(A)[sl]
         chols[k], Ms[k], Bs[k] = c, Mk, Bk
         ld += 2 * sum(log, diag(c.U); init = zero(T))
     end
     iszero(jit) || (D += _ba_shift(jit, dD))
-    cS = cholesky(Symmetric(D), check = false)
+    cS = _small_cholesky(Symmetric(D))
     issuccess(cS) || return nothing
     ld += 2 * sum(log, diag(cS.U))
     return _BAFactor(chols, Ms, Bs, cS, ld)
@@ -199,10 +290,10 @@ function _ba_solve(st::_BAStructure, F::_BAFactor, R::AbstractVecOrMat)
     rs = Matrix{T}(Rm[st.shared, :])
     ys = Vector{Matrix{T}}(undef, length(F.chols))
     for k in eachindex(F.chols)
-        ys[k] = F.chols[k] \ Rm[st.ownglob[k], :]
+        ys[k] = _small_ldiv(F.chols[k], Rm[st.ownglob[k], :])
         rs[st.shg[k], :] .-= F.B[k]' * ys[k]
     end
-    xs = F.S \ rs
+    xs = _small_ldiv(F.S, rs)
     X[st.shared, :] = xs
     for k in eachindex(F.chols)
         X[st.ownglob[k], :] = ys[k] .- F.M[k] * xs[st.shg[k], :]
@@ -217,7 +308,7 @@ function _ba_inverse_block(st::_BAStructure, F::_BAFactor, Sinv::AbstractMatrix,
     m = length(st.maps[k])
     W = zeros(eltype(Sinv), m, m)
     MS = F.M[k] * Sinv[sg, sg]
-    W[o, o] = inv(F.chols[k]) .+ MS * F.M[k]'
+    W[o, o] = _small_ldiv(F.chols[k], Matrix{eltype(W)}(I, length(o), length(o))) .+ MS * F.M[k]'
     W[o, sl] = -MS
     W[sl, o] = -MS'
     W[sl, sl] = Sinv[sg, sg]
@@ -233,6 +324,12 @@ function _ba_sub_ctx(st::_BAStructure, pctx, k::Int)
     return _LaplaceThetaCtx(pctx.θ_re, dists, nothing)
 end
 
+function _ba_sub_ctxs(st::_BAStructure, dm::DataModel, θ, pctx, cache)
+    ctxs = Any[_ba_sub_ctx(st, pctx, k) for k in eachindex(st.subs)]
+    _re_corr(dm) === nothing || push!(ctxs, _ba_corr(st, dm, θ, cache))
+    return ctxs
+end
+
 # Per-individual θ-contexts for one inner solve at fixed θ; `pctx`: the parent's context.
 function _ba_theta_ctxs(
         st::_BAStructure, curvature, dm::DataModel, θ, const_cache, cache, pool, b;
@@ -244,6 +341,7 @@ function _ba_theta_ctxs(
         t = _ba_sub_ctx(st, pctx, k)
         ctxs[k] = _newton_curvature_ctx(curvature, t, dm, sub, const_cache, c, b[st.maps[k]])
     end
+    _re_corr(dm) === nothing || push!(ctxs, _ba_corr(st, dm, θ, cache))
     return ctxs
 end
 
@@ -259,6 +357,7 @@ function _ba_logf(st::_BAStructure, dm::DataModel, θ, b, const_cache, cache, po
     for k in 1:n
         fval += vals[k]
     end
+    _re_corr(dm) === nothing || (fval += _corr_value(ctxs[n + 1].terms, b))
     return fval
 end
 
@@ -301,6 +400,11 @@ function _ba_grad_hess(
     for k in 1:n
         fval += vals[k]
         @views grad[st.maps[k]] .+= gs[k]
+    end
+    if _re_corr(dm) !== nothing
+        fval += _corr_value(ctxs[n + 1].terms, b)
+        _corr_grad!(grad, ctxs[n + 1].terms, b)
+        push!(Hs, ctxs[n + 1].H)
     end
     return fval, grad, Hs
 end
@@ -421,13 +525,18 @@ function _ba_objective_batch(
         isfinite(vals[k]) || return (logf = -Inf, logdet = Inf)
         logf += vals[k]
     end
+    corr = _ba_corr(st, dm, θ, cache)
+    if corr !== nothing
+        logf += _corr_value(corr.terms, b)
+        push!(Hs, corr.H)
+    end
     F = _ba_factor(st, Hs)
     return (logf = logf, logdet = F === nothing ? Inf : F.logdet)
 end
 
 # Dense -H of the objective's curvature at the mode `b` (post-fit checks), summed from the
 # per-individual blocks on a structured batch.
-function _mode_negH(
+@once function _mode_negH(
         ebe_cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache, cache, hmode::_HessMode, pctx
     )
@@ -442,6 +551,8 @@ function _mode_negH(
         mk = st.maps[k]
         @views M[mk, mk] .+= negH(st.subs[k], b[mk], 1, _ba_sub_ctx(st, pctx, k))
     end
+    corr = _ba_corr(st, dm, θ, cache)
+    corr === nothing || (M[st.shared, st.shared] .-= corr.H)
     return M
 end
 
@@ -451,7 +562,7 @@ end
 function _ba_grad_batch(
         st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool,
         bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing, kink = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     n = length(st.subs)
     nb, nθ = length(b), length(θ)
@@ -492,12 +603,18 @@ function _ba_grad_batch(
         ds[k] === nothing && return nothing
         logf += vals[k]
     end
+    corr = _ba_corr(st, dm, θ, cache)
+    if corr !== nothing
+        logf += _corr_value(corr.terms, b)
+        push!(Hs, corr.H)
+    end
     F = _ba_factor(st, Hs)
     F === nothing && return fail
     grad_logf = zeros(nθ)
     Gθ = zeros(nb, nθ)
     gld_θ = zeros(nθ)
     gld_b = zeros(nb)
+    g_b = zeros(nb)
     Sinv = inv(F.S)
     for k in 1:n
         d = ds[k]
@@ -507,6 +624,11 @@ function _ba_grad_batch(
         w = _vech_weights!(Vector{Float64}(undef, _ntri(length(m))), _ba_inverse_block(st, F, Sinv, k))
         gld_θ .-= d.Jθ' * w
         @views gld_b[m] .-= d.Jb' * w
+        d.g === nothing || (@views g_b[m] .+= d.g)
+    end
+    if corr !== nothing
+        _corr_theta!(grad_logf, Gθ, gld_θ, corr.terms, dm, st.info, θ, b, cache, Sinv, st.shared)
+        _corr_grad!(g_b, corr.terms, b)
     end
     # a mode at a kink: active-set derivative (laplace_kink.jl), as on the dense path
     ksens = kink === nothing ? nothing : _restate_sens(
@@ -522,13 +644,14 @@ function _ba_grad_batch(
     Fb = F
     lu_x = nothing
     if !(hmode isa ExactHessianCurvature)
-        Fx = _ba_factor(st, [d.Hex for d in ds])
+        Fx = _ba_factor(st, corr === nothing ? [d.Hex for d in ds] : vcat([d.Hex for d in ds], [corr.H]))
         if Fx === nothing
             Hx = zeros(nb, nb)
             for k in 1:n
                 m = st.maps[k]
                 @views Hx[m, m] .+= ds[k].Hex
             end
+            corr === nothing || (Hx[st.shared, st.shared] .+= corr.H)
             lu_x = _laplace_saddle_lu(Hx)
         else
             Fb = Fx
@@ -536,9 +659,9 @@ function _ba_grad_batch(
     end
     dbdθ = lu_x === nothing ? _ba_solve(st, Fb, Gθ) : lu_x \ Gθ
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
-    corr = vec(gld_b' * dbdθ)
-    grad = grad_logf .- 0.5 .* (gld_θ .+ corr)
-    if hess_sink !== nothing
+    # last term: inexact mode, as in `_laplace_grad_batch`
+    grad = grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * dbdθ)) .+ dbdθ' * g_b
+    if !isempty(hess_sink)
         db = let Fb = Fb, lu_x = lu_x
             G -> lu_x === nothing ? _ba_solve(st, Fb, G) : lu_x \ G
         end
@@ -654,6 +777,7 @@ function _ba_optim_solve(
         for k in 1:n
             @views G[st.maps[k]] .-= gs[k]
         end
+        _re_corr(dm) === nothing || (G .-= _corr_grad!(zeros(length(b)), ctxs[n + 1].terms, b))
         return G
     end
     function hess!(H, b, _)

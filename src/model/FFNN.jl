@@ -206,19 +206,15 @@ end
 (net::FFNN)(x, ::AbstractVector) =
     throw(ArgumentError("FFNN takes one input vector of length $(net.sizes[1]); got $(summary(x)). Pass a vector, e.g. NN([x], ζ) for a scalar or NN(vec(x), ζ) for an array."))
 
-# Plain floating-point evaluations of wide networks go through BLAS: from a hidden width
-# of 16 a BLAS matrix-vector product plus a separate (vectorizable) activation loop is as
-# fast as or faster than the fused scalar loop (one thread, 2026-11 measurements: width 32
-# BLAS 1.9x faster, width 8 scalar 1.6x faster). Dual numbers never reach BLAS, and for
-# them the scalar loop wins at every width measured (up to 64), so they always take it.
-const _FFNN_BLAS_MIN_WIDTH = 16
+# Plain floating-point evaluations of large layers go through BLAS. What counts is the number of
+# weights of a layer, not its width: with 1 input the scalar loop wins at 20, 40 and 80 units
+# (216, 352, 666 ns against 322, 464, 960 ns, one thread, 2026-12), BLAS wins at 32 x 32. Dual
+# numbers never reach BLAS: for them the scalar loop wins at every width measured (up to 64).
+const _FFNN_BLAS_MIN_WEIGHTS = 1024
 function _ffnn_use_blas(net::FFNN, ::Type{T}) where {T}
     T <: LinearAlgebra.BlasFloat || return false
     s = net.sizes
-    for i in 2:(length(s) - 1)
-        s[i] >= _FFNN_BLAS_MIN_WIDTH && return true
-    end
-    return false
+    return any(i -> s[i] * s[i + 1] >= _FFNN_BLAS_MIN_WEIGHTS, 1:(length(s) - 1))
 end
 
 # The scalar loops store activations in `Vector{T}`; callables that change the element
@@ -227,6 +223,20 @@ _ffnn_scalar_ok(net::FFNN, ::Type{T}) where {T} =
     Base.promote_op(net.activation, T) === T && _ffnn_out_ok(net.output_activation, T)
 _ffnn_out_ok(::_FFNNSoftmax, ::Type) = true
 _ffnn_out_ok(f, ::Type{T}) where {T} = Base.promote_op(f, T) === T
+
+function _dense_layers(net::FFNN)
+    s = net.sizes
+    n = length(s) - 1
+    (net.output_activation isa _FFNNSoftmax || !_ffnn_scalar_ok(net, Float64)) && return nothing
+    return map(1:n) do i
+        off = sum(k -> s[k + 1] * (s[k] + 1), 1:(i - 1); init = 0)
+        nw = s[i] * s[i + 1]
+        (;
+            W = (off + 1):(off + nw), dims = (s[i + 1], s[i]), b = (off + nw + 1):(off + nw + s[i + 1]),
+            act = i == n ? net.output_activation : net.activation,
+        )
+    end
+end
 
 # Glorot-uniform weights, zero biases, in the flat layout the forward pass reads.
 function _ffnn_init_params(net::FFNN, ::Type{T}, rng::Random.AbstractRNG) where {T}

@@ -104,7 +104,7 @@ function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
         ref[] = -Inf
         vrow = _vary_row(vary, dyn, vary.t, k)
         try
-            calculate_formulas_obs(model, θ, η, const_cov, vrow, racc)
+            calculate_formulas_obs(model, θ, η, const_cov, _rec_probe(model, θ, η, const_cov, vrow), racc)
         catch err
             _is_numeric_error(err) || rethrow()
         end
@@ -134,40 +134,25 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     span = tspan === nothing ? get_tspan(ind) : tspan
     const_cov = get_const_cov(ind)
     pre = calculate_prede(model, θ, η, const_cov)
-    pc = (;
-        fixed_effects = θ,
-        random_effects = η,
-        constant_covariates = const_cov,
-        varying_covariates = merge(
-            (t = get_vary(get_series(ind)).t[1],), get_dyn(get_series(ind))
-        ),
-        helpers = get_helper_funs(model),
-        model_funs = get_model_funs(model),
-        preDE = pre,
-    )
-    u0, states = _de_split_init(_initial_state_with_pre(model, θ, η, const_cov, pre))
-    compiled = _de_with_states(get_de_compiler(get_de(model))(pc), states)
-    cb = nothing
-    infusion_rates = nothing
     events = _private_event_callbacks(get_callbacks(ind))
-    if events !== nothing
-        _de_check_events_layout(u0, events)
-        _apply_initial_events!(u0, events)
-        cb = get_callback(events)
-        infusion_rates = get_infusion_rates(events)
-    end
+    compiled, u0, cb, infusion_rates = _solve_preamble(
+        dm, ind, θ, η, pre, get_helper_funs(model), get_model_funs(model), events
+    )
     # crossing values come from a dense trajectory, as in plotting
     has_cross = !isempty(get_formulas_crossings(get_formulas(model)))
+    if _has_ss(events)
+        u0 = _ss_start_output(dm, idx, compiled, u0, events)
+    end
     plan = get_closed_form_plan(dm)
-    if !has_cross && is_cf_eligible(plan) && states === nothing &&
-            (_cf_is_whole(plan) || cb === nothing)
+    if !has_cross && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
+            (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)
         sol = _cf_dispatch_solve(
             model, compiled, u0, span, get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
             _ode_solve_kwargs(solver_cfg.kwargs, NamedTuple(), NamedTuple()), solver_cfg;
-            tstops = get_tstops(ind)
+            tstops = get_tstops(ind), knots = _get_knots(ind)
         )
         sol !== nothing &&
             return _sim_acc_extended(dm, idx, θ, η, tspan, get_de_accessors_builder(get_de(model))(sol, compiled))
@@ -240,13 +225,27 @@ function _simulate_obs_rows!(
         end
         return nothing
     end
+    # The state from row to row follows the simulated outcomes `y_sim`, not the observed ones.
+    helpers = get_helper_funs(model)
+    rec = nothing
+    ar = _car1_state(length(obs_cols), Float64)
+    y_sim = Dict{Symbol, Any}()
+    vary_prev = nothing
     for (i, row) in enumerate(obs_rows)
         vary = _varying_at(dm, ind, i, row)
         η_row = _row_random_effects_at(dm, idx, i, η, rowwise_re; obs_only = true)
+        if _has_recursion(helpers)
+            ctx = (; prede = calculate_prede(model, θ, η_row isa NamedTuple ? ComponentArray(η_row) : η_row, const_cov), helpers)
+            rec = i == 1 ? _rec_start(Float64, ctx, const_cov) :
+                _rec_update(Float64, rec, ctx, const_cov, vary_prev, (; (c => get(y_sim, c, missing) for c in obs_cols)...), vary)
+            vary_prev = vary
+            empty!(y_sim)
+            vary = _rec_row(vary, rec)
+        end
         obs = sol_accessors === nothing ?
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        for col in obs_cols
+        for (j, col) in enumerate(obs_cols)
             dist = getproperty(obs, col)
             if !noise
                 # Propagate the hidden-state probabilities instead of a sampled path, so
@@ -279,13 +278,20 @@ function _simulate_obs_rows!(
                     on_missing(col, i, row)
                     continue
                 end
-                val = _rand_outcome(rng, dist)
+                if dist isa CAR1
+                    p = _car1_predict(dist, ar, j)
+                    val = rand(rng, _car1_given(dist, p))
+                    _car1_push!(ar, dist, p, val, j)
+                else
+                    val = _rand_outcome(rng, dist)
+                end
             end
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
             val = _cell_shape(val, check_df[row, col])
             !replace_missings && (val = _keep_missing_components(val, check_df[row, col]))
+            rec === nothing || (y_sim[col] = val)
             store(col, i, row, val)
         end
     end
@@ -637,6 +643,7 @@ function simulate_data(
         random_effects = nothing,
         noise::Bool = true
     )
+    _check_re_correlation(dm, "simulate_data")
     _check_serialization(serialization)
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
@@ -724,6 +731,9 @@ function simulate_data_model(
         amt_col = cfg.amt_col,
         rate_col = cfg.rate_col,
         cmt_col = cfg.cmt_col,
+        ss_col = cfg.ss_col,
+        ii_col = cfg.ii_col,
+        addl_col = cfg.addl_col,
         t0 = cfg.t0,
         serialization = serialization,
         weights = cfg.weights_col,

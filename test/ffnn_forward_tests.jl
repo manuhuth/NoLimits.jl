@@ -115,7 +115,7 @@ struct _FFNNForwardSoftsign end
     end
 
     @testset "Float64 wide network takes the BLAS pass" begin
-        for sizes in ((4, 16, 16, 1), (2, 64, 1), (5, 32, 3))
+        for sizes in ((4, 32, 32, 1), (20, 64, 1))
             net = NoLimits.FFNN(sizes, :tanh, :identity)
             x, θ = _ffnnfw_inputs(net, 16)
             @test NoLimits._ffnn_use_blas(net, Float64)
@@ -123,8 +123,10 @@ struct _FFNNForwardSoftsign end
             # Duals still take the scalar loops.
             @test !NoLimits._ffnn_use_blas(net, ForwardDiff.Dual{Nothing, Float64, 1})
         end
-        narrow = NoLimits.FFNN((9, 8, 1), :tanh, :identity)
-        @test !NoLimits._ffnn_use_blas(narrow, Float64)
+        # few weights per layer: the loops are faster
+        for sizes in ((9, 8, 1), (1, 80, 1), (4, 16, 16, 1))
+            @test !NoLimits._ffnn_use_blas(NoLimits.FFNN(sizes, :tanh, :identity), Float64)
+        end
     end
 
     @testset "network from FFNNParameters" begin

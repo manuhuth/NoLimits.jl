@@ -200,6 +200,11 @@ _float32_iterate(m) = m isa Union{MLE, MAP} && !(m.adtype isa Optimization.AutoE
 function _float32_data_model(dm::DataModel)
     model = get_model(dm)
     fe32 = build_fixed_effects(map(_float32_block, get_params(get_fixed(model))); scalar_type = Float32)
+    # the functions were built anew from the blocks, which do not know about `scale_inputs`
+    funs = map(get_model_funs(model), get_model_funs(fe32)) do f, f32
+        f isa _ScaledInputs ? _ScaledInputs(f32, _f32(f.center), _f32(f.scale)) : f32
+    end
+    fe32 = _with_fields(fe32, (; extras = _with_fields(fe32.extras, (; model_funs = funs))))
     model32 = Model(
         FixedBundle(fe32, get_transform(fe32), get_inverse_transform(fe32)),
         model.random, model.covariates, model.de, model.helpers, model.formulas, model.source
@@ -214,7 +219,8 @@ function _float32_data_model(dm::DataModel)
     dm32 = DataModel(
         model32, df; primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col, rate_col = cfg.rate_col,
-        cmt_col = cfg.cmt_col, t0 = cfg.t0, serialization = cfg.serialization
+        cmt_col = cfg.cmt_col, t0 = cfg.t0, serialization = cfg.serialization,
+        ss_col = cfg.ss_col, ii_col = cfg.ii_col, addl_col = cfg.addl_col
     )
     df32 = DataFrame(get_df(dm32); copycols = false)
     df32[!, cfg.time_col] = Float32.(df32[!, cfg.time_col])
@@ -222,7 +228,7 @@ function _float32_data_model(dm::DataModel)
         s = get_series(ind)
         Individual(
             IndividualSeries(s.obs, _f32(s.vary), s.dyn), ind.const_cov, ind.callbacks,
-            ind.tspan, ind.re_groups, ind.saveat, ind.tstops
+            ind.tspan, ind.re_groups, ind.saveat, ind.tstops, ind.knots
         )
     end
     return DataModel(

@@ -510,7 +510,7 @@ Resolve the `constant_on` grouping column for each `ConstantCovariate` /
 This function is called automatically by `@Model` after `@covariates` and `@randomEffects`
 are evaluated.
 """
-function finalize_covariates(covariates::Covariates, random_effects)
+@once function finalize_covariates(covariates::Covariates, random_effects)
     re_names = get_re_names(random_effects)
     re_groups = get_re_groups(random_effects)
     re_syms = get_re_syms(random_effects)

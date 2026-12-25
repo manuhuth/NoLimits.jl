@@ -64,6 +64,10 @@ struct _TagRevB end         # single-partial b-levels of the reverse outer gradi
 struct _TagRevBB end        # its outer b-level
 struct _SAEMScaleTag end    # SAEM: log scale factors of the scale step
 struct _TagHessX end        # both levels of the Hessians in laplace_hess.jl
+struct _TagStX end          # laplace_static.jl: outer pass over (θ[o], b)
+struct _TagStB end          # laplace_static.jl: both b-levels
+struct _TagStP end          # laplace_static.jl: random-effect parameters in θ
+struct _TagSolve end        # every level within an ODE solve (`_solve_retag`)
 
 @inline _tag_eltype(x::AbstractArray) = eltype(x)
 @inline _nl_tag(t, x, ctx...) =
@@ -79,7 +83,8 @@ struct _TagHessX end        # both levels of the Hessians in laplace_hess.jl
 # a NoLimits tag is ordered by type instead: the tag whose value type contains the other is inner.
 const _NLTag = Union{
     _TagLogfB, _TagLogfTheta, _TagPriorLogfB, _TagFOCEIPhiB, _TagOnePassX, _TagOnePassFb,
-    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _SAEMScaleTag, _TagHessX,
+    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _SAEMScaleTag, _TagHessX, _TagSolve,
+    _TagStX, _TagStB, _TagStP,
 }
 @inline _has_tag(::Type, ::Type) = false
 @inline _has_tag(::Type{ForwardDiff.Dual{S, V, N}}, ::Type{T}) where {S, V, N, T} =
@@ -268,26 +273,33 @@ struct _LaplaceBStarCache{T, B}
     pred_θ::Vector{Vector{Float64}}
     pred_b::Vector{Vector{Float64}}
     pred_db::Vector{Matrix{Float64}}
+    # after a split gradient (`_xsplit_table`) the network weights enter through the table
+    # values: `(; y, dbdy, re)`, `re`: with those of `@randomEffects`; else `nothing`
+    pred_y::Vector{Any}
 end
 _LaplaceBStarCache(b_star, has_bstar) = _LaplaceBStarCache(
     b_star, has_bstar, [Float64[] for _ in b_star], [Float64[] for _ in b_star],
-    [zeros(0, 0) for _ in b_star]
+    [zeros(0, 0) for _ in b_star], fill!(Vector{Any}(undef, length(b_star)), nothing)
 )
 
-function _laplace_store_predictor!(bc::_LaplaceBStarCache, bi::Int, θ, b, dbdθ)
+function _laplace_store_predictor!(bc::_LaplaceBStarCache, bi::Int, θ, b, dbdθ, y = nothing)
     eltype(dbdθ) <: ForwardDiff.Dual && return nothing
+    bc.pred_y[bi] = y
     (all(isfinite, dbdθ) && all(isfinite, b)) || (empty!(bc.pred_θ[bi]); return nothing)
     bc.pred_θ[bi] = collect(Float64, θ)
     bc.pred_b[bi] = collect(Float64, b)
     bc.pred_db[bi] = Matrix{Float64}(dbdθ)
     return nothing
 end
-_laplace_store_predictor!(::Nothing, bi::Int, θ, b, dbdθ) = nothing
+_laplace_store_predictor!(::Nothing, bi::Int, θ, b, dbdθ, y = nothing) = nothing
 
-function _laplace_predict_bstar(bc::_LaplaceBStarCache, bi::Int, θ, nb::Int)
+function _laplace_predict_bstar(bc::_LaplaceBStarCache, bi::Int, θ, nb::Int, xtab = nothing, inds = nothing)
     θ0 = bc.pred_θ[bi]
     (length(θ0) == length(θ) && length(bc.pred_b[bi]) == nb) || return nothing
     pred = bc.pred_b[bi] .+ bc.pred_db[bi] * (collect(Float64, θ) .- θ0)
+    s = bc.pred_y[bi]
+    s === nothing || !_tab_has_rf(xtab, θ, inds) ||
+        (pred .+= s.dbdy * (_xpack_batch(s.re ? xtab : (; xtab..., re = nothing), inds) .- s.y))
     return all(isfinite, pred) ? pred : nothing
 end
 
@@ -389,11 +401,21 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     power::Vector{Any}
     # what the last gradient call with `keep_hess` left for the Hessian (`_laplace_outer_hess`)
     hess_state::Any
+    # per batch: the modes of its mixture components at the last gradient (`_kink_mixture_term`)
+    part_modes::Vector{Any}
+    # `(batch_infos, axes of θ, plan)` of laplace_static.jl
+    static::Any
+    # `_laplace_modes!` searches again where a cold search ended at an improbable mode; not at
+    # the start of a Laplace or FOCEI fit, `cold_obj!` does it at the end and restarts from there
+    recheck::Bool
+    # modes of other batches as candidates of that second search, empty in every other search
+    others::Vector{Vector{Float64}}
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
-            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], nothing
+            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], nothing,
+            Any[nothing for _ in bstar_cache.b_star], nothing, true, Vector{Float64}[]
         )
     end
 end
@@ -608,6 +630,13 @@ function _logpdf_alr(d, u)
     x = _alr_inverse(u)
     return _logpdf_ad(d, x) + sum(log, x)
 end
+
+# Log chart: log b is Normal(μ, σ) or MvNormal(μ, Σ), and the density of log b is p(b) b.
+_logpdf_alr(d::LogNormal, u::Real) = _logpdf_ad(Normal(d.μ, d.σ; check_args = false), u)
+_logpdf_alr(d::LogNormal, u::AbstractVector) = _logpdf_alr(d, only(u))
+_logpdf_alr(d::Distributions.MvLogNormal, u::AbstractVector) = _logpdf_ad(d.normal, u)
+_alr_center(d::LogNormal) = d.μ
+_alr_center(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
 
 _alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 _alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
@@ -834,7 +863,7 @@ function _laplace_sample_b0s_impl(
                             error("Expected scalar random effect for $(re), got vector of length $(length(v)).")
                         v = v[1]
                     end
-                    b0s[i][first(r)] = convert(T, v)
+                    b0s[i][first(r)] = convert(T, info.chart === :log ? log(v) : v)
                 end
             else
                 draws = (
@@ -847,9 +876,10 @@ function _laplace_sample_b0s_impl(
                     ) ?
                     _laplace_lhs_draws_mvnormal(dist, n, rng, dim) : nothing
                 draws === nothing && (
-                    draws = _is_chart(info) ? [_alr_forward(rand(rng, dist)) for _ in 1:n] :
+                    draws = info.chart === :alr ? [_alr_forward(rand(rng, dist)) for _ in 1:n] :
                         [rand(rng, dist) for _ in 1:n]
                 )
+                info.chart === :log && (draws = [log.(v) for v in draws])
                 for i in 1:n
                     v = draws[i]
                     if v isa Number
@@ -957,7 +987,7 @@ end
 
 # A nonsmooth outcome puts kinks into the marginal objective, where no Hessian exists: AD takes
 # one side, finite differences average over the kink. The latter stay in use there (#670).
-function _any_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache)
+@once function _any_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache)
     c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     return any(batch_infos) do info
         get_n_b(info) > 0 &&
@@ -967,7 +997,7 @@ end
 
 # Warns (once per fit) when a batch keeps the exact Hessian next to a nonsmooth outcome
 # (`_batch_hmode`).
-function _warn_nonsmooth_fallback(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
+@once function _warn_nonsmooth_fallback(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
     c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     any(batch_infos) do info
         get_n_b(info) > 0 &&
@@ -1196,9 +1226,10 @@ const _build_theta_ctx = build_batch_theta_context
     )
 end
 
-@inline function _re_all_gaussian(dm::DataModel)
-    types = get_re_types(get_random(get_model(dm)))
-    return all(s -> s === :Normal || s === :MvNormal, values(types))
+# Every random effect has a Gaussian prior in the coordinates of the batch.
+@inline function _re_all_gaussian(dm::DataModel, info::REBatchInfo)
+    types = values(get_re_types(get_random(get_model(dm))))
+    return all(ri -> types[ri] in (:Normal, :MvNormal) || get_re_info(info)[ri].chart === :log, eachindex(types))
 end
 
 # Attach the (b-constant, Gaussian-RE) prior Hessian to a context. Computed at
@@ -1214,7 +1245,7 @@ function _ctx_with_prior_hess(
         cache::_LLCache,
         b
     )
-    _re_all_gaussian(dm) || return tctx
+    _re_all_gaussian(dm, batch_info) || return tctx
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
     Λ = _prior_neg_hess(lp, b, cfg)
@@ -1369,7 +1400,9 @@ function _re_free_prior_sum(
             idx = get_re_map(info).level_to_index[level_id]
             idx == 0 && continue
             r = get_ranges(info)[idx]
-            lp = get_is_scalar(info) ?
+            lp = info.chart === :log ?
+                _re_chart_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
+                get_is_scalar(info) ?
                 _re_prior_lp(dists, re, b[first(r)], has_anneal, anneal_sds, T_ll) :
                 _is_chart(info) ?
                 _rare(_re_chart_prior_lp)(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
@@ -1401,6 +1434,9 @@ function _laplace_logf_batch_impl(
         anneal_sds = anneal_sds, tctx = tctx
     )
     !isfinite(ll) && return T_ll(-Inf)
+    # not in the single-individual parts of a block-arrow batch, which adds the term once itself
+    _re_corr(dm) === nothing || length(get_inds(batch_info)) == 1 ||
+        (ll += _corr_value(_corr_terms(dm, batch_info, θ_re, cache), b))
     # constant-RE prior term (`const_prior = false`: VEM adds it with its θ-only terms)
     if const_prior
         const_ll = _const_re_prior_logf(
@@ -1625,8 +1661,8 @@ const _InnerNewtonSol = Union{Nothing, _NewtonSol{Vector{Float64}, Nothing}, _Ne
 # or negative curvature can land on another stationary point (#678).
 function _newton_direction(H::AbstractMatrix, g::AbstractVector)
     Hneg = Symmetric(-H)
-    chol = cholesky(Hneg, check = false)
-    chol.info == 0 && return chol \ g
+    chol = _small_cholesky(Hneg)
+    chol.info == 0 && return _small_ldiv(chol, g)
     all(isfinite, Hneg) || return nothing
     d = [(a = abs(Hneg[i, i]); a > 0 ? inv(sqrt(a)) : one(a)) for i in axes(Hneg, 1)]
     E = eigen(Symmetric(d .* Hneg .* d'))
@@ -2149,7 +2185,7 @@ function _laplace_compute_bstar_batch_st!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, st, pool, tctx, power, rng, multistart.k
     )::Bool && return nothing
     # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
-    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    ctxs = st === nothing ? nothing : _ba_sub_ctxs(st, dm, θ_val, tctx, ll_cache)
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
@@ -2165,7 +2201,16 @@ function _laplace_compute_bstar_batch_st!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, grad_tol
     )::Bool && return nothing
     b0_default = _laplace_default_b0(dm, info, θ_val, const_cache, ll_cache; tctx = tctx)
-    b_start = b0_default
+    if _re_corr(dm) !== nothing &&
+            (cache.warm !== nothing ? length(cache.warm[bi]) != nb : !cache.bstar_cache.has_bstar[bi])
+        b_own = _corr_own_start(
+            st, dm, θ_val, const_cache, ll_cache, b0_default, tctx;
+            optimizer = optimizer, optim_kwargs = optim_kwargs, adtype = adtype
+        )
+        logf(b_own) > logf(b0_default) && (b0_default = b_own)
+    end
+    # the second search of `_recheck_improbable!` goes on from the mode of the first
+    b_start = isempty(cache.others) ? b0_default : copy(cache.bstar_cache.b_star[bi])
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
     f_start = NaN   # log f(b_start), NaN = not evaluated yet
     warm_start_usable = false
@@ -2191,7 +2236,7 @@ function _laplace_compute_bstar_batch_st!(
             # First choice: the mode extrapolated along db*/dθ from the last gradient
             # evaluation; the previous mode when there is none or it does not beat the
             # default start.
-            pred = _laplace_predict_bstar(cache.bstar_cache, bi, θ_val, nb)
+            pred = _laplace_predict_bstar(cache.bstar_cache, bi, θ_val, nb, xtab, get_inds(info))
             if pred !== nothing && _newton_screens_start(optimizer, nb)
                 # the exact Newton solve screens the start with its own first pass
                 presolved = _laplace_try_solve(
@@ -2325,6 +2370,7 @@ function _laplace_compute_bstar_batch_st!(
         n = use_mcmc ? max(multistart.n, n_mcmc_stored) : multistart.n
         k = multistart.k
         max_rounds = use_mcmc ? 1 : max(1, multistart.max_rounds)
+        min_gain = isempty(cache.others) ? 0.0 : 1.0e-3   # finding the improbable mode again is no gain
         for round in 1:max_rounds
             k = min(k, n)
             if use_mcmc
@@ -2344,6 +2390,9 @@ function _laplace_compute_bstar_batch_st!(
                     dm, info, θ_val, const_cache, ll_cache,
                     rng, n, multistart.sampling; tctx = tctx
                 )
+                for (s, b) in enumerate(cache.others)
+                    length(b) == nb && (b0s[s] = copy(b))
+                end
             end
             n_starts += n
             rounds = round
@@ -2386,7 +2435,7 @@ function _laplace_compute_bstar_batch_st!(
                     f_try = logf(b_try)
                 end
                 isfinite(f_try) || (f_try = -Inf)
-                if f_try > best_after_f
+                if f_try > best_after_f + min_gain
                     best_after = b_try
                     best_after_f = f_try
                     best_after_H = _laplace_sol_hess(sol_try)
@@ -2594,9 +2643,61 @@ function _laplace_get_bstar!(
         θ::ComponentArray, const_cache::REConstantsCache, ll_cache; kwargs...
     )
     _ba_structures!(cache, dm, batch_infos, const_cache)
-    return _laplace_get_bstar_impl!(
+    return _laplace_modes!(
         cache, dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache; kwargs...
     )
+end
+
+# The modes of all batches; cold searches that ended at an improbable mode are repeated.
+function _laplace_modes!(cache::_LaplaceCache, dm::DataModel, infos, θ, const_cache, ll_cache; kwargs...)
+    cold = cache.recheck ? findall(!, cache.bstar_cache.has_bstar) : Int[]
+    _laplace_get_bstar_impl!(cache, dm, infos, θ, const_cache, ll_cache; kwargs...)
+    isempty(cold) || _recheck_improbable!(cache, dm, infos, θ, const_cache, ll_cache, cold; kwargs...)
+    return cache.bstar_cache.b_star
+end
+
+# A cold search can end at a second solution that fits the data as well as the mode, for example
+# with the absorption and elimination rate of an individual exchanged. Only the prior tells the
+# two apart: a mode is improbable when the drop of log p(b) from the center of the distribution
+# has a probability below 0.1 for normal random effects.
+# shortcut: judges the whole batch, so one level of a large batch is diluted; judge each level
+# when crossed effects need it.
+function _improbable_mode(dm::DataModel, info::REBatchInfo, θ, b, const_cache, llc)
+    tctx = _safe_theta_ctx(dm, info, θ, llc)
+    (isempty(b) || tctx === nothing) && return false
+    lprior(x) = _re_prior_logf_batch(dm, info, θ, x, const_cache, llc; tctx = tctx)
+    center = _laplace_default_b0(dm, info, θ, const_cache, llc; tctx = tctx)
+    return 2 * (lprior(center) - lprior(b)) >
+        Distributions.quantile(Distributions.Chisq(length(b)), 0.9)
+end
+
+# Repeats the searches of `cold` that ended at an improbable mode, with the multistart: up to half
+# of its candidates are modes of other batches, the rest draws. The highest log f is kept.
+# Searches with candidates from the caller had their multistart already.
+function _recheck_improbable!(
+        cache::_LaplaceCache, dm::DataModel, infos, θ, const_cache, ll_cache, cold;
+        multistart = nothing, mcmc_candidates_by_batch = nothing, kwargs...
+    )
+    (multistart === nothing || min(multistart.n, multistart.k) < 1 || mcmc_candidates_by_batch !== nothing) &&
+        return nothing
+    has, modes = cache.bstar_cache.has_bstar, cache.bstar_cache.b_star
+    llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    θ_val = _laplace_floatize(θ)
+    # `cache.power`: an expansion point instead of a mode (laplace_power.jl)
+    again = filter(cold) do bi
+        has[bi] && cache.power[bi] === nothing && _improbable_mode(dm, infos[bi], θ_val, modes[bi], const_cache, llc)
+    end
+    isempty(again) && return nothing
+    cache.others = copy.(modes[1:cld(length(modes), max(1, multistart.n ÷ 2)):end])
+    has[again] .= false
+    cache.θ_cache = nothing
+    # tolerance -1: the multistart runs although the search from the kept mode converges
+    _laplace_get_bstar_impl!(
+        cache, dm, infos, θ, const_cache, ll_cache; kwargs..., progress = false, active_batches = Set(again),
+        multistart = LaplaceMultistartOptions(multistart.n, multistart.k, -one(multistart.grad_tol), 1, multistart.sampling)
+    )
+    empty!(cache.others)
+    return nothing
 end
 
 function _laplace_get_bstar_impl!(
@@ -2724,9 +2825,7 @@ function _laplace_get_bstar_impl!(
     ProgressMeter.finish!(p)
     tally === nothing || tally.bar === nothing ||
         ProgressMeter.finish!(tally.bar; showvalues = _ms_showvalues(tally))
-    if !(eltype(θ_vec) <: ForwardDiff.Dual)
-        cache.θ_cache = copy(θ_vec)
-    end
+    cache.θ_cache = copy(θ_val)   # also after a Dual θ: the stored modes belong to its value
     return cache.bstar_cache.b_star
 end
 
@@ -2867,7 +2966,7 @@ function _laplace_cholesky_negH(
     # the adaptive jitter (jit ≈ scale_factor·mean|diag(-H)|) that error is large enough
     # to break a gradient-based outer optimizer. Regularisation stays as a fallback for a
     # genuinely indefinite -H, where the alternative is no factor at all.
-    chol = cholesky(Hneg, check = false)
+    chol = _small_cholesky(Hneg)
     chol.info == 0 && return (chol, zero(jitter))
     jit = jitter
     if adaptive
@@ -2876,7 +2975,7 @@ function _laplace_cholesky_negH(
         jit = max(jit, scale_factor * scale)
     end
     for _ in 1:max_tries
-        chol = cholesky(Hneg + jit * I, check = false)
+        chol = _small_cholesky(Hneg + jit * I)
         chol.info == 0 && return (chol, jit)
         jit *= growth
     end
@@ -2905,7 +3004,7 @@ function negH_definite_without_jitter(H::AbstractMatrix)
     size(H, 1) == 0 && return true
     Hneg = -_scalar_value.(H)
     all(isfinite, Hneg) || return false
-    return cholesky(Symmetric(Hneg), check = false).info == 0
+    return _small_cholesky(Symmetric(Hneg)).info == 0
 end
 
 function _laplace_logdet_negH(
@@ -3017,7 +3116,7 @@ function _laplace_grad_batch(
         rev_full::Bool = true,
         xtab = nothing,
         xsplit = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -3026,7 +3125,7 @@ function _laplace_grad_batch(
             ForwardDiff.gradient, θv -> _laplace_logf_batch(dm, batch_info, θv, b, const_cache, cache), θ
         )
         grad = grad isa ComponentArray ? grad : ComponentArray(grad, getaxes(θ))
-        hess_sink === nothing || (
+        isempty(hess_sink) || (
             hess_sink[bi] = (;
                 hmode, st = nothing, b = Float64[], W = zeros(0, 0), λ = Float64[],
             )
@@ -3132,18 +3231,37 @@ function _laplace_grad_batch(
             !any(i -> _needs_rowwise_random_effects(dm, i; obs_only = true), get_inds(batch_info))
         kink === missing &&
             (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
-        if kink === nothing
-            yk = _xpack_batch(xtab, get_inds(batch_info))
-            # fixed ratio from the measured crossover (Laplace ~16, FOCEI ~6 weights per
-            # output, Dense nets); a per-curvature cost model if this misjudges other networks
-            _XSPLIT_RATIO * length(yk) < length(xsplit.w) &&
-                (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
-        end
+        # fixed ratio from the measured crossover (ForwardDiff pullback: Laplace ~16, FOCEI ~6
+        # weights per output, Dense nets); a per-curvature cost model if this misjudges other networks
+        kink === nothing && _xsplit_pays(xsplit, get_inds(batch_info)) && (
+            ysplit = (;
+                w = xsplit.w, y = _xpack_batch(xsplit.tab, get_inds(batch_info)),
+                ctx = _XSplitCtx(dm, batch_info, cache, xsplit.tab),
+            )
+        )
     end
-    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all of ∂H
-    U = hess_sink === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 &&
-        eltype(b) === Float64 && get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
-    fast = if !use_trace_logdet_grad || use_hutchinson
+    # networks inside the ODE: their weights through one augmented solve (laplace_netode.jl)
+    fast = nothing
+    if ysplit === nothing && isempty(hess_sink) && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+            use_trace_logdet_grad && !use_hutchinson && get_de(get_model(dm)) !== nothing &&
+            (hmode isa _ExactHess || (hmode isa _FOCEIHess && hmode.interaction)) &&
+            _ns_applies(cache, nb, hmode isa _ExactHess)
+        kink === missing &&
+            (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
+        kink === nothing && (
+            fast = _ns_onepass(
+                hmode, dm, batch_info, θ_vec, b, const_cache, cache, _onepass_split!(buf, dm, θ_vec)
+            )
+        )
+    end
+    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all
+    # of ∂H, which the same compiled code gives for an empty U
+    U = fast === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+        get_de(get_model(dm)) !== nothing ?
+        (isempty(hess_sink) ? Matrix{Float64}(chol.U) : zeros(0, 0)) : nothing
+    fast = if fast !== nothing
+        fast
+    elseif !use_trace_logdet_grad || use_hutchinson
         nothing
     elseif U !== nothing
         _onepass_trace_derivatives(
@@ -3186,11 +3304,11 @@ function _laplace_grad_batch(
     end
 
     # logdet(-H) gradients w.r.t θ and b (b fixed)
-    if fast !== nothing && U !== nothing
+    if fast !== nothing && U !== nothing && !isempty(U)
         grad_logdet_θ = -vec(fast.Jθ)
         grad_logdet_b = -vec(fast.Jb)
     elseif fast !== nothing
-        Ainv = chol \ Matrix{eltype(H)}(I, nb, nb)
+        Ainv = _small_ldiv(chol, Matrix{eltype(H)}(I, nb, nb))
         weights = Vector{eltype(H)}(undef, _ntri(nb))
         _vech_weights!(weights, Ainv)
         grad_logdet_θ = -(fast.Jθ' * weights)
@@ -3332,16 +3450,25 @@ function _laplace_grad_batch(
             chol, H_ex; jitter, max_tries, growth, adaptive, scale_factor
         )
     end
-    dbdθ = chol_b \ Gθ
-    # split: the predictor ignores weight changes (their columns are zero)
-    _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, ysplit === nothing ? dbdθ : dbdθ[:, 1:nθ])
+    dbdθ = _small_ldiv(chol_b, Gθ)
+    # split: the weight columns are zero, the predictor takes the table values instead
+    ysplit === nothing ? _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, dbdθ) :
+        _laplace_store_predictor!(
+            bstar_cache, bi, θ_vec, b, dbdθ[:, 1:nθ], !xsplit.dense ? nothing :
+            (; ysplit.y, dbdy = Matrix{Float64}(dbdθ[:, (nθ + 1):end]), re = xsplit.tab.re !== nothing)
+        )
     corr = vec(grad_logdet_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (grad_logdet_θ .+ corr)
+    # b is the mode only up to the step tolerance of the inner solve. When a random-effect SD is
+    # not large against that tolerance, ∇_b log f(b) is not negligible: first-order term of
+    # ∂θ log f at the exact mode b + (-H)⁻¹∇_b log f(b).
+    g_b = fast === nothing ? buf.gradb_tmp : fast.g
+    g_b === nothing || mul!(grad, dbdθ', g_b, true, true)
     if ysplit !== nothing
         xsplit.sink[bi] = grad[(nθ + 1):end]
         grad = grad[1:nθ]
     end
-    hess_sink === nothing || fast === nothing || (
+    isempty(hess_sink) || fast === nothing || (
         hess_sink[bi] = (;
             hmode, st = nothing, b = copy(b), W = Ainv, Hs = (Matrix{Float64}(H),), ds = (fast,),
             db = G -> chol_b \ G, λ = 0.5 .* (chol_b \ grad_logdet_b),
@@ -3411,7 +3538,8 @@ function _laplace_grad_batch_rev(
     chol_b = hmode isa _ExactHess ? chol : _laplace_exact_factor(
             chol, fast.Hex; jitter, max_tries, growth, adaptive, scale_factor
         )
-    u = chol_b' \ grad_logdet_b
+    # the second term: inexact mode, as in `_laplace_grad_batch`
+    u = chol_b' \ grad_logdet_b .- 2 .* (chol_b \ fast.g)
     lp = full ? _laplace_logf_batch : _re_prior_logf_batch
     g = _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, C, u, p, lp)
     full && return g
@@ -4119,8 +4247,15 @@ function _laplace_grad_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
-        use_cache::Bool, outer_ad = nothing, xtab = nothing, xsplit = nothing, hess_sink = nothing
+        use_cache::Bool, outer_ad = nothing, xtab = nothing, xsplit = nothing, hess_sink = Any[]
     )
+    # one individual with scalar Normal effects: fixed-size arrays (laplace_static.jl)
+    if ebe_cache.static !== nothing && use_cache && hmode isa _ExactHess && eltype(θ) === Float64 &&
+            outer_ad === nothing && xsplit === nothing && isempty(hess_sink) &&
+            hessian.use_trace_logdet_grad && !hessian.use_hutchinson
+        r = _st_grad_term(ebe_cache.static[3], dm, info, θ, b, cache, ebe_cache, bi)
+        r === nothing || return _restate_grad(r, θ)
+    end
     # another curvature than the method's is rare: compiled only where it occurs
     h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     h === hmode || return _restate_grad(
@@ -4132,7 +4267,8 @@ function _laplace_grad_term(
     # mixtures with a kinked component (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : Base.invokelatest(
-            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode, grad = true
+            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix, ebe_cache.part_modes, bi;
+            hessian = hessian, hmode, grad = true
         )
     r === nothing || return _restate_grad(r, θ)
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
@@ -4152,11 +4288,13 @@ function _laplace_grad_term(
     st = _ba_get(ebe_cache, bi, info)
     # a mode at a kink: active-set derivative (laplace_kink.jl)
     kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
+    corr = _re_corr(dm) !== nothing
+    corr && kink !== nothing && _corr_unsupported()
     # crossed designs keep the dense batch for reverse mode and for the network split
-    dense = st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
+    dense = !corr && st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
         outer_ad !== nothing || (
             xsplit !== nothing && _tab_has_rf(xtab, θ, get_inds(info)) &&
-                _XSPLIT_RATIO * length(_xpack_batch(xtab, get_inds(info))) < length(xsplit.w)
+                _xsplit_pays(xsplit, get_inds(info))
         )
     )
     if st !== nothing && !dense && eltype(θ) === Float64 &&
@@ -4167,6 +4305,7 @@ function _laplace_grad_term(
         )
         res === nothing || return _restate_grad(res, θ)
     end
+    corr && _corr_unsupported()
     grad_batch(oa, full = false) = _laplace_grad_batch(
         dm, info, θ, b, const_cache, cache, ebe_cache.ad_cache, bi;
         jitter = hessian.jitter,
@@ -4221,6 +4360,15 @@ _rev_key(dm, ad, full) = (typeof(dm), typeof(ad), full)
 _rev_failed(dm, ad, full) = lock(() -> _rev_key(dm, ad, full) in _REV_FAILED, _REV_FAILED_LOCK)
 _rev_failed!(dm, ad, full) = lock(() -> push!(_REV_FAILED, _rev_key(dm, ad, full)), _REV_FAILED_LOCK)
 
+# Only the block-arrow gradient has the correlation term of `re_correlation` in every curvature.
+_corr_unsupported() = throw(
+    ArgumentError(
+        "`re_correlation` is not supported for outcomes with a kink (Distributions.Laplace), for a " *
+            "numeric type other than Float64, and with the options use_trace_logdet_grad = false or " *
+            "use_hutchinson = true of Laplace."
+    )
+)
+
 _is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 
 # One batch term (log f, logdet(-H)) of the objective; logf = -Inf or logdet = Inf flags an
@@ -4240,7 +4388,8 @@ function _laplace_obj_term(
     )
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : Base.invokelatest(
-            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode, grad = false
+            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix, ebe_cache.part_modes, bi;
+            hessian = hessian, hmode, grad = false
         )
     r === nothing || return _restate_obj(r, eltype(θ))
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
@@ -4260,6 +4409,7 @@ function _laplace_obj_term(
     if st !== nothing && eltype(θ) === Float64
         return _restate_obj(Base.invokelatest(_ba_objective_batch, st, dm, θ, b, const_cache, cache, pool, hmode), eltype(θ))
     end
+    _re_corr(dm) === nothing || _corr_unsupported()
     tctx = _objective_theta_ctx(
         dm, info, θ, const_cache, cache, b, hmode; tctx = _safe_theta_ctx(dm, info, θ, cache; tab = xtab)
     )
@@ -4312,7 +4462,9 @@ function _laplace_objective_and_grad(
     )
     _ba_structures!(ebe_cache, dm, batch_infos, const_cache)
     _kink_memo!(ebe_cache, batch_infos)
-    sink = keep_hess ? Vector{Any}(nothing, length(batch_infos)) : nothing
+    _st_plan!(ebe_cache, dm, batch_infos, θ, const_cache, ll_cache)
+    # empty for none: the same types with and without it, so that the Hessian compiles no second gradient
+    sink = keep_hess ? Vector{Any}(nothing, length(batch_infos)) : Any[]
     obj, grad, bstars = _laplace_objective_and_grad_impl(
         dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache, ebe_cache;
         hess_sink = sink, kwargs...
@@ -4339,15 +4491,15 @@ function _laplace_objective_and_grad_impl(
         hmode::_HessMode = _ExactHess(),
         minibatch = nothing,
         outer_ad = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     # the Hessian needs the forward derivatives in all of θ
-    hess_sink === nothing || (outer_ad = nothing)
+    isempty(hess_sink) || (outer_ad = nothing)
     inner_opts = _resolve_inner_options(inner, dm)
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar_impl!(
+    bstars = _laplace_modes!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,
@@ -4370,9 +4522,10 @@ function _laplace_objective_and_grad_impl(
     grad = zeros(eltype(θ), length(θ))
     axs = getaxes(θ)
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
-    xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
-    xw = (xtab === nothing || eltype(θ) !== Float64 || !_XSPLIT[] || hess_sink !== nothing) ? Int[] : _xsplit_w(dm, θ)
-    xsplit = isempty(xw) ? nothing : (; w = xw, sink = [Float64[] for _ in batch_infos])
+    xtab, xsplit = _xsplit_table(
+        dm, batch_infos, θ, const_cache, ll_cache, active;
+        split = eltype(θ) === Float64 && _XSPLIT[] && isempty(hess_sink)
+    )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -4417,7 +4570,7 @@ function _laplace_objective_and_grad_impl(
             @views grad .+= grad_by_batch[:, bi]
         end
         xsplit === nothing || _xsplit_vjp!(
-            grad, dm, batch_infos, θ, ll_cache, xsplit.sink,
+            grad, dm, batch_infos, θ, ll_cache, xsplit,
             minibatch === nothing ? eachindex(batch_infos) : minibatch.selected
         )
         if minibatch !== nothing
@@ -4440,7 +4593,7 @@ function _laplace_objective_and_grad_impl(
             total += w * (res.logf + 0.5 * get_n_b(info) * log(2π) - 0.5 * res.logdet)
             grad .+= w .* res.grad
         end
-        xsplit === nothing || _xsplit_vjp!(grad, dm, batch_infos, θ, ll_cache, xsplit.sink, eachindex(batch_infos))
+        xsplit === nothing || _xsplit_vjp!(grad, dm, batch_infos, θ, ll_cache, xsplit, eachindex(batch_infos))
         if minibatch !== nothing
             total *= minibatch.scale
             grad .*= minibatch.scale
@@ -4482,7 +4635,7 @@ function _laplace_objective_only_impl(
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar_impl!(
+    bstars = _laplace_modes!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,
@@ -4501,7 +4654,8 @@ function _laplace_objective_only_impl(
     use_cache = false
     if ebe_cache.θ_cache !== nothing && length(ebe_cache.θ_cache) == length(θ)
         maxdiff = _maxabsdiff(θ, ebe_cache.θ_cache)
-        use_cache = isfinite(maxdiff) && maxdiff <= cache_opts.theta_tol
+        # the cached log-determinant has no partials
+        use_cache = !(eltype(θ) <: ForwardDiff.Dual) && isfinite(maxdiff) && maxdiff <= cache_opts.theta_tol
     end
     xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
     if serialization isa SciMLBase.EnsembleThreads
@@ -4553,7 +4707,7 @@ function _laplace_objective_only_impl(
     return -total
 end
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::Laplace, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
@@ -4655,6 +4809,9 @@ function _commit_warm!(ebe_cache::_LaplaceCache)
     return nothing
 end
 
+# Log-normal effects are searched in log b.
+_chart_marginal(d, info) = info.chart === :log ? Normal(Distributions.params(d)...) : d
+
 # Prior marginal of every coordinate of a batch's b, or `nothing` when one has none.
 function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, cache::_LLCache, tctx)
     nb = get_n_b(batch_info)
@@ -4674,12 +4831,12 @@ function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, ca
             r = get_ranges(info)[li]
             if get_is_scalar(info)
                 dist isa Distributions.UnivariateDistribution || return nothing
-                out[first(r)] = dist
+                out[first(r)] = _chart_marginal(dist, info)
             else
                 for (j, k) in enumerate(r)
                     m = _laplace_marginal_mvnormal(dist, j)
                     m === nothing && return nothing
-                    out[k] = m
+                    out[k] = _chart_marginal(m, info)
                 end
             end
         end
@@ -4732,7 +4889,7 @@ function _laplace_accepted_multistart_batch_st!(
     margs === nothing && return 0.0
     sd = [Distributions.std(m) for m in margs]
     # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
-    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    ctxs = st === nothing ? nothing : _ba_sub_ctxs(st, dm, θ_val, tctx, ll_cache)
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
@@ -4912,7 +5069,7 @@ _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
 # The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
 # higher log f, by more than `tol(log f)`, gets it back as the start of the next solve.
 # `tracked[bi] === nothing`: no tracked mode. Returns whether any batch did.
-function _keep_better_modes!(b_star, tracked, logf, tol)
+@once function _keep_better_modes!(b_star, tracked, logf, tol)
     kept = false
     for bi in eachindex(b_star)
         bt = tracked[bi]
@@ -4927,13 +5084,13 @@ end
 
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
 # ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
-# began from.
-function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
+# began from. `tie(new, r)`: one that ends at the same objective and is still the better end.
+@once function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true, tie = (new, r) -> false)
     r = evaluate(sol, niter)
     for _ in 1:_STALE_MODE_RESTARTS
         stale(r) || break
         new = evaluate(resolve(r)...)
-        (new.final_obj < r.final_obj && usable(new)) || return restore(r, new.niter)
+        ((new.final_obj < r.final_obj || tie(new, r)) && usable(new)) || return restore(r, new.niter)
         r = new
     end
     return r
@@ -4953,6 +5110,9 @@ end
 # to any linear change of b and to the data units. At 1e-4 the Laplace term -1/2 log det(-H)
 # exceeds the prior's own by 4.6 nats in that direction alone.
 const _SINGULAR_MODE_TOL = 1.0e-4
+# Below this value the mode is nearly flat: no error of the fit, but more than the curvature at the
+# mode is needed for an accurate integral.
+const _FLAT_MODE_TOL = 0.2
 
 # -∇² log p(b | θ). On a structured batch the sum over its sub-batches, which count every
 # level once: one Hessian over all effects of a crossed design took most of the fit.
@@ -4961,15 +5121,18 @@ function _prior_precision(dm::DataModel, info::REBatchInfo, θu, b, const_cache,
     for (sub, m) in (st === nothing ? ((info, eachindex(b)),) : zip(st.subs, st.maps))
         P[m, m] .-= _fd(ForwardDiff.hessian, x -> _re_prior_logf_batch(dm, sub, θu, x, const_cache, llc), b[m])
     end
+    corr = st === nothing ? nothing : _ba_corr(st, dm, θu, llc)
+    corr === nothing || (P[st.shared, st.shared] .-= corr.H)
     return P
 end
 
-function _mode_singular(
-        dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing
+@once function _mode_singular(
+        dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing,
+        tol::Float64 = _SINGULAR_MODE_TOL
     )
     P = _prior_precision(dm, info, θu, b, const_cache, llc, st)
     (all(isfinite, negH) && all(isfinite, P)) || return false
-    ok(N) = cholesky(Symmetric(negH[N, N] .- _SINGULAR_MODE_TOL .* P[N, N]); check = false).info == 0
+    ok(N) = cholesky(Symmetric(negH[N, N] .- tol .* P[N, N]); check = false).info == 0
     ok(eachindex(b)) && return false
     # coordinates of a nested integral may have no curvature (laplace_nest.jl)
     R = edge ? _nest_coords(dm, info, θu, b, -negH, const_cache, llc) : nothing
@@ -4979,14 +5142,14 @@ end
 # Post-fit (#586): the Laplace objective is +Inf on every surface where an EB mode splits
 # (-H singular there), so the optimizer can end on one. Tests -H - τP ≻ 0 per batch at the
 # cold modes; P need not be definite (then the test is close to -H ≻ 0). Returns true when
-# a batch fails.
-function _warn_singular_modes(
+# a batch fails. `flat`: also a message about the batches that fail only for τ = _FLAT_MODE_TOL.
+@once function _warn_singular_modes(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, const_cache, ll_cache,
-        label::AbstractString; ghq::Bool = false
+        label::AbstractString; ghq::Bool = false, flat::Bool = false
     )
     llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     edge = _edge_possible(dm)
-    ids = String[]
+    ids, flat_ids = String[], String[]
     for (bi, info) in enumerate(batch_infos)
         nb = get_n_b(info)
         b = ebe_cache.bstar_cache.b_star[bi]
@@ -5005,7 +5168,17 @@ function _warn_singular_modes(
             _is_numeric_error(err) || rethrow(err)
             continue
         end
-        _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge, _ba_get(ebe_cache, bi, info)) || continue
+        singular_at(tol) = _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge, _ba_get(ebe_cache, bi, info), tol)
+        info_ids() = string.(_individual_id.(Ref(dm), get_inds(info)))
+        if flat
+            singular_at(_FLAT_MODE_TOL) || continue
+            if !singular_at(_SINGULAR_MODE_TOL)
+                _kink_mixture(dm, info, θu, const_cache, llc) === nothing && append!(flat_ids, info_ids())
+                continue
+            end
+        else
+            singular_at(_SINGULAR_MODE_TOL) || continue
+        end
         # of a mixture with a kinked component only the parts are expanded (laplace_kink.jl)
         mix = _kink_mixture(dm, info, θu, const_cache, llc)
         if mix !== nothing
@@ -5017,18 +5190,20 @@ function _warn_singular_modes(
             bad = Base.invokelatest(_kink_foreach_part, singular, dm, info, θu, const_cache, llc, b, mix)
             any(bad) || continue
         end
-        append!(ids, string.(_individual_id.(Ref(dm), get_inds(info))))
+        append!(ids, info_ids())
     end
+    who(ids) = "$(length(ids)) individual(s) ($(get_primary_id(dm)): $(join(first(ids, 10), ", "))$(length(ids) > 10 ? ", ..." : ""))"
+    isempty(flat_ids) ||
+        @warn "$(label): at the estimate the log joint density of $(who(flat_ids)) is nearly flat at the empirical Bayes mode in some direction of the random effects (smallest eigenvalue of -H relative to the random-effect prior precision below $(_FLAT_MODE_TOL)). The Gaussian approximation can be inaccurate there, and with it the objective and the estimates. With few random effects per individual, quadrature is an option: `fit_model(dm, GHQuadrature(); theta_0_untransformed = get_params(res; scale = :untransformed))` goes on from this estimate."
     isempty(ids) && return false
-    shown = length(ids) > 10 ? join(ids[1:10], ", ") * ", ..." : join(ids, ", ")
     why = ghq ?
         "The quadrature nodes are spread by this curvature, so no `level` is accurate near such points, and the optimizer can stop on one." :
         "The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. GHQuadrature spreads its nodes by the same curvature and does not help there."
-    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why) The fit is marked as not converged; refit from other starting values or with SAEM."
+    @warn "$(label): at the estimate the empirical Bayes mode of $(who(ids)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why) The fit is marked as not converged; refit from other starting values or with SAEM."
     return true
 end
 
-function _fit_laplace_family(
+@once function _fit_laplace_family(
         dm::DataModel, method, hmode::_HessMode, args, fit_kwargs,
         validate_post_transform::V;
         nan_recovery::Symbol,
@@ -5040,6 +5215,13 @@ function _fit_laplace_family(
         store_data_model::Bool, extra_objective = nothing
     ) where {V}
     _validate_re_ad_compatible(dm, string(nameof(typeof(method))))
+    cells = _update_schedule(method) === :all ? _cell_data_model(dm, hmode) : nothing
+    # hidden from inference: this function would be compiled for the cells too, 2 s in every first fit
+    cells === nothing || return _rare(_fit_cells)(
+        cells, dm, method, hmode, args, fit_kwargs, validate_post_transform; nan_recovery, allow_bbo, constants,
+        constants_re, penalty, ode_args, ode_kwargs, serialization, rng, theta_0_untransformed,
+        store_data_model, extra_objective
+    )::FitResult
     fe = get_fixed(get_model(dm))
     layout = free_parameter_layout(
         fe; constants = constants,
@@ -5055,7 +5237,7 @@ function _fit_laplace_family(
     inner_opts = _resolve_inner_options(method.inner, dm)
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re; logs = true)
     ll_cache = _with_foce(
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -5075,6 +5257,7 @@ function _fit_laplace_family(
     Tθ = eltype(layout.θ0_free_t)
     ebe_cache = _init_laplace_eval_cache(n_batches, Tθ)
     ebe_cache.batch_threading = _batch_threading(method)
+    ebe_cache.recheck = false
     ws = _warm_starts(method)
     ws === nothing || (ebe_cache.warm = [Float64[] for _ in 1:n_batches])
     mb = _minibatch_state(_update_schedule(method), n_batches, rng)
@@ -5122,6 +5305,7 @@ function _fit_laplace_family(
     # BOBYQA's optimum exactly. Anchored on the last feasible objective so it is always well
     # above anything attainable, whatever the model's scale.
     wall_ref = Ref{Union{Nothing, T0}}(nothing)
+    finite_seen = Ref(false)     # also by a gradient call, which leaves the wall alone
     function _infeasible(::Type{T}) where {T}
         return wall_ref[] === nothing ? T(1.0e10) :
             T(wall_ref[] + abs(wall_ref[]) + 1.0e6)
@@ -5153,10 +5337,11 @@ function _fit_laplace_family(
             hmode = hmode,
             minibatch = _minibatch_current!(mb_ref[])
         )
+        isfinite(obj) && has_penalty && (obj += _penalty_value(θu, penalty))
+        isfinite(obj) && has_extra && (obj += extra_objective(θu))
         !isfinite(obj) && return _infeasible(T)
-        has_penalty && (obj += _penalty_value(θu, penalty))
-        has_extra && (obj += extra_objective(θu))
-        obj isa T0 && isfinite(obj) && (wall_ref[] = obj)
+        finite_seen[] = true
+        obj isa T0 && (wall_ref[] = obj)
         _laplace_obj_cache_set_obj!(obj_cache, θt_free, obj)
         record_best!(θt_free, obj)
         return obj
@@ -5206,8 +5391,10 @@ function _fit_laplace_family(
             # into the analytic gradient (the :fd recovery differentiates obj_only,
             # which already includes the extra term).
             obj += extra_objective(θu)
+            isfinite(obj) || return (infT, ComponentArray(zeros(T, length(θt_free)), axs_free))
             grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
+        finite_seen[] = true
         grad_t_ca = apply_inv_jacobian_T(inv_transform, θt_full, grad_u)
         grad_free = similar(θt_free)
         for name in free_names
@@ -5438,7 +5625,7 @@ function _fit_laplace_family(
         chain_cb = _AcceptedWarmCallback(at_accepted!, get(solve_kwargs, :callback, nothing))
         solve_kwargs = merge(solve_kwargs, (; callback = chain_cb))
     end
-    solve_once(p, kw) = try
+    solve_lbfgs(p, kw) = try
         Optimization.solve(p, opt_use; kw...)
     catch err
         e = _nl_unwrap_exception(err)   # threaded batches wrap it in a TaskFailedException
@@ -5446,8 +5633,28 @@ function _fit_laplace_family(
         # #465: the analytic outer gradient is ForwardDiff-based whatever `adtype` is.
         throw(_not_forwarddiff_error(method, e))
     end
-    _iters(s) = hasproperty(s, :stats) && hasproperty(s.stats, :iterations) ?
-        s.stats.iterations : missing
+    # The two phases of newton_end.jl belong to the default; an optimizer or solve keywords of the
+    # user run as they are. A quadratic model does not hold at a kink.
+    two_phase = method.optimizer === _default_lbfgs() &&
+        method.optim_kwargs == _outer_default_optim_kwargs(method.optimizer, (; maxiters = 1000)) &&
+        !use_bounds && mb === nothing && ws === nothing && length(z0) <= _NE_MAX_DIM &&
+        !_re_kink_possible(dm) && !_any_nonsmooth_outcome(dm, batch_infos, θu_from_z(z0), const_cache, ll_cache)
+    hessians = Ref(_NE_HESSIANS)
+    # the second phase also evaluates points for its Hessian and steps that it rejects
+    function fg_trial(G, z)
+        recording[] = false
+        return try
+            optf.fg(G, z, nothing)
+        finally
+            recording[] = true
+        end
+    end
+    solve_once(p, kw) = two_phase ? _newton_end_solve(
+            (cb, u) -> solve_lbfgs(SciMLBase.remake(p; u0 = u), merge(kw, (; callback = cb))),
+            fg_trial, Vector{Float64}(p.u0), kw.maxiters, hessians[],
+            (z, f) -> record_best!(_θt_from_z(z), f)
+        ) : solve_lbfgs(p, kw)
+    _iters = _outer_iterations
     # The outer solve and its iterations, with the restarts `AcceptedWarmStarts` asks for (#731).
     function solve_from(p)
         t0 = time()
@@ -5491,6 +5698,7 @@ function _fit_laplace_family(
         invalidate!()
         fill!(bsc.has_bstar, false)
         ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
+        ebe_cache.recheck = true
         o = obj_only(z, nothing)
         all(isnothing, ebe_cache.power) || return feasible(o) ? o : T0(Inf)
         # The mode is the maximizer of log f: where the cold solve ended below the mode the
@@ -5514,8 +5722,10 @@ function _fit_laplace_family(
         return feasible(o) ? o : T0(Inf)
     end
     function evaluate(sol, niter)
-        local fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
+        local seen, fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
         recording[] = false   # the probes below are not iterates
+        # false: the optimizer saw a constant, also if the solve from new modes below is finite
+        seen = finite_seen[]
         accepted = best_θ[] == Vector{Float64}(_θt_from_z(sol.u)) ? best_modes[] : nothing
         fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
         # the objective the optimizer saw at θ̂, before the probes below move the warm state
@@ -5524,7 +5734,7 @@ function _fit_laplace_family(
         held = _HeldLogs()   # a round that a restart replaces does not warn
         reasons = String[]   # why `converged` is false (#646), kept with the round
         converged = Logging.with_logger(held) do
-            c = sol.retcode == SciMLBase.ReturnCode.Success
+            c = seen && sol.retcode == SciMLBase.ReturnCode.Success
             wall_ref[] === nothing || (
                 c = _postfit_converged(
                     c, string(nameof(typeof(method))), dm, opt_use; niter = niter,
@@ -5541,9 +5751,14 @@ function _fit_laplace_family(
             reasons, "optimizer return code $(sol.retcode)" *
                 (_ls_stalled(sol) ? " (the line search found no step)" : "")
         )
-        return (; sol, niter, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
+        seen || push!(reasons, "the objective was infeasible at every parameter the optimizer tried")
+        return (; sol, niter, seen, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
     end
-    stale(r) = ws === nothing && _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
+    # An end of the second phase that the check after the fit does not accept: LBFGS goes on alone.
+    unfinished(r) = two_phase && hessians[] > 0 && r.seen && !r.converged && r.sol.retcode == SciMLBase.ReturnCode.Success
+    # the optimizer saw no finite value, and the new modes give one
+    late(r) = mb === nothing && !r.seen && isfinite(r.final_obj)
+    stale(r) = ws === nothing && (unfinished(r) || late(r) || _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise))
     # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
     # split, so a lower value is kept only where no mode of the round is near such a point
     # (the modes in `ebe_cache` are those of the round just evaluated).
@@ -5557,22 +5772,25 @@ function _fit_laplace_family(
         return !singular
     end
     function resolve(r)
+        unfinished(r) && (hessians[] = 0)
         recording[] = true
         best_obj[] = Inf
         local s, n = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
         return s, r.niter + n
     end
+    # equal up to the noise of the objective, and only the new round is converged
+    tie(new, r) = new.converged && !r.converged &&
+        new.final_obj - r.final_obj <= _warm_cold_tol(r.final_obj, dm, gap_noise)
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
-    (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
-        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
+    (; sol, niter, seen, fitted, converged, warm_obj, final_obj, held, reasons) =
+        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable, tie)
     _release_logs(held)
     unconverged(r) = (push!(reasons, r); converged = false)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
-    infeasible_fit && push!(reasons, "the objective was infeasible at every parameter tried")
     infeasible_fit || isfinite(final_obj) || unconverged("the objective is not finite at the estimate")
     # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
     if any(!isnothing, ebe_cache.power)
@@ -5589,8 +5807,8 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
-    (infeasible_fit || !isfinite(final_obj)) &&
-        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = !infeasible_fit)
+    (!seen || !isfinite(final_obj)) &&
+        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = seen)
     # Modes on a support edge (#525): a note where the one-sided approximation is used,
     # not converged where it could not be applied.
     no_edge = infeasible_fit || !_edge_possible(dm)
@@ -5615,7 +5833,7 @@ function _fit_laplace_family(
     # FOCEI/FOCE: the Fisher curvature has no singular surface
     hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
-        string(nameof(typeof(method)))
+        string(nameof(typeof(method))); flat = true
     ) && unconverged("an empirical Bayes mode is near a point where it splits (-H close to singular)")
     summary = FitSummary(
         final_obj,
@@ -5631,7 +5849,7 @@ function _fit_laplace_family(
     raw = hasproperty(sol, :original) ? sol.original : sol
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).
-    # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    # EB modes are stored on the natural scale (simplex and log-normal REs are solved in a chart).
     eb_modes = ebe_cache.bstar_cache.b_star
     any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
         eb_modes = [
@@ -5753,12 +5971,15 @@ function _onepass_logdet_derivatives(
 end
 
 # `_onepass_logdet_derivatives` of a DE model with ∂H contracted: `Jθ` and `Jb` have the one
-# row tr(W ∂H), W = (U'U)⁻¹.
+# row tr(W ∂H), W = (U'U)⁻¹; with an empty `U` they have all rows vech ∂H.
 function _onepass_trace_derivatives(
         dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, U::Matrix{Float64}, split
     )
-    V = inv(UpperTriangular(U))
-    w = _vech_weights!(Vector{Float64}(undef, _ntri(length(b))), V * V')
+    w = Float64[]
+    if !isempty(U)
+        V = inv(UpperTriangular(U))
+        w = _vech_weights!(resize!(w, _ntri(length(b))), V * V')
+    end
     return _onepass_from_F(
         nothing, dm, batch_info, θ, b, const_cache, cache, nothing; with_logf = true, split = split,
         Jx = o -> _onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o, U, w), w = w
@@ -5775,18 +5996,33 @@ end
 # x_b + (β - b) == b exactly in Float64), same derivatives, one model solve.
 # With `U` and `w`: the one row w'vech(∇²_b log f) instead of vech ∇²_b log f, from the columns
 # of U⁻¹ (w = vech weights of (U'U)⁻¹) or, when a solve along one of them fails, from the array.
+# With both empty: all rows, from one solve per entry of vech ∇²_b log f.
 function _onepass_J_x_inner(
         dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U = nothing, w = nothing
     )
     try
-        Jw = U === nothing ? nothing : _fd(
-                _onepass_dir_kernel, dm, batch_info, θ, b, const_cache, cache, o, U,
-                ForwardDiff.Chunk(length(o) + length(b))
+        nb = length(b)
+        k = 1 + nb
+        if U !== nothing
+            all_rows = isempty(U)
+            V1 = V2 = all_rows ? Matrix(1.0I, nb, nb) : Matrix(inv(UpperTriangular(U)))
+            if all_rows   # `_vech` order
+                V1 = V1[:, [a for c in 1:nb for a in 1:c]]
+                V2 = V2[:, [c for c in 1:nb for _ in 1:c]]
+            end
+            Jd = _fd(
+                _onepass_dir_kernel, dm, batch_info, θ, b, const_cache, cache, o, V1, V2,
+                ForwardDiff.Chunk(length(o) + nb)
             )::Union{Nothing, Matrix{Float64}}
-        Jw === nothing || return Jw
+            m = size(V1, 2)
+            if Jd !== nothing
+                VtG, D = Jd[2:(1 + m), :], Jd[(2 + m):end, :]
+                all_rows && return vcat(Jd[1:1, :], VtG[[_ntri(a) for a in 1:nb], :], D)
+                return vcat(Jd[1:1, :], U' * VtG, sum(D; dims = 1))
+            end
+        end
         J = __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
-        k = 1 + length(b)
-        return U === nothing ? J : vcat(J[1:k, :], w' * J[(k + 1):end, :])
+        return w === nothing || isempty(w) ? J : vcat(J[1:k, :], w' * J[(k + 1):end, :])
     catch err
         _is_forwarddiff_dual_methoderror(err) || rethrow(err)
         alg = get_solver_config(get_model(dm)).alg
@@ -5868,27 +6104,26 @@ function _onepass_J_x_kernel(
     return J
 end
 
-# J = ∂[log f; ∇_b log f; Σ_k v_k'(∇²_b log f)v_k]/∂(θ[o], b) for the columns v_k of V = U⁻¹:
-# one gradient over x = (θ[o], b) of log f(θ(x), x_b + r v_k) per k, with r = ε₁ + ε₂. Its ε₁
-# part is ∂(v_k'∇_b log f)/∂x, its ε₁ε₂ part ∂(v_k'(∇²_b log f)v_k)/∂x. The dual numbers have
+# ∂[log f; u_k'∇_b log f; u_k'(∇²_b log f)v_k]/∂(θ[o], b) for the columns u_k of V1 and v_k of V2:
+# one gradient over x = (θ[o], b) of log f(θ(x), x_b + ε₁ u_k + ε₂ v_k) per k. Its ε₁ part is
+# ∂(u_k'∇_b log f)/∂x, its ε₁ε₂ part ∂(u_k'(∇²_b log f)v_k)/∂x. The dual numbers have
 # 4(n + 1) entries instead of (nb + 1)²(n + 1) and x is again the outer level of the solve.
 function _onepass_dir_kernel(
-        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U,
+        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, V1, V2,
         cx::ForwardDiff.Chunk
     )
-    no, nb = length(o), length(b)
+    no, nb, m = length(o), length(b), size(V1, 2)
     n = no + nb
     x0 = vcat(θ[o], b)
     T1 = typeof(_nl_tag(_TagJxA(), x0, θ))
     D1 = ForwardDiff.Dual{T1, Float64, 1}
     T2 = typeof(ForwardDiff.Tag(_TagJxGx(), D1))
-    r = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 1.0), ForwardDiff.Dual{T1}(1.0, 0.0))
-    xT = convert(Vector{typeof(r)}, x0)
-    V = Matrix(inv(UpperTriangular(U)))
-    VtG = Matrix{Float64}(undef, nb, n)     # V' ∂∇_b log f
-    J = zeros(2 + nb, n)
-    for k in 1:nb
-        δ = r .* view(V, :, k)
+    ε1 = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 1.0), ForwardDiff.Dual{T1}(0.0, 0.0))
+    ε2 = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 0.0), ForwardDiff.Dual{T1}(1.0, 0.0))
+    xT = convert(Vector{typeof(ε1)}, x0)
+    J = zeros(1 + 2m, n)
+    for k in 1:m
+        δ = ε1 .* view(V1, :, k) .+ ε2 .* view(V2, :, k)
         g = x -> _laplace_logf_batch(
             dm, batch_info, _theta_with(θ, o, view(x, 1:no)), view(x, (no + 1):n) .+ δ,
             const_cache, cache; tctx = nothing
@@ -5903,11 +6138,10 @@ function _onepass_dir_kernel(
         for i in 1:n
             v, d2 = ForwardDiff.value(G[i]), ForwardDiff.partials(G[i], 1)
             J[1, i] = ForwardDiff.value(v)
-            VtG[k, i] = ForwardDiff.partials(v, 1)
-            J[2 + nb, i] += ForwardDiff.partials(d2, 1)
+            J[1 + k, i] = ForwardDiff.partials(v, 1)
+            J[1 + m + k, i] = ForwardDiff.partials(d2, 1)
         end
     end
-    J[2:(1 + nb), :] = U' * VtG
     return J
 end
 
@@ -5919,6 +6153,7 @@ struct _OnePassDerivs
     Hex::Matrix{Float64}
     Jb::Matrix{Float64}
     grad_logf::Union{Nothing, Vector{Float64}}
+    g::Union{Nothing, Vector{Float64}}   # ∇_b log f at b
 end
 
 # The θ pass gets no θ-context: a cached prior Hessian is constant in θ only at the
@@ -5949,7 +6184,7 @@ function _onepass_from_F(
     # Dual θ or b (an outer AD pass): the caller's eltype-generic separate passes
     (eltype(θ) === Float64 && eltype(b) === Float64) || return nothing
     o, p = split === nothing ? _theta_split_obs_re(dm, θ) : split
-    ysplit === nothing || (o = setdiff(o, ysplit.w))
+    ysplit === nothing || (o = setdiff(o, ysplit.w); p = setdiff(p, ysplit.w))
     ny = ysplit === nothing ? 0 : length(ysplit.y)
     cx = ForwardDiff.Chunk(length(o) + ny + length(b))
     cp = isempty(p) ? nothing : ForwardDiff.Chunk(length(p))
@@ -5965,7 +6200,7 @@ function _onepass_kernel(
         prior_cols::Bool = true, ys::YS = nothing, w = nothing
     ) where {FF, JX, YS}
     nb = length(b)
-    nv = w === nothing ? _ntri(nb) : 1
+    nv = w === nothing || isempty(w) ? _ntri(nb) : 1
     k = with_logf ? 1 : 0
     # split (#406): x = (θ[o], y, b) with the weights (`ys.w`) out of `o`; the y columns
     # follow the θ columns
@@ -6021,7 +6256,7 @@ function _onepass_kernel(
         xp = θ[p]
         cfg_p = ForwardDiff.JacobianConfig(gp, xp, cp, _nl_tag(_TagOnePassP(), xp, θ, b))
         Jp = ForwardDiff.jacobian(gp, xp, cfg_p, Val(false))
-        Jθ[:, p] = w === nothing ? Jp :
+        Jθ[:, p] = w === nothing || isempty(w) ? Jp :
             vcat(Jp[1:(k + nb), :], w' * view(Jp, (k + nb + 1):size(Jp, 1), :))
     end
     Jb = J[:, (no + 1):end]
@@ -6029,7 +6264,7 @@ function _onepass_kernel(
     return _OnePassDerivs(
         Jθ[(k + 1):(k + nb), :], Jθ[(k + nb + 1):end, :],
         (Hex + Hex') / 2, Jb[(k + nb + 1):end, :],
-        with_logf ? Jθ[1, :] : nothing
+        with_logf ? Jθ[1, :] : nothing, with_logf ? Jb[1, :] : nothing
     )
 end
 

@@ -1,6 +1,6 @@
 # Distributions and Utilities API
 
-Markov, categorical-logits and normalizing-flow distributions, soft decision trees, and B-splines.
+Autocorrelated, Markov, categorical-logits, latent-class and normalizing-flow distributions, soft decision trees, and B-splines.
 
 !!! note "Some entries need an optional dependency"
     Parts of this API are implemented in package extensions and become available only once the
@@ -37,6 +37,18 @@ DiscreteTimeObservedStatesMarkovModel
 ContinuousTimeObservedStatesMarkovModel
 CoarsedObservedStatesMarkovModel
 coarsed
+```
+
+### Autocorrelated Residuals
+
+```@docs
+CAR1
+```
+
+### Hidden Classes
+
+```@docs
+LatentClass
 ```
 
 ### Categorical Outcomes from Logits

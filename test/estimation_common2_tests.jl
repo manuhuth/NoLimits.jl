@@ -285,7 +285,7 @@ end
         for j in eachindex(xs)
             xc = NoLimits._dual_seed(xs[j], lv, ms, j)
             @test ForwardDiff.npartials(xc) >= 1
-            y = NoLimits._dual_expand(Ps, xc)
+            y = NoLimits._dual_expand(eltype(xs), Ps, xc)
             @test y isa eltype(xs)
             @test flat(y) == flat(xs[j])
         end
@@ -297,6 +297,12 @@ end
         @test ys isa Vector{eltype(xs)}
         @test map(flat, ys) == map(flat, xs)
     end
+end
+
+@testset "the maps of the optimizer are not interpreted" begin
+    # A function that a method marked with `@once` creates would be interpreted in every evaluation.
+    maps = NoLimits._precondition_maps(nothing, (), [1.0], getaxes(ComponentArray(a = 1.0)), false)
+    @test all(f -> parentmodule(typeof(f)) === NoLimits, maps[3:4])
 end
 
 @testset "loglikelihood skips missing scalar observables (non-ODE regression)" begin
@@ -701,6 +707,145 @@ end
 
 # Invalid iteration/chain/sample counts used to construct fine and fail deep inside the
 # fit (BoundsError, 0/0, or a silently substituted default) — reject them up front (#226).
+# An autocorrelated residual and a recursion over the rows, linear in the random effect: Laplace and
+# FOCEI equal the normal density of all rows of a person.
+@testset "distribution functions of censored and truncated outcomes have derivatives" begin
+    fdm = FiniteDifferences.central_fdm(5, 1)
+    cases = (
+        (θ -> Gamma(θ[1], θ[2]), [2.3, 1.4], 1.7), (θ -> Beta(θ[1], θ[2]), [2.3, 1.4], 0.3),
+        (θ -> θ[1] + θ[2] * TDist(θ[3]), [0.4, 1.3, 4.2], 1.1), (θ -> Poisson(θ[1]), [3.1], 2),
+        (θ -> Binomial(9, θ[1]), [0.3], 2), (θ -> NegativeBinomial(θ[1], θ[2]), [2.3, 0.4], 2),
+    )
+    for (d, θ, x) in cases, (w, F) in ((Val(1), logcdf), (Val(2), logccdf))
+        f(θ) = NoLimits._cdf_log(d(θ), x, w)
+        g(θ) = ForwardDiff.gradient(f, θ)
+        @test f(θ) ≈ F(d(θ), x)
+        @test g(θ) ≈ FiniteDifferences.grad(fdm, θ -> F(d(θ), x), θ)[1] rtol = 1.0e-6
+        @test ForwardDiff.jacobian(g, θ) ≈ FiniteDifferences.jacobian(fdm, g, θ)[1] rtol = 1.0e-6
+    end
+    # Counts that stay possible at a rate of 0 or a probability of 0 or 1 have derivatives there.
+    F(d, x, w = Val(1)) = NoLimits._cdf_log(d, x, w)
+    D(f, x) = ForwardDiff.derivative(f, x)
+    @test D(λ -> F(Poisson(λ), 0), 0.0) == -1
+    @test D(l -> D(λ -> F(Poisson(λ), 1), l), 0.0) == -1
+    @test D(p -> F(Binomial(5, p), 0), 0.0) == -5
+    @test D(q -> F(Binomial(5, 1 - q), 4, Val(2)), 0.0) == -5
+    @test D(q -> F(NegativeBinomial(3.0, 1 - q), 0), 0.0) == -3
+    # No NaN where exp of the argument overflows and at an infinite bound.
+    @test NoLimits._gamma_log(2.0, 710.0, Val(1)) == 0
+    f(λ, u) = logpdf(NoLimits._outcome_truncated(Poisson(λ), 1, u), 2)
+    @test D(λ -> f(λ, Inf), 1.5) ≈ D(λ -> f(λ, nothing), 1.5)
+end
+
+@testset "a recursion whose state goes into a network" begin
+    model = @Model begin
+        @helpers begin
+            recursion_start(pre, cc) = (tol = 0.0,)
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tol = 0.5 * s.tol + 0.1 * y_prev.y,)
+        end
+        @fixedEffects begin
+            a = RealNumber(3.0)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.4; scale = :log)
+            ζ = FFNNParameters((2, 1, 1); function_name = :NN1, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            tol = Covariate()   # replaced by the state of the recursion
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + NN1([tol, t / 10], ζ)[1], σ)
+        end
+    end
+    t = [0.5, 2.0, 7.0, 16.0]
+    ys = [[4.1, 3.2, 4.4, 2.9], [2.7, 3.9, 3.1, 3.6], [3.3, 3.0, 4.8, 4.0]]
+    dm = DataModel(model, DataFrame(ID = repeat(1:3; inner = 4), t = repeat(t, 3), tol = 0.0, y = reduce(vcat, ys)); primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    θ.ζ = [2.0, -1.0, -0.5, 2.0, 0.3]
+    function exact(θ)
+        z = θ.ζ
+        return sum(ys) do y
+            s = accumulate((s, v) -> 0.5 * s + 0.1 * v, [0.0; y[1:3]])
+            μ = θ.a .+ z[4] .* tanh.(z[1] .* s .+ z[2] .* t ./ 10 .+ z[3]) .+ z[5]
+            logpdf(MvNormal(μ, Symmetric(θ.σ^2 * I + fill(θ.ω^2, 4, 4))), y)
+        end
+    end
+    g = ForwardDiff.gradient(exact, θ)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, gm = NoLimits.objective_and_gradient(m, dm, θ)
+        @test v ≈ exact(θ) rtol = 1.0e-10
+        @test gm ≈ g rtol = 1.0e-7
+    end
+end
+
+@testset "outcomes that depend on the rows before (CAR1, recursion)" begin
+    model = @Model begin
+        @helpers begin
+            recursion_start(pre, cc) = (last = 0.0,)
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (last = ismissing(y_prev.y) ? s.last : y_prev.y,)
+        end
+        @fixedEffects begin
+            a = RealNumber(5.0)
+            ω = RealNumber(1.0, scale = :log)
+            σ = RealNumber(0.8, scale = :log)
+            τ = RealNumber(2.0, scale = :log)
+            s = RealNumber(0.5, scale = :log)
+            φ = RealNumber(0.4)
+        end
+        @covariates begin
+            t = Covariate()
+            last = Covariate()   # replaced by the state of the recursion
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ CAR1(η + φ * last, σ, τ, t; noise = s)
+        end
+    end
+    t = [0.0, 1.0, 1.0, 2.5, 6.0]
+    df = DataFrame(
+        ID = repeat(["a", "b", "c", "d"]; inner = 5), t = repeat(t, 4), last = 0.0,
+        y = [6.1, 7.0, 7.4, missing, 8.0, 4.2, 6.6, 5.9, 7.3, 6.8, 5.5, 7.9, 8.4, 9.1, missing, 3.9, 5.0, 5.6, 6.3, 7.7]
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    function exact(θ)
+        return sum(groupby(df, :ID)) do g
+            ys = collect(skipmissing(g.y))
+            r = ys .- θ.φ .* [0.0; ys[1:(end - 1)]]
+            u = g.t[.!ismissing.(g.y)]
+            V = [θ.ω^2 + θ.σ^2 * exp(-abs(p - q) / θ.τ) for p in u, q in u] + θ.s^2 * I
+            logpdf(MvNormal(fill(θ.a, length(u)), V), r)
+        end
+    end
+    g = ForwardDiff.gradient(exact, θ)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, gm = NoLimits.objective_and_gradient(m, dm, θ)
+        @test v ≈ exact(θ) rtol = 1.0e-10
+        @test gm ≈ g rtol = 1.0e-7
+    end
+    # Simulated rows follow the simulated, not the observed rows before them.
+    y = [collect(simulate_data(dm; rng = MersenneTwister(k), replace_missings = true).y)[1:5] for k in 1:4000]
+    A = Matrix(1.0I, 5, 5)
+    foreach(k -> A[k + 1, k] = -θ.φ, 1:4)
+    V = A \ ([θ.ω^2 + θ.σ^2 * exp(-abs(p - q) / θ.τ) for p in t, q in t] + θ.s^2 * I) / A'
+    @test cov(reduce(hcat, y); dims = 2) ≈ V rtol = 0.1
+    # Loops that see one row alone, and rows that no density exists for, stop with a message.
+    θη = (θ, ComponentArray(η = 5.0), NamedTuple(), (t = 0.0, last = 0.0))
+    @test_throws "recursion over the rows" NoLimits.calculate_formulas_obs(model, θη...)
+    @test_throws "depends on the rows before" logpdf(CAR1(0.0, 1.0, 1.0, 0.0), 0.0)
+    @test_throws "cannot be censored" censored(CAR1(0.0, 1.0, 1.0, 0.0), 0.0, 1.0)
+    @test_throws "FOCE does not support CAR1" fit_model(dm, NoLimits.FOCE())
+    @test_throws "FOCE does not support CAR1" evaluate_objective(dm, NoLimits.FOCE(); theta = θ)
+    row = (e = [0.0], P = [1.0], t = [1.0], τ = [1.0])
+    @test_throws "same time" NoLimits._car1_predict(CAR1(0.0, 1.0, 1.0, 1.0), row, 1)
+    @test_throws "same in all rows" NoLimits._car1_predict(CAR1(0.0, 1.0, 2.0, 2.0), row, 1)
+end
+
 @testset "estimator options reject non-positive counts" begin
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, maxiters = 0)
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, n_chains = 0)
@@ -811,6 +956,7 @@ end
     ms_str = NoLimits.Multistart(; sampling = "lhs", screening = "ebe")
     ms_sym = NoLimits.Multistart(; sampling = :lhs, screening = :ebe)
     @test (ms_str.sampling, ms_str.screening) === (ms_sym.sampling, ms_sym.screening)
+    @test ms_sym.n_draws_requested == ms_sym.n_draws_used == 10
     for T in (NoLimits.Pooled, NoLimits.PooledMap)
         @test T(; refreeze_check = "refit").refreeze_check ===
             T(; refreeze_check = :refit).refreeze_check
@@ -1546,6 +1692,8 @@ end
     @test NL._ls_stalled((; original = (; stopped_by = (; ls_failed = true))))
     @test !NL._ls_stalled((; original = (; stopped_by = (; ls_failed = false, iterations = true))))
     @test !NL._ls_stalled((; u = [0.0]))
+    # the second phase went on after the failed line search and reached its limit
+    @test !NL._ls_stalled((; retcode = SciMLBase.ReturnCode.MaxIters, original = (; stopped_by = (; ls_failed = true))))
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [0.2, 0.0], stalled = true) === false
     why = String[]
@@ -1592,12 +1740,19 @@ end
         )
     )
 
-    # Data far from the start scale: the fit stopped on a flat ridge (F08).
+    # Data far from the start scale: the fit once stopped on a flat ridge (F08). It has to reach the
+    # exact maximum, or say that it did not.
     df_big = copy(df)
     df_big.y .*= 1.0e6
     dm_big = DataModel(model, df_big; primary_id = :ID, time_col = :t)
-    r_big = @test_logs (:warn, r"still decreases") match_mode = :any fit_model(dm_big, NL.Laplace())
-    @test NL.get_converged(r_big) === false
+    r_big = fit_model(dm_big, NL.Laplace())
+    Y = reshape(df_big.y, m, n)
+    μ, ȳ = mean(Y), vec(mean(Y; dims = 1))
+    s2 = sum(abs2, Y .- ȳ') / (n * (m - 1))
+    V = Symmetric(s2 * I(m) + fill(mean(abs2, ȳ .- μ) - s2 / m, m, m))
+    exact = -sum(logpdf(MvNormal(fill(μ, m), V), y) for y in eachcol(Y))
+    @test NL.get_converged(r_big) == isapprox(NL.get_objective(r_big), exact; atol = 1.0e-3)
+    @test NL.get_objective(r_big) ≈ exact atol = 1.0e-3
 
     # A Float32 start is promoted, so the bounded (Fminbox) path does not mix eltypes.
     θ32 = ComponentArray(a = 0.5f0, σ = 0.3f0, ω = 0.4f0)

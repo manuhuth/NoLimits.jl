@@ -5,6 +5,7 @@ export rowsoftmax
 using ForwardDiff
 import DiffEqBase
 import Roots
+using LinearSolve: LUFactorization
 import DataFrames
 import DataInterpolations
 
@@ -209,7 +210,8 @@ struct _DefaultODEAlg
 end
 # `dtfac = 1`: OrdinaryDiffEqCore < 4.20 saves the states of a step that ends at a stop time (an event)
 # at a wrong time when the pair changes the step size there while it switches the method.
-_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)); dtfac = 1)
+# `LUFactorization`: the default linear solver holds all linear solvers and compiles three times as long.
+_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1), linsolve = LUFactorization()); dtfac = 1)
 
 _resolve_ode_alg(alg, dm) = alg
 _resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothing)
@@ -221,7 +223,7 @@ function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
     _nl_within_enzyme(nothing) && return solve(prob, _stiff_pair(), args...; kw...)
     if alg.probe !== nothing
         # the pair's stiffness test without its stiff partner
-        sol = Base.inferencebarrier(solve)(prob, AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
+        sol = Base.inferencebarrier(solve)(_ll_erase(prob), AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
         alg.probe .+= (length(sol.alg_choice), count(==(2), sol.alg_choice))
         return sol
     elseif !alg.stiff
@@ -231,7 +233,7 @@ function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
         SciMLBase.successful_retcode(sol) && return sol
         reset! === nothing || reset!()
     end
-    return Base.inferencebarrier(solve)(prob, _stiff_pair(), args...; kw...)
+    return Base.inferencebarrier(solve)(_ll_erase(prob), _stiff_pair(), args...; kw...)
 end
 
 # Solve with `alg`; when that attempt fails and a `fallback` algorithm is configured
@@ -279,6 +281,58 @@ function _nan_if_failed!(sol, i)
 end
 _nanfill!(x::AbstractArray{<:Number}) = fill!(x, NaN)
 _nanfill!(x::AbstractArray) = foreach(_nanfill!, x)
+
+# OpenBLAS takes one global lock in every `potrf` and `potrs` call, also for a 3 x 3 matrix, so
+# threads that factorize one small matrix per individual wait for each other.
+# `_small_cholesky(A)` = `cholesky(A; check = false)` and `_small_ldiv(C, B)` = `C \ B`, in
+# plain Julia up to this dimension. As in OpenBLAS, NaN does not set `info`.
+const _SMALL_CHOLESKY_DIM = 16
+_small_cholesky(A) = cholesky(A; check = false)
+function _small_cholesky(A::Symmetric{Float64, Matrix{Float64}})
+    n = size(A, 1)
+    A.uplo == 'U' && n <= _SMALL_CHOLESKY_DIM || return cholesky(A; check = false)
+    U = copy(parent(A))
+    @inbounds for j in 1:n
+        for i in 1:j
+            t = U[i, j]
+            for k in 1:(i - 1)
+                t -= U[k, i] * U[k, j]
+            end
+            if i < j
+                U[i, j] = t / U[i, i]
+            else
+                t <= 0 && return Cholesky(U, 'U', j)
+                U[j, j] = sqrt(t)
+            end
+        end
+    end
+    return Cholesky(U, 'U', 0)
+end
+
+_small_ldiv(C, B) = C \ B
+function _small_ldiv(C::Cholesky{Float64, Matrix{Float64}}, B::VecOrMat{Float64})
+    U = C.factors
+    n = size(U, 1)
+    C.uplo == 'U' && n <= _SMALL_CHOLESKY_DIM && size(B, 1) == n || return C \ B
+    X = copy(B)
+    @inbounds for c in axes(X, 2)
+        for i in 1:n
+            t = X[i, c]
+            for k in 1:(i - 1)
+                t -= U[k, i] * X[k, c]
+            end
+            X[i, c] = t / U[i, i]
+        end
+        for i in n:-1:1
+            t = X[i, c]
+            for k in (i + 1):n
+                t -= U[i, k] * X[k, c]
+            end
+            X[i, c] = t / U[i, i]
+        end
+    end
+    return X
+end
 
 # Primal (Float64) value of a possibly nested ForwardDiff dual, elementwise for arrays.
 @inline _primal(x::ForwardDiff.Dual) = _primal(ForwardDiff.value(x))

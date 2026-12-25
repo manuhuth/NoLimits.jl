@@ -33,10 +33,8 @@ The following constraints are enforced at parse time:
 - Derived signals must always be referenced as function calls (`s(t)` or `s(\xi)`), never as bare symbols (`s`).
 - Unresolved symbols or functions in DE expressions raise an error during compilation.
 
-A parameter that moves a switch, such as `T1` in `ifelse(t > T1, 1.0, 0.0)`, gives a warning.
-Automatic differentiation returns 0 for the derivative of a comparison, so the gradient is wrong
-when the right-hand side jumps there. Write a lag time as a shifted time in `@formulas`
-(`x(max(t - T1, 0.0))`) or use a smooth switch.
+A parameter can move a switch in an equation, see
+[Estimated Switching Times](#Estimated-Switching-Times).
 
 ## Symbol and Function Resolution
 
@@ -194,6 +192,60 @@ model = @Model begin
     end
 end
 ```
+
+## Estimated Switching Times
+
+An equation can change at a time that is a parameter, for example at the unknown start of an effect. The switch is written as a comparison of `t` with that time in the equation itself:
+
+```julia
+using NoLimits
+using DataFrames
+using Distributions
+using Random
+
+model = @Model begin
+    @fixedEffects begin
+        T1 = RealNumber(3.4)
+        kin = RealNumber(1.0, scale=:log)
+        kout = RealNumber(0.3, scale=:log)
+        omega = RealNumber(0.2, scale=:log)
+        sigma = RealNumber(0.2, scale=:log)
+    end
+
+    @covariates begin
+        t = Covariate()
+    end
+
+    @randomEffects begin
+        eta = RandomEffect(Normal(0.0, omega); column=:ID)
+    end
+
+    @DifferentialEquation begin
+        D(x) ~ ifelse(t > T1, kin * exp(eta), 0.0) - kout * x
+    end
+
+    @initialDE begin
+        x = 1.0
+    end
+
+    @formulas begin
+        y ~ Normal(x(t), sigma)
+    end
+end
+
+df = DataFrame(ID=repeat(1:12; inner=8), t=repeat(1.0:8.0, 12), y=0.0)
+dm = simulate_data_model(DataModel(model, df; primary_id=:ID, time_col=:t); rng=Xoshiro(1))
+res = fit_model(dm, NoLimits.FOCEI())
+```
+
+The solver stops at `T1`, and the derivatives with respect to it are exact. This holds for `>`, `>=`, `<` and `<=`, for windows such as `T1 < t < T2`, and for a time that is an expression of parameters, random effects, constant covariates or `@preDifferentialEquation` variables. All estimators accept such a model. Its limits:
+
+- `t` must stand alone on one side of the comparison. In another form, such as `t - T1 > 0`, or inside a helper function, the derivative is 0. The model gives a warning, and a fit leaves the time at its start value. `max(t - T1, 0.0)` has a right gradient, but a wrong second derivative without a warning.
+- The objective can have kinks where the switching time passes a time in the data, above all if every individual has its own switching time. Use several starts (see [Multistart](../estimation/multistart.md)).
+- When two switches coincide, or a switch falls on a dose or an observation, the derivative is one-sided.
+- Models with such a comparison are always solved numerically. Enzyme is not supported, and `SS = 1` cannot be combined with a switch.
+
+A delay between a state and the observation needs no switch, see [Estimated Delays](formulas.md#Example:-Estimated-Delay).
 
 ## Vector-Valued States
 

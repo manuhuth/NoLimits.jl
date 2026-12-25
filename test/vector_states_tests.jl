@@ -19,6 +19,8 @@ function _vs_η(dm, θ; scale = 0.1)
     ηz = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
     return [ComponentArray(getdata(η) .+ scale * k, getaxes(η)) for (k, η) in enumerate(ηz)]
 end
+# The scalar models have an exact solution, the vector ones do not: both numerically.
+_vs_num(m) = set_solver_config(m; closed_form = :off)
 _vs_ll(dm, θ, η) = NoLimits.loglikelihood(dm, θ, η; serialization = NoLimits.EnsembleSerial())
 function _vs_grad(dm, θ, η)
     fe = get_model(dm).fixed.fixed
@@ -56,6 +58,31 @@ const _VS_NN_VEC = @Model begin
     end
     @formulas begin
         y ~ Normal(x(t)[1] / V, σ)
+    end
+end
+
+# the weights also in a condition of the formulas
+const _VS_NN_COND = @Model begin
+    @fixedEffects begin
+        V = RealNumber(10.0, scale = :log)
+        σ = RealNumber(0.2, scale = :log)
+        ω = RealNumber(0.2, scale = :log)
+        ζ = FFNNParameters((_VS_NNET, 4, _VS_NNET); function_name = :NNvs)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @DifferentialEquation begin
+        D(x) ~ exp(η) * NNvs(x ./ 100.0, ζ) .- 0.1 .* x
+    end
+    @initialDE begin
+        x = [100.0, 0.0]
+    end
+    @formulas begin
+        y ~ Normal(ifelse(NNvs([0.5, 0.5], ζ)[1] > -1.0e6, x(t)[1], x(t)[2]) / V, σ)
     end
 end
 
@@ -546,10 +573,36 @@ end
     @test collect(u0) == [100.0, 0.0]
 end
 
+@testset "outer gradient with the network weights from one augmented solve" begin
+    # reference: a solver option outside the list of `_ns_applies` (at its default) keeps forward mode
+    dms = map((NamedTuple(), (; force_dtmin = false))) do kw
+        m = set_solver_config(_VS_NN_VEC; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10, kw...))
+        DataModel(m, _VS_DF; primary_id = :ID, time_col = :t)
+    end
+    θ = copy(_vs_θ(dms[1]))
+    θ.σ = 5.0     # a positive definite curvature of Laplace at b = 0.1
+    _, infos, cc = NoLimits._build_re_batch_infos(dms[1], NamedTuple())
+    for hmode in (NoLimits._ExactHess(), NoLimits._FOCEIHess(true))
+        g = map(dms) do dm
+            cache = build_ll_cache(dm; force_saveat = true)
+            r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
+            ns = get(cache.focei_memo, :netsens_ctx, nothing)
+            @test (ns !== nothing && ns.worked) == (dm === dms[1])
+            return collect(r.grad)
+        end
+        @test all(isfinite, g[2]) && isapprox(g[1], g[2]; rtol = 1.0e-7)
+        # the same likelihood, but a use of the weights that this route cannot see
+        dm = DataModel(set_solver_config(_VS_NN_COND; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10)), _VS_DF; primary_id = :ID, time_col = :t)
+        cache = build_ll_cache(dm; force_saveat = true)
+        r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
+        @test isapprox(collect(r.grad), g[2]; rtol = 1.0e-7)
+    end
+end
+
 @testset "mixed scalar + vector states; element-wise syntax" begin
     dmv = DataModel(_VS_MIX_VEC, _VS_DF; primary_id = :ID, time_col = :t)
     dme = DataModel(_VS_MIX_ELEM, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_MIX_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_MIX_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dmv)
     η = _vs_η(dmv, θ)
     lls = _vs_ll(dms, θ, η)
@@ -572,7 +625,7 @@ end
 
 @testset "transit chain with a global length; globals in initialDE/RHS/formulas" begin
     dmv = DataModel(_VS_TR_VEC, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_TR_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_TR_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dmv)
     η = _vs_η(dmv, θ)
     @test length(calculate_initial_state(_VS_TR_VEC, θ, η[1], NamedTuple())) == _VS_N + 2
@@ -608,7 +661,7 @@ end
 end
 
 @testset "dosing into elements of a vector state" begin
-    dms = _vs_dose_dm(_VS_DOSE_SCA, _vs_dose_df("g1", "g2", "c"))
+    dms = _vs_dose_dm(_vs_num(_VS_DOSE_SCA), _vs_dose_df("g1", "g2", "c"))
     θ = _vs_θ(dms)
     lls = _vs_ll(dms, θ, ComponentArray())
     gs = _vs_grad(dms, θ, ComponentArray())
@@ -619,7 +672,7 @@ end
         @test isapprox(_vs_grad(dmv, θ, ComponentArray()), gs; rtol = 1.0e-8)
     end
     # integer CMT on an all-scalar model keeps the state position
-    dmi = _vs_dose_dm(_VS_DOSE_SCA, _vs_dose_df(1, 2, 3))
+    dmi = _vs_dose_dm(_vs_num(_VS_DOSE_SCA), _vs_dose_df(1, 2, 3))
     @test _vs_ll(dmi, θ, ComponentArray()) == lls
     @test_throws ErrorException _vs_dose_dm(_VS_DOSE_VEC, _vs_dose_df("g", "g[2]", "c"))
     @test_throws ErrorException _vs_dose_dm(_VS_DOSE_VEC, _vs_dose_df("g[3]", "g[2]", "c"))
@@ -794,7 +847,7 @@ end
 @testset "element-wise ranges: parity with scalar and whole-vector forms" begin
     dme = DataModel(_VS_TR_ELEM, _VS_DF; primary_id = :ID, time_col = :t)
     dmv = DataModel(_VS_TR_VEC, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_TR_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_TR_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dme)
     η = _vs_η(dme, θ)
     lls = _vs_ll(dms, θ, η)
@@ -802,7 +855,7 @@ end
     @test _vs_ll(dmv, θ, η) == lls
     @test _vs_grad(dme, θ, η) == _vs_grad(dms, θ, η)
     dmr = DataModel(_VS_MIX_RANGE, _VS_DF; primary_id = :ID, time_col = :t)
-    dmm = DataModel(_VS_MIX_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dmm = DataModel(_vs_num(_VS_MIX_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θm = _vs_θ(dmr)
     ηm = _vs_η(dmr, θm)
     @test _vs_ll(dmr, θm, ηm) == _vs_ll(dmm, θm, ηm)

@@ -260,6 +260,7 @@ function plot_random_effects_pdf(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_random_effects_pdf")
     _check_positive_int(ncols, "ncols")
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
     _check_positive_int(flow_bins, "flow_bins")
@@ -781,6 +782,7 @@ function plot_random_effect_distributions(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_random_effect_distributions")
     _check_positive_int(ncols, "ncols")
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
     _check_positive_int(flow_bins, "flow_bins")
@@ -1025,6 +1027,7 @@ function plot_random_effect_pit(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_random_effect_pit")
     flow_samples >= 2 ||
         error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")
@@ -1267,6 +1270,7 @@ function plot_random_effect_standardized(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_random_effect_standardized")
     flow_samples >= 2 ||
         error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")
@@ -1390,6 +1394,7 @@ function plot_random_effect_standardized_scatter(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_random_effect_standardized_scatter")
     flow_samples >= 2 ||
         error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")

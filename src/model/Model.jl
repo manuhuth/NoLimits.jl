@@ -217,7 +217,7 @@ function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::
     ex isa Symbol && return push!(smooth, ex)
     ex isa Expr || return smooth
     f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
-    if ex.head === :comparison || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
+    if ex.head === :comparison || f === :sign || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
         # not in a chain: `0 < t / λ < 1` also compares with 1
         f !== nothing && any(a -> a isa Number && iszero(a), ex.args) && (ex = Expr(:call, map(_de_time_factor, ex.args)...))
         syms = _nl_collect_free_syms!(Set{Symbol}(), ex)
@@ -244,9 +244,14 @@ function _warn_switch_parameters(de, prede, helpers_block, params)
         isdisjoint(_nl_collect_free_syms!(Set{Symbol}(), ln.args[2]), params) || push!(params, ln.args[1])
     end
     smooth, switch = Set{Symbol}(), Set{Symbol}()
-    foreach(ln -> _de_split_syms!(smooth, switch, ln.args[end], helpers), get_de_lines(de))
+    # `t > T1` written in the equations has a derivative (`_de_extract_switches!`)
+    meta = get_de_meta(de)
+    vars, funs, taus = Set(meta.var_syms), Set(meta.fun_syms), Any[]
+    lines = [_de_extract_switches!(ln.args[end], vars, funs, taus) for ln in get_de_lines(de)]
+    foreach(tau -> _nl_collect_free_syms!(smooth, tau), taus)
+    foreach(ex -> _de_split_syms!(smooth, switch, ex, helpers), lines)
     names = sort!([s for s in get_de_meta(de).var_syms if s in params && (s in switch || !(s in smooth))])
-    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. Write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
+    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. The derivative is right when the condition is written as `t > $(names[1])` (or <, >=, <=) in the equation itself, not in a helper. Otherwise write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
     return nothing
 end
 
@@ -274,7 +279,7 @@ once-per-individual `hoist` function for row-invariant nodes) with its two
 runtime-generated evaluation functions (`all` and `obs`) and the lists of DE states
 and signals that the formulas require.
 """
-struct FormulasBundle{F, A, O, H, RB}
+struct FormulasBundle{F, A, O, H, RB, RI}
     formulas::F
     all::A
     obs::O
@@ -284,6 +289,8 @@ struct FormulasBundle{F, A, O, H, RB}
     hoisted_names::Vector{Symbol}
     # row-batched model-function calls (`_FormulasRowBatch`, #406) or `nothing`
     rowbatch::RB
+    # names of the values the rows depend on (`_RowInputs`) or `nothing`
+    row_inputs::RI
 end
 
 """
@@ -785,7 +792,7 @@ function _de_state_layout(m::Model, const_cov::NamedTuple = NamedTuple())
     return _de_layout_from_init(u0, get_de_states(m.de.de))
 end
 
-function _probe_initial_state(m::Model, const_cov::NamedTuple)
+@once function _probe_initial_state(m::Model, const_cov::NamedTuple)
     θ = get_θ0_untransformed(m.fixed.fixed)
     η = _probe_random_effects(m, θ, const_cov)
     return _initial_state_with_pre(m, θ, η, const_cov, calculate_prede(m, θ, η, const_cov))
@@ -847,6 +854,7 @@ function calculate_formulas_all(
         error("Formulas require DE accessors ($(m.formulas.required_states), $(m.formulas.required_signals)). Pass sol_accessors from get_de_accessors_builder.")
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
+    _rec_check(helpers, varying_covariates)
     pre = calculate_prede(m, θ, η, const_covariates_i)
     ctx = (;
         fixed_effects = θ, random_effects = η, prede = pre,
@@ -876,6 +884,7 @@ function calculate_formulas_obs(
         error("Formulas require DE accessors ($(m.formulas.required_states), $(m.formulas.required_signals)). Pass sol_accessors from get_de_accessors_builder.")
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
+    _rec_check(helpers, varying_covariates)
     pre = calculate_prede(m, θ, η, const_covariates_i)
     ctx = (;
         fixed_effects = θ, random_effects = η, prede = pre,
@@ -923,6 +932,9 @@ macro Model(block)
     formulas_expr = _model_find_block(block, :formulas)
 
     formulas_expr === nothing && error("@Model requires a @formulas block.")
+    _use_stored_code(
+        (helpers_expr, fixed_expr, cov_expr, random_expr, prede_expr, de_expr, initial_expr, formulas_expr)
+    )
 
     de_expr !== nothing && initial_expr === nothing &&
         error("@Model requires an @initialDE block when @DifferentialEquation is provided.")
@@ -981,6 +993,7 @@ macro Model(block)
     hoist_var = gensym(:hoist)
     hoisted_names_var = gensym(:hoisted_names)
     rowbatch_var = gensym(:rowbatch)
+    row_inputs_var = gensym(:row_inputs)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
@@ -1092,7 +1105,7 @@ macro Model(block)
 
         local (
             $(form_all_var), $(form_obs_var), $(req_states_var),
-            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var),
+            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var), $(row_inputs_var),
         ) = get_formulas_builders(
             $(formulas_var);
             fixed_names = $(fixed_names_var),
@@ -1106,13 +1119,14 @@ macro Model(block)
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),
             signal_names = $(signal_names_var),
-            context_module = $(__module__)
+            context_module = $(__module__),
+            vector_names = Symbol[n for n in $(fixed_names_var) if !(getproperty(get_θ0_untransformed($(fixed_var)), n) isa Number)]
         )
 
         local $(formulas_bundle_var) = FormulasBundle(
             $(formulas_var), $(form_all_var), $(form_obs_var),
             $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var),
-            $(rowbatch_var)
+            $(rowbatch_var), $(row_inputs_var)
         )
         local $(source_var) = (
             helpers = $(QuoteNode(helpers_expr)),

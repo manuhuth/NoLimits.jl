@@ -41,8 +41,8 @@ using SciMLBase
 
 ms = NoLimits.Multistart(;
     dists=NamedTuple(),
-    n_draws_requested=100,
-    n_draws_used=50,
+    n_draws_used=10,                 # starts that are fitted
+    n_draws_requested=10,            # candidates; more than n_draws_used turns screening on
     sampling=:random,                # :random or :lhs
     serialization=EnsembleThreads(), # controls parallelism across starts
     rng=nothing,                     # nothing: fresh Xoshiro(42) per fit_model call
@@ -133,13 +133,13 @@ The `n_draws_requested` and `n_draws_used` parameters control the two phases:
 
 If `n_draws_used` exceeds `n_draws_requested`, the number of requested draws is automatically increased to match and a warning is emitted.
 
-Setting `n_draws_requested == n_draws_used` disables screening: all candidates proceed directly to optimization without any pre-evaluation.
+With `n_draws_requested == n_draws_used` (the default, 10 starts) nothing is screened: all candidates proceed directly to optimization without any pre-evaluation.
 
 ## Scoring and Best-Run Selection
 
 After all fits complete, each successful run is scored by its objective from `get_objective`. `VI` reports the final ELBO, which is maximized, so its objective is negated for the score. A non-finite objective scores `Inf`.
 
-`SAEM` and `MCEM` runs are scored differently. Their objective is the final Monte Carlo estimate of the complete-data Q-function, which is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. They are therefore scored by the negated Laplace approximation of the marginal log-likelihood at each run's estimate plus `penalty` and `extra_objective`, i.e. by the objective of a `Laplace` fit at that estimate. The approximation is evaluated at the run's stored empirical Bayes modes. With `likelihood_weights` these are the modes of the unweighted posterior, and for a random effect whose density is finite at a support edge (e.g. `Exponential`) they are not held on the edge; in both cases the modes of the `Laplace` objective are solved from the stored ones for the score, and the modes stored with the run do not change. This costs one Laplace evaluation (one Hessian per batch, plus the mode solve in the two cases above) per successful run and is exact for linear Gaussian models. `get_objective` still returns Q. A run whose Laplace evaluation throws or is not finite scores `Inf` and is ranked last, and a warning gives the number of such runs and the reasons. `VEM` runs are scored in the same way: where the quadrature of a run fails, its objective can be far too low, and the run would win. `BayesVEM` runs are scored by their bound. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits by adaptive quadrature.
+`Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` runs are scored by the negated marginal log-likelihood at each run's estimate, plus `penalty` and `extra_objective`. Their objectives are not enough to choose a run. The final complete-data Q of `SAEM` and `MCEM` is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. The objectives of `Laplace` and `FOCEI` are approximations, and of many runs the one with the lowest objective is often one whose approximation error is large. The marginal log-likelihood is computed by importance sampling, batch by batch: half of the draws come from a t distribution at the empirical Bayes mode, half from the random-effect distribution, so a second mode is found as well. All runs start from the same random seeds, which makes the difference between two runs more exact than each value (least for effects drawn by rejection, as gamma effects); the standard error of the difference takes this into account. Runs that cannot be the best one keep 128 draws per batch, close runs get more, at most 1000 on average. Runs that end at the same estimate share one value, and nothing is computed when all runs do. A warning says when the approximate value prefers another run by more than 1, and when the objective of the returned `Laplace` or `FOCEI` run is more than 1 away from its marginal log-likelihood. `get_objective` still returns the objective of the method. A run whose value cannot be computed scores `Inf` and is ranked last. Models with a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) keep the approximate value (the objective, or the Laplace approximation for `SAEM`, `MCEM` and `VEM`), because draws from the distribution of such an effect can miss the values that fit the data without any sign. `BayesVEM` runs are scored by their bound. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits.
 
 The run with the lowest score is selected as the best result:
 

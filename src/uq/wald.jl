@@ -170,6 +170,35 @@ function _wald_sandwich(bread::AbstractMatrix, G::AbstractMatrix, H::AbstractMat
     return Matrix{Float64}(0.5 .* (M .+ M'))
 end
 
+# Leverage-corrected sandwiches (#743). Column b of `G` and `Hs[b]` are the gradient and the Hessian
+# of batch b, A = ΣH_b = LL', M_b = L⁻¹H_bL⁻ᵀ its leverage and
+#     ψ_b = L⁻ᵀ(I - M_b)^(-p) L⁻¹g_b,   p = 1/2 (CR2) or 1 (CR3, times (N - 1)/N).
+# A batch that alone identifies a parameter has leverage 1, hence the cut.
+const _WALD_MAX_LEVERAGE = 0.95
+const _WALD_CR = (:cr2, :cr3)
+function _wald_leverage_sandwich(G::AbstractMatrix, Hs, vcov::Symbol)
+    A = Symmetric(sum(Hs))
+    d, As = _corr_scale(A)   # units of the parameters cancel in M_b
+    L = cholesky(Symmetric(As)).L
+    N, p = length(Hs), vcov === :cr2 ? 1 / 2 : 1.0
+    V, top = zeros(size(L)), 0.0
+    for (b, H) in enumerate(Hs)
+        E = eigen(Symmetric(L \ (H ./ (d .* d')) / L'))
+        top = max(top, maximum(E.values))
+        u = E.vectors' * (L \ (G[:, b] ./ d))
+        ψ = (L' \ (E.vectors * ((1 .- min.(E.values, _WALD_MAX_LEVERAGE)) .^ (-p) .* u))) ./ d
+        mul!(V, ψ, ψ', 1, 1)
+    end
+    vcov === :cr3 && (V .*= (N - 1) / N)
+    return V, (; df = N - 1, max_leverage = top)
+end
+
+function _wald_check_cr(vcov::Symbol, n_batch::Int, neg)
+    n_batch > 1 || error("vcov = :$(vcov) needs at least two independent batches of random effects (individuals without random effects).")
+    neg === nothing || error("vcov = :$(vcov) needs a positive definite Hessian at the estimate, but its smallest eigenvalue is $(round(neg.min_eig_rel; sigdigits = 3)) relative to the largest, after scaling. Check that the fit converged, or use vcov = :hessian, which reports NaN for the affected parameters.")
+    return nothing
+end
+
 # Indices of the parameters without a Wald standard error: they load on a negative direction,
 # or it carries a share of their variance. All quantities are invariant to parameter units.
 function _wald_affected(bread::AbstractMatrix, neg, B = nothing)
@@ -209,7 +238,8 @@ end
 # sum to zero, so with one cluster - or near-duplicate clusters - the meat collapses to
 # (numerically) zero and the sandwich reports standard errors far TIGHTER than the Hessian
 # ones, with nothing in the output to show it (issue #306).
-function _wald_meat_diag(B::Matrix{Float64}, H::AbstractMatrix, n_cluster::Int, weighted::Bool = false)
+# The corrected variances (`leverage`) stay usable one by one with more parameters than clusters.
+function _wald_meat_diag(B::Matrix{Float64}, H::AbstractMatrix, n_cluster::Int, weighted::Bool = false; leverage::Bool = false)
     n_active = size(B, 1)
     # In units of the curvature, so that a wide unit spread is not taken for a lost rank (#608).
     # A coordinate whose meat is negligible against its curvature (an RE sd at zero) adds none.
@@ -217,7 +247,12 @@ function _wald_meat_diag(B::Matrix{Float64}, H::AbstractMatrix, n_cluster::Int, 
     Bs = B ./ (d .* d')
     keep = diag(Bs) .> 1.0e-8
     meat_rank = any(keep) ? rank(Bs[keep, keep]) : 0
-    degenerate = meat_rank < n_active || opnorm(Bs) <= 1.0e-8 * opnorm(Hs)
+    vanishing = opnorm(Bs) <= 1.0e-8 * opnorm(Hs)
+    degenerate = meat_rank < n_active || vanishing
+    if leverage && degenerate && !vanishing
+        @warn "The leverage-corrected covariance matrix is singular: the scores of $(n_cluster) batch(es) have rank $(meat_rank) for $(n_active) parameter(s). Use the standard errors of single parameters only, not joint tests of many parameters." n_cluster meat_rank
+        return (; n_cluster = n_cluster, meat_rank = meat_rank, meat_degenerate = degenerate)
+    end
     degenerate &&
         @warn "Sandwich covariance is degenerate for this fit: the cluster-robust meat " *
         "has rank $(meat_rank) for $(n_active) parameter(s) over $(n_cluster) " *
@@ -359,6 +394,76 @@ function _wald_support_boundary!(Vn::Matrix{Float64}, se_t, active_kinds, active
     return out
 end
 
+# The reported covariance without the directions that have no curvature (standard error above 1e4 in log-type units).
+# It cannot be read off the covariance itself: 1e15 along such a direction leaves no digits for the others.
+# `kept` and `dropped`: the inverse Hessian over the directions with and without curvature.
+function _wald_determined_vcov(H::AbstractMatrix, G, unit_free)
+    d, _ = _corr_scale(H)
+    d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
+    E = eigen(Symmetric(H ./ (d .* d')))
+    ok = E.values .> 1.0e-8 * maximum(E.values)
+    λ = max.(abs.(E.values), eps(Float64) * maximum(abs, E.values) * length(d))
+    part(idx) = (U = E.vectors[:, idx] ./ d; U * Diagonal(inv.(λ[idx])) * U')
+    kept, dropped = part(ok), part(.!ok)
+    G === nothing && return (; V = kept, kept, dropped)
+    A = kept * G
+    return (; V = A * A', kept, dropped)
+end
+
+# Covariance entries that the data do not determine, or whose variance sits at zero: the delta-method standard
+# error, relative to sqrt(Ω_ii Ω_jj), exceeds 10, the limit of `_wald_support_boundary!`, for one of the matrices `Vs`
+# (the reported covariance and the inverse Hessian: the sandwich can hide a direction without information); with a
+# variance also every covariance of its effect. The draws of such a block overflow (and are dropped) or underflow to
+# zero, so their spread read as a standard error of exactly 0, or of 1e138 for a determined entry. NaN for the block, except
+# the variances and covariances of its determined entries: delta method with `Vdet`. An entry is not determined
+# either when the directions without curvature add more than the share _WALD_NEG_SHARE to its variance.
+function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, active_idx, active_names, est_t, est_n, Vs, Vdet, to_natural)
+    spec_map = _spec_map(fe)
+    θt = get_θ0_transformed(fe)
+    out = Symbol[]
+    pos = 0
+    for name in free_names
+        spec = spec_map[name]
+        len = length(getproperty(θt, name))
+        k = findall(in((pos + 1):(pos + len)), active_idx)
+        pos += len
+        length(k) == len || continue
+        ij = if spec.kind === :cholesky
+            [(r, c) for c in 1:spec.size[1] for r in c:spec.size[1]]
+        elseif spec.kind === :expm || (spec.kind === :lie && spec.lie === nothing)
+            [(r, c) for c in 1:spec.size[1] for r in 1:c]
+        else
+            continue
+        end
+        # fourth order: its error is multiplied by the variance of a direction without curvature
+        J = Matrix{Float64}(undef, len, length(est_t))
+        for j in eachindex(est_t)
+            diff(h) = (e = h .* (eachindex(est_t) .== j); (to_natural(est_t .+ e)[k] .- to_natural(est_t .- e)[k]) ./ 2h)
+            J[:, j] = (4 .* diff(1.0e-3) .- diff(2.0e-3)) ./ 3
+        end
+        var_n(V) = vec(sum((J * V) .* J; dims = 2))
+        se = zeros(len)
+        for V in Vs
+            V === nothing || (se = max.(se, sqrt.(max.(var_n(V), 0.0))))
+        end
+        sd = Dict(r => sqrt(est_n[k[m]]) for (m, (r, c)) in enumerate(ij) if r == c)
+        hit = [!(se[m] <= 10 * sd[r] * sd[c]) for (m, (r, c)) in enumerate(ij)]
+        any(hit) || continue
+        lost = [r for (m, (r, c)) in enumerate(ij) if r == c && hit[m]]
+        gone = [hit[m] || r in lost || c in lost for (m, (r, c)) in enumerate(ij)]
+        Vdet === nothing || (gone .|= var_n(Vdet.dropped) .> _WALD_NEG_SHARE .* var_n(Vdet.kept))
+        append!(out, active_names[k[gone]])
+        Vn[k, :] .= NaN
+        Vn[:, k] .= NaN
+        Vdet === nothing || (Vn[k[.!gone], k[.!gone]] .= J[.!gone, :] * Vdet.V * J[.!gone, :]')
+        ints_n.lower[k] .= NaN
+        ints_n.upper[k] .= NaN
+    end
+    isempty(out) ||
+        @warn "Wald UQ: the data do not determine the covariance entries $(join(out, ", ")), or their variance is at zero (standard error above 10 times the size of the entry, or a clear part of it from directions without curvature). Their natural-scale variances and all natural-scale intervals of this covariance matrix are set to NaN; fix the entries via constants, remove the random effect, or use method = :profile." parameters = out
+    return out
+end
+
 # Coordinates on a finite bound of their domain (#461). The Hessian there is that of the
 # unconstrained objective, so the Wald interval ignores the bound and is not valid.
 function _wald_at_bound(
@@ -405,6 +510,53 @@ function _wald_at_kink(grad, x0::Vector{Float64}, active_names, fallbacks; abs_s
     return out
 end
 
+# θ on the natural scale from the active transformed coordinates.
+struct _ThetaFromActive{T, A, C, B, N, F}
+    x_full::T
+    active_idx::Vector{Int}
+    axs_free::A
+    θ_const_t::C
+    axs_full::B
+    free_names::N
+    inv_transform::F
+end
+function (f::_ThetaFromActive)(x_active::AbstractVector)
+    x_full = eltype(x_active).(f.x_full)
+    x_full[f.active_idx] .= x_active
+    return _theta_u_from_free_t(x_full, f.axs_free, f.θ_const_t, f.axs_full, f.free_names, f.inv_transform)
+end
+
+struct _WaldToNatural{E, F, N}
+    fe::E
+    θu_from_active::F
+    x_i::Vector{Float64}
+    active_idx::Vector{Int}
+    free_names::N
+end
+function (f::_WaldToNatural)(x)
+    f.x_i[f.active_idx] .= x
+    return _natural_coords_from_free(f.fe, f.θu_from_active(x), f.x_i, f.free_names)[f.active_idx]
+end
+# loops over the draws, outside of the interpreted driver
+function _wald_natural_draws(to_natural::F, draws_t) where {F}
+    draws_n = Matrix{Float64}(undef, size(draws_t, 1), size(draws_t, 2))
+    for i in axes(draws_t, 1)
+        draws_n[i, :] .= to_natural(@view(draws_t[i, :]))
+    end
+    return draws_n
+end
+_wald_usable_rows(draws, n_draws) = [_wald_usable_draw_row(@view(draws[i, :]), n_draws) for i in axes(draws, 1)]
+
+# Multivariate t draws on the natural scale from the Gaussian ones around `est_t`.
+function _wald_t_draws(rng, est_t, draws_t, df, to_natural)
+    rows = map(eachrow(draws_t)) do x
+        to_natural(est_t .+ (x .- est_t) .* sqrt(df / rand(rng, Chisq(df))))
+    end
+    keep = filter(x -> _wald_usable_draw_row(x, length(rows)), rows)
+    isempty(keep) && error("Wald natural-scale intervals unavailable: all t draws overflowed when mapped to the natural scale.")
+    return Matrix{Float64}(permutedims(reduce(hcat, keep)))
+end
+
 # Shared Wald finalize tail: project the raw covariance to PSD, draw from the Gaussian
 # approximation, map draws back to the natural scale, extend any stickbreak coordinates,
 # and assemble the UQResult. `extra_diag` carries method-specific diagnostics (e.g.
@@ -415,7 +567,7 @@ function _finalize_wald_uqresult(
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
         method = nothing, fit_constants = NamedTuple(), fit_bounds = nothing,
-        affected::Vector{Int} = Int[], neg = nothing, bread = nothing
+        affected::Vector{Int} = Int[], neg = nothing, bread = nothing, Vdet = nothing, df = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -433,15 +585,8 @@ function _finalize_wald_uqresult(
     est_n = θ_coords_u[active_idx]
 
     draws_t = _sample_gaussian_draws(rng, est_t, Vt, n_draws)
-    draws_n = Matrix{Float64}(undef, size(draws_t, 1), size(draws_t, 2))
-    x_i = copy(θ_coords_t)
-    function to_natural(x)
-        x_i[active_idx] .= x
-        return _natural_coords_from_free(fe, θu_from_active(x), x_i, free_names)[active_idx]
-    end
-    for i in 1:size(draws_t, 1)
-        draws_n[i, :] .= to_natural(@view(draws_t[i, :]))
-    end
+    to_natural = _WaldToNatural(fe, θu_from_active, Vector{Float64}(θ_coords_t), active_idx, free_names)
+    draws_n = _wald_natural_draws(to_natural, draws_t)
 
     # A Wald draw is Gaussian on the TRANSFORMED scale, so pushing it through the inverse
     # transform can overflow when a coordinate is weakly identified: `exp` of a wide
@@ -452,10 +597,7 @@ function _finalize_wald_uqresult(
     # summaries drop the offending rows, and the count is reported so it cannot pass unnoticed.
     # `_wald_usable_draw_row` rejects rows that are merely too large to square, not just the
     # non-finite ones - see its definition for why an `isfinite` test alone was not enough.
-    finite_rows = [
-        _wald_usable_draw_row(@view(draws_n[i, :]), n_draws)
-            for i in 1:size(draws_n, 1)
-    ]
+    finite_rows = _wald_usable_rows(draws_n, n_draws)
     n_nonfinite = count(!, finite_rows)
     n_nonfinite == length(finite_rows) &&
         error(
@@ -476,10 +618,14 @@ function _finalize_wald_uqresult(
     # `:log` and `:logit` are all increasing, so the endpoints keep their order. Structured
     # blocks (cholesky/expm/dense lie/stickbreak/lograterows) have no per-coordinate map and
     # stay draw-based; structured RealLiePSDMatrix slots are `:lie_eigen`/`:identity` here.
-    z = quantile(Normal(), 1.0 - (1.0 - level) / 2)
+    z = quantile(df === nothing ? Normal() : TDist(df), 1.0 - (1.0 - level) / 2)
     se_t = [sqrt(max(Vt[i, i], 0.0)) for i in axes(Vt, 1)]
     intervals_t = UQIntervals(level, est_t .- z .* se_t, est_t .+ z .* se_t)
-    intervals_n = _intervals_from_draws(draws_n_fin, level)
+    # Quantiles of t draws for the t intervals. The covariance keeps the Gaussian draws, because t
+    # draws have a larger one.
+    draws_q = df === nothing || all(_is_monotone_scalar_kind, active_kinds) ? draws_n_fin :
+        _wald_t_draws(rng, est_t, draws_t, df, to_natural)
+    intervals_n = _intervals_from_draws(draws_q, level)
     for j in eachindex(active_kinds)
         _is_monotone_scalar_kind(active_kinds[j]) || continue
         intervals_n.lower[j] = _scalar_inverse(active_kinds[j], intervals_t.lower[j])
@@ -493,13 +639,11 @@ function _finalize_wald_uqresult(
     names_n = ext !== nothing ? ext[1] : nothing
     est_n_use = ext !== nothing ? ext[2] : est_n
     draws_n_use = ext !== nothing ? ext[3] : draws_n
-    intervals_n_use = ext !== nothing ? ext[4] : intervals_n
+    intervals_n_use = ext === nothing ? intervals_n : df === nothing ? ext[4] :
+        _extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_n, draws_q, intervals_n)[4]
     # Covariance from the finite rows only, of whatever the stickbreak extension produced.
     Vn_src = draws_n_use !== nothing ? draws_n_use : draws_n
-    Vn_rows = [
-        _wald_usable_draw_row(@view(Vn_src[i, :]), n_draws)
-            for i in 1:size(Vn_src, 1)
-    ]
+    Vn_rows = _wald_usable_rows(Vn_src, n_draws)
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
     # The sandwich SE of a collapsed variance stays of order 1 (curvature and scores vanish at the
@@ -508,6 +652,7 @@ function _finalize_wald_uqresult(
     se_check = bread === nothing ? se_t :
         [j in affected ? 0.0 : max(se_t[j], sqrt(max(bread[j, j], 0.0))) for j in eachindex(se_t)]
     at_boundary = _wald_support_boundary!(Vn_use, se_check, active_kinds, active_names)
+    undetermined = _wald_undetermined_cov!(Vn_use, intervals_n_use, fe, free_names, active_idx, active_names, est_t, est_n, (Vt, bread), Vdet, to_natural)
     at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_bound, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
@@ -552,6 +697,7 @@ function _finalize_wald_uqresult(
             n_active_parameters = length(active_idx),
             coordinate_transforms = active_kinds,
             at_support_boundary = at_boundary,
+            undetermined_covariance = undetermined,
             at_bound = at_bound,
             indefinite_parameters = active_names[affected],
         ),
@@ -760,11 +906,15 @@ function _compute_uq_wald_no_re(
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
+    Vdet = nothing     # :cr2 and :cr3 give no value where the data leave a covariance entry open
     Vt_raw = if vcov == :hessian
+        Vdet = _wald_determined_vcov(H_active, nothing, unit_free)
         copy(bread)
-    elseif vcov == :sandwich
+    elseif vcov == :sandwich || vcov in _WALD_CR
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         G = zeros(Float64, length(active_idx), length(get_individuals(dm)))
+        Hs = Matrix{Float64}[]
+        vcov in _WALD_CR && _wald_check_cr(vcov, length(get_individuals(dm)), neg)
         for i in eachindex(get_individuals(dm))
             iszero(_ind_weight(dm, i)) && continue   # as in the fit: the score may not be finite
             ind_i = view(get_individuals(dm), i:i)
@@ -789,13 +939,30 @@ function _compute_uq_wald_no_re(
                 fd_max_tries = fd_max_tries
             )
             G[:, i] .= _ind_weight(dm, i) .* g
+            vcov in _WALD_CR && push!(
+                Hs, first(
+                    _hessian_from_objective(
+                        obj_i, xhat_active; backend = hessian_backend, fd_abs_step = fd_abs_step,
+                        fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries
+                    )
+                )
+            )
         end
         B = G * G'
-        meat_diag = _wald_meat_diag(B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm))
+        meat_diag = _wald_meat_diag(
+            B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm); leverage = vcov in _WALD_CR
+        )
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, G, H_active, unit_free)
+        if vcov in _WALD_CR
+            V, cr_diag = _wald_leverage_sandwich(G, Hs, vcov)
+            meat_diag = merge(meat_diag, cr_diag)
+            V
+        else
+            Vdet = _wald_determined_vcov(H_active, G, unit_free)
+            _wald_sandwich(bread, G, H_active, unit_free)
+        end
     else
-        error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
+        error("Unsupported vcov=$(vcov). Use :hessian, :sandwich, :cr2 or :cr3.")
     end
 
     return _finalize_wald_uqresult(
@@ -804,7 +971,8 @@ function _compute_uq_wald_no_re(
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
         _has_likelihood_weights(dm); method = method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg,
+        Vdet = Vdet, df = get(meat_diag, :df, nothing)
     )
 end
 
@@ -835,8 +1003,8 @@ function _compute_uq_wald_re(
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm},
         rng::AbstractRNG
     )
-    dm = get_data_model(res)
-    dm === nothing &&
+    dm_fit = get_data_model(res)
+    dm_fit === nothing &&
         error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     source_method = get_method(res)
 
@@ -849,7 +1017,14 @@ function _compute_uq_wald_re(
         source_method;
         re_approx = re_approx,
         re_approx_method = re_approx_method,
-        dm = dm, ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
+        dm = dm_fit, ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
+    )
+    # FOCEI: differentiate the same Fisher-information Laplace objective the
+    # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
+    hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
+        _ExactHess()
+    dm = _cells_or_persons(
+        dm_fit, approx_method isa GHQuadrature ? nothing : hmode_use, constants_re_use, vcov !== :hessian
     )
     # see the no-RE path (#331); SAEMMAP/MCEMMAP add the log-prior (posterior-mode curvature)
     extra_use = _is_em_map(source_method) ?
@@ -894,28 +1069,17 @@ function _compute_uq_wald_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
     xhat_active = xhat_full[active_idx]
 
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use; logs = !(approx_method isa GHQuadrature))
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))
-    # FOCEI: differentiate the same Fisher-information Laplace objective the
-    # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
-    hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
-        _ExactHess()
     ll_cache = _with_foce(
         _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use),
         _foce_of(hmode_use)
     )
     seed = rand(rng, UInt64)
 
-    function _θu_from_active(x_active::AbstractVector)
-        T = eltype(x_active)
-        x_full = T.(xhat_full)
-        x_full[active_idx] .= x_active
-        return _theta_u_from_free_t(
-            x_full, axs_free, θ_const_t, axs_full, free_names, inv_transform
-        )
-    end
+    _θu_from_active = _ThetaFromActive(xhat_full, active_idx, axs_free, θ_const_t, axs_full, free_names, inv_transform)
 
     lou = _louis_for_uq(
         res, source_method, re_approx, re_approx_method, constants, constants_re,
@@ -1050,7 +1214,7 @@ function _compute_uq_wald_re(
                     v -> extra_use(ComponentArray(v, axs)), collect(θu)
                 )
             )
-            J = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), x_active)
+            J = ForwardDiff.jacobian(_CollectTheta(_θu_from_active), x_active)
             return J' * g_u
     end
     hess_extra = use_penalty || extra_use !== nothing ?
@@ -1070,7 +1234,8 @@ function _compute_uq_wald_re(
     elseif approx_method isa GHQuadrature
         :forwarddiff
     else
-        kinked ? :fd_gradient : :ad_gradient
+        # the exact Hessian has no term for `re_correlation`
+        kinked || _re_corr(dm) !== nothing ? :fd_gradient : :ad_gradient
     end
     H_active, backend_used = _hessian_from_objective(
         obj_active, xhat_active;
@@ -1108,10 +1273,14 @@ function _compute_uq_wald_re(
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
+    Vdet = nothing     # :cr2 and :cr3 give no value where the data leave a covariance entry open
     Vt_raw = if vcov == :hessian
+        Vdet = _wald_determined_vcov(H_active, nothing, unit_free)
         copy(bread)
-    elseif vcov == :sandwich
+    elseif vcov == :sandwich || vcov in _WALD_CR
         G = zeros(Float64, length(active_idx), length(batch_infos))
+        Hs = Matrix{Float64}[]
+        vcov in _WALD_CR && _wald_check_cr(vcov, length(batch_infos), neg)
         for (bi, info) in enumerate(batch_infos)
             iszero(_batch_weight(dm, get_inds(info))) && continue
             info_single = REBatchInfo[info]
@@ -1142,9 +1311,24 @@ function _compute_uq_wald_re(
                         hmode = hmode_use
                     )
                 end
-                return obj_bi == Inf ? Inf : Float64(obj_bi)
+                return obj_bi   # Float64(::Dual) would throw in the batch Hessian
             end
             # per-batch score by AD for Laplace/FOCEI; finite differences only for GHQ
+            function grad_b(x_active; keep_hess = false)
+                _, g_b, _ = _laplace_objective_and_grad(
+                    dm, info_single, _θu_from_active(x_active), const_cache, ll_cache, ebe_cache_i;
+                    inner = inner_fd,
+                    hessian = approx_method.hessian,
+                    cache_opts = cache_opts,
+                    multistart = approx_method.multistart,
+                    rng = Random.Xoshiro(seed_i),
+                    serialization = serialization_use,
+                    hmode = hmode_use,
+                    keep_hess = keep_hess
+                )
+                J_b = ForwardDiff.jacobian(_CollectTheta(_θu_from_active), x_active)
+                return J_b' * collect(g_b)
+            end
             g = if approx_method isa GHQuadrature
                 _gradient_fd_from_obj(
                     obj_b, xhat_active;
@@ -1153,27 +1337,40 @@ function _compute_uq_wald_re(
                     max_tries = fd_max_tries
                 )
             else
-                _, g_b, _ = _laplace_objective_and_grad(
-                    dm, info_single, _θu_from_active(xhat_active), const_cache, ll_cache, ebe_cache_i;
-                    inner = inner_fd,
-                    hessian = approx_method.hessian,
-                    cache_opts = cache_opts,
-                    multistart = approx_method.multistart,
-                    rng = Random.Xoshiro(seed_i),
-                    serialization = serialization_use,
-                    hmode = hmode_use
-                )
-                J_b = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), xhat_active)
-                J_b' * collect(g_b)
+                grad_b(xhat_active)
             end
             G[:, bi] .= g
+            vcov in _WALD_CR || continue
+            function hess_b(x_active)
+                grad_b(x_active; keep_hess = true)
+                return _laplace_outer_hess(
+                    nothing, _θu_from_active, x_active, dm, info_single, const_cache, ll_cache, ebe_cache_i;
+                    serialization = serialization_use, hmode = hmode_use
+                )
+            end
+            H_b, _ = _hessian_from_objective(
+                obj_b, xhat_active;
+                backend = hess_backend_use, fd_abs_step = fd_abs_step, fd_rel_step = fd_rel_step,
+                fd_max_tries = fd_max_tries, grad = approx_method isa GHQuadrature ? nothing : grad_b,
+                hess = hess_b
+            )
+            push!(Hs, H_b)
         end
         B = G * G'
-        meat_diag = _wald_meat_diag(B, H_active, length(batch_infos), _has_likelihood_weights(dm))
+        meat_diag = _wald_meat_diag(
+            B, H_active, length(batch_infos), _has_likelihood_weights(dm); leverage = vcov in _WALD_CR
+        )
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, G, H_active, unit_free)
+        if vcov in _WALD_CR
+            V, cr_diag = _wald_leverage_sandwich(G, Hs, vcov)
+            meat_diag = merge(meat_diag, cr_diag)
+            V
+        else
+            Vdet = _wald_determined_vcov(H_active, G, unit_free)
+            _wald_sandwich(bread, G, H_active, unit_free)
+        end
     else
-        error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
+        error("Unsupported vcov=$(vcov). Use :hessian, :sandwich, :cr2 or :cr3.")
     end
 
     return _finalize_wald_uqresult(
@@ -1183,6 +1380,7 @@ function _compute_uq_wald_re(
         merge((; approximation_method = _method_symbol(approx_method), at_kink = at_kink), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg,
+        Vdet = Vdet, df = get(meat_diag, :df, nothing)
     )
 end

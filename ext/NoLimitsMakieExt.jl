@@ -38,7 +38,7 @@ import NoLimits: plot_data, plot_dv_ipred, plot_dv_pred, plot_em_trajectories,
     plot_wres_pred, combine_plots
 
 # Makie-free helpers/types/accessors/consts the drawing code reads from core.
-using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SECONDARY,
+using NoLimits: _check_re_correlation, COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SECONDARY,
     DEFAULT_DPI, DEFAULT_PLOT_COLS, DataModel, FitDiagnostics, FitParameters,
     FitResult,
     FitSummary, Individual, InverseTransform, MAX_FIGURE_HEIGHT, UNIT_INTERVAL_TICKS, MCEM, MCEMMAP, MCMC,

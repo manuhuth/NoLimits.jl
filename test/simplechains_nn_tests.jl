@@ -12,6 +12,9 @@ using ComponentArrays
 using LinearAlgebra
 using ForwardDiff
 using FiniteDifferences
+import JLD2
+using Random
+using Statistics
 
 # NNParameters accepts a SimpleChains.SimpleChain as a drop-in alternative to a Lux.Chain.
 # SimpleChains parameters are natively a flat vector and the forward pass `chain(x, θ)` is
@@ -501,9 +504,44 @@ end
         ForwardDiff.gradient(v -> mf.FF([0.2, 0.5], v)[1], p),
         ForwardDiff.gradient(v -> mf.SC([0.2, 0.5], v)[1], p); rtol = 1.0e-10
     )
+    # whole numbers as inputs are scaled, but not the tokens of an embedding; duals come from an implicit solver
+    emb = get_model_funs(
+        @fixedEffects begin
+            ζ = NNParameters(Chain(Embedding(9 => 2), WrappedFunction(x -> sum(x; dims = 2)), Dense(2 => 1)); function_name = :EMB)
+        end
+    ).EMB
+    for (f, scaled) in ((mf.SC, true), (mf.FF, true), (emb, false))
+        r = NoLimits._InputRecorder(f)
+        w = f === emb ? collect(0.1:0.1:2.1) : p
+        r([3, 4], w)
+        r([5, 8], w)
+        if scaled
+            r(ForwardDiff.Dual.([1.0, 1.0], 1.0), w)
+            g = NoLimits._scaled_from_record(r, :NN)
+            @test g.center == [4.0, 6.0] && g.scale == [2.0, 4.0]
+        else
+            @test (@test_logs (:warn, r"inputs of NN are not scaled") NoLimits._scaled_from_record(r, :NN)) === f
+        end
+    end
     # A covariate symbol may hold a vector cell, so `NN(emb, ζ)` passes the static check (#707).
     calls = Any[:(SC(emb, ζ_sc)[1]), :(FF(emb, ζ_ff)[1])]
     @test NoLimits._nl_check_model_fun_calls(calls, fe, NoLimits._nl_scalar_syms(fe)) === nothing
+end
+
+@testset "_dense_vjp ≡ ForwardDiff" begin
+    lux = NoLimits.get_model_funs(
+        @fixedEffects begin
+            ζ = NNParameters(Chain(Dense(3 => 5, tanh), Dense(5 => 2; use_bias = false)); function_name = :NNL)
+        end
+    ).NNL
+    rng = NoLimits.Random.Xoshiro(1)
+    X, Ȳ = randn(rng, 3, 4), randn(rng, 2, 4)
+    for (f, n) in ((lux, 30), (NoLimits.FFNN((3, 5, 4, 2), :softplus, :sigmoid), 54), (NoLimits.FFNN((3, 2), :tanh, :relu), 8))
+        w0 = randn(rng, n)
+        ref = ForwardDiff.gradient(w -> sum(k -> dot(Ȳ[:, k], f(X[:, k], w)), 1:4), w0)
+        @test NoLimits._dense_vjp(f, X, w0, Ȳ) ≈ ref rtol = 1.0e-12
+    end
+    @test NoLimits._dense_layers(NoLimits.FFNN((3, 2), :tanh, :softmax)) === nothing
 end
 
 @testset "FFNNParameters end-to-end Laplace fit" begin
@@ -517,16 +555,17 @@ end
             σ = RealNumber(0.5, scale = :log)
             σ_η = RealNumber(0.5, scale = :log)
             ζ = FFNNParameters((1, 4, 1); activation = :tanh, function_name = :NN1)
+            κ = FFNNParameters((1, 100, 1); activation = :softplus, function_name = :NN2)   # above `_XSPLIT_RE_MIN`
         end
         @covariates begin
             t = Covariate()
             x = ConstantCovariateVector([:Age])
         end
         @randomEffects begin
-            η = RandomEffect(Normal(0.0, σ_η); column = :ID)
+            η = RandomEffect(Normal(NN2([x.Age], κ)[1], σ_η); column = :ID)
         end
         @formulas begin
-            μ = NN1([x.Age], ζ)[1] + η
+            μ = NN1([x.Age], ζ)[1] + exp(η)
             y ~ Normal(μ, σ)
         end
     end
@@ -534,4 +573,132 @@ end
     res = fit_model(dm, NoLimits.Laplace(optim_kwargs = (; iterations = 10)))
     @test isfinite(NoLimits.get_objective(res))
     @test all(isfinite, collect(NoLimits.get_params(res).untransformed.ζ))
+
+    # backpropagated networks (`_dense_layers`) against the unsplit forward-mode gradient
+    θ = NoLimits.get_θ0_untransformed(model.fixed.fixed)
+    llc = NoLimits.build_ll_cache(dm)
+    for c in (NamedTuple(), (; η = Dict(1 => 0.1)))   # a fixed level: κ stays in θ
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, c)
+        n = length(infos)
+        s = NoLimits._xsplit_table(dm, infos, θ, cc, llc)[2]
+        @test s.dense && length(s.w) == length(θ.ζ) + (isempty(c) ? length(θ.κ) : 0)
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+            inner = NoLimits._resolve_inner_options(m.inner, dm)
+            og() = NoLimits._laplace_objective_and_grad(
+                dm, infos, θ, cc, llc, NoLimits._init_laplace_eval_cache(n, Float64);
+                inner, hessian = m.hessian, cache_opts = m.cache, rng = NoLimits.Random.Xoshiro(0),
+                multistart = NoLimits._resolve_multistart_options(m.multistart, inner),
+                serialization = NoLimits.EnsembleSerial(), hmode = NoLimits._dev_curvature(m)
+            )
+            o1, g1, _ = og()
+            NoLimits._XSPLIT[] = false
+            o0, g0, _ = try
+                og()
+            finally
+                NoLimits._XSPLIT[] = true
+            end
+            @test o1 == o0
+            @test isapprox(collect(g1), collect(g0); rtol = 1.0e-10)
+        end
+    end
+
+    # the M-step of SAEM keeps the gradient of the penalty: a very large one pulls the weights to 0
+    s = get_params(fit_model(dm, NoLimits.SAEM(; maxiters = 50, progress = false); penalty = (; ζ = 1.0e6, κ = 1.0e6)); scale = :untransformed)
+    @test maximum(abs, [s.ζ; s.κ]) < 1.0e-3
+
+    # inputs far from size 1
+    rng = Xoshiro(3)
+    age = 20 .+ 60 .* rand(rng, 25)
+    sim(age) = DataFrame(
+        ID = repeat(eachindex(age); inner = 4), t = repeat(0.0:3.0, length(age)), Age = repeat(age; inner = 4),
+        y = repeat(sin.(age ./ 12) .+ 0.2 .* randn(rng, length(age)); inner = 4) .+ 0.2 .* randn(rng, 4 * length(age))
+    )
+    dm = DataModel(model, sim(age); primary_id = :ID, time_col = :t)
+    @testset "scale_inputs" begin
+        dms = scale_inputs(dm)
+        f, g = get_model_funs(model).NN1, get_model_funs(get_model(dms)).NN1
+        w = get_θ0_untransformed(get_fixed(model)).ζ
+        m, s = mean(age), 2 * std(age; corrected = false)
+        @test g([40.0], w) ≈ f([(40.0 - m) / s], w)
+        # the stacked and the plain call agree; new data keep the numbers of the training data
+        xs = [[30.0], [50.0]]
+        @test NoLimits._model_fun_batch(g, xs, w, true) ≈ [g(x, w) for x in xs]
+        X, Ȳ = [30.0 50.0], [1.0 -2.0]
+        @test NoLimits._dense_vjp(g, X, w, Ȳ) ≈ ForwardDiff.gradient(w -> g(X[:, 1], w)[1] - 2 * g(X[:, 2], w)[1], collect(w))
+        dmn = DataModel(get_model(dms), sim(age[1:3] .+ 5); primary_id = :ID, time_col = :t)
+        @test get_model_funs(get_model(dmn)).NN1([40.0], w) == g([40.0], w)
+        @test_throws ArgumentError scale_inputs(dms)
+        # the Float32 copy of the model has the same scaling
+        g32 = get_model_funs(get_model(NoLimits._float32_data_model(dms))).NN1
+        @test g32(Float32[40], Float32.(w)) isa Vector{Float32}
+        @test g32(Float32[40], Float32.(w)) ≈ g([40.0], w) rtol = 1.0e-5
+        # an input that does not vary is centred only
+        dmc = scale_inputs(DataModel(model, sim(fill(50.0, 5)); primary_id = :ID, time_col = :t))
+        @test get_model_funs(get_model(dmc)).NN1([51.0], w) ≈ f([1.0], w)
+    end
+    @testset "penalty = :auto" begin
+        # quadratic -log L: the update stops where the evidence is stationary
+        A = randn(rng, 6, 4)
+        H, w0 = A' * A, randn(rng, 4)
+        Λ(λ) = Diagonal(λ[[1, 1, 2, 2]])
+        what(λ) = (H + Λ(λ)) \ (H * w0)
+        next(λ) = NoLimits._penalty_update(H, what(λ), [1:2, 3:4], λ)
+        λ = [1.0, 1.0]
+        foreach(_ -> λ = next(λ)[1], 1:500)
+        V(λ) = (w = what(λ); dot(w - w0, H, w - w0) / 2 + dot(w, Λ(λ), w) / 2 + next(λ)[3])
+        @test maximum(abs, only(FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), l -> V(exp.(l)), log.(λ)))) < 1.0e-6
+        @test V(λ) < min(V(λ ./ 2), V(2 .* λ), V(λ .* [2, 1]), V(λ .* [1, 2]))
+        @test next(λ)[3] ≈ (logdet(H / Λ(λ) + I) + sum(λ .- log.(λ))) / 2
+
+        dms = scale_inputs(dm)
+        constants = (; κ = zeros(length(θ.κ)))
+        res = fit_model(dms, NoLimits.Laplace(); constants, penalty = (; ζ = :auto))
+        a = get_notes(res).auto_penalty
+        w = get_params(res; scale = :untransformed).ζ
+        # one λ per layer
+        @test 1 < a.edf.ζ < length(w)
+        @test NoLimits.get_fit_kwargs(res).penalty.ζ == [fill(a.lambda.ζ[1] / 2, 8); fill(a.lambda.ζ[2] / 2, 5)]
+        @test NoLimits._penalty_groups(SoftTreeParameters(2, 2; function_name = :ST)) == [1:9, 10:13]
+        # a saved fit needs the DataModel with the same scaling
+        path = NoLimits.save_fit(joinpath(mktempdir(), "fit.jld2"), res)
+        @test NoLimits._data_fingerprint(scale_inputs(dm)) == NoLimits._data_fingerprint(dms)
+        @test NoLimits.get_loglikelihood(NoLimits.load_fit(path; dm = scale_inputs(dm))) ≈ NoLimits.get_loglikelihood(res)
+        @test_logs (:warn, r"fingerprint") match_mode = :any NoLimits.load_fit(path; dm)
+        # the smooth effect of age is found
+        fun(w) = [get_model_funs(get_model(dms)).NN1([x], w)[1] for x in age]
+        @test cor(fun(w), sin.(age ./ 12)) > 0.9
+        # also in an outcome of size 100, where the first λ is far too large
+        big = sim(age)
+        big.y .*= 100
+        dmb = scale_inputs(DataModel(model, big; primary_id = :ID, time_col = :t))
+        @test get_notes(fit_model(dmb, NoLimits.Laplace(); constants, penalty = (; ζ = :auto))).auto_penalty.edf.ζ > 2
+
+        # :cv takes a multiple of this λ if it is clearly better
+        @test NoLimits._cv_winner(([0.0, 0.0, 0.0], [1.0, 1.0, 1.2], [2.0, -Inf, 2.0])) == 2
+        @test NoLimits._cv_winner(([0.0, 0.0, 0.0], [3.0, -2.0, 0.0])) == 1
+        @test NoLimits._cv_winner(([0.0, NaN, 0.0], [-1.0, -2.0, 0.0])) == 2
+        # a person whose solves all fail at a factor has no score there
+        @test NoLimits._align_scores((Dict(1 => 0.0, 2 => 1.0), Dict(2 => 3.0))) == ([0.0, 1.0], [-Inf, 3.0])
+        # nothing to choose for a block that is held constant
+        rc = @test_logs (:warn, r"fixed through constants") match_mode = :any fit_model(
+            dms, NoLimits.Laplace(); constants = (; constants..., ζ = w), penalty = (; ζ = :cv)
+        )
+        @test !haskey(get_notes(rc), :cv_penalty)
+        rcv = fit_model(dms, NoLimits.Laplace(); constants, penalty = (; ζ = :cv))
+        c = get_notes(rcv).cv_penalty
+        @test c.scores[findfirst(==(c.factor), c.factors)] >= first(c.scores)
+        @test c.lambda.ζ == c.factor .* a.lambda.ζ
+        @test NoLimits.get_fit_kwargs(rcv).penalty.ζ ≈ c.factor .* NoLimits.get_fit_kwargs(res).penalty.ζ
+        @test cor(fun(get_params(rcv; scale = :untransformed).ζ), sin.(age ./ 12)) > 0.9
+
+        ms = NoLimits.Multistart(; dists = (; σ = LogNormal(-1.0, 0.5)), n_draws_requested = 1, n_draws_used = 1, progress = false)
+        @test_throws ArgumentError fit_model(ms, dms, NoLimits.Laplace(); constants, penalty = (; ζ = :cv))
+        r = fit_model(ms, dms, NoLimits.Laplace(); constants, penalty = (; ζ = :auto))
+        @test r.scores_ok[1] ≈ get_objective(r) + get_notes(r).auto_penalty.log_volume
+        @test_logs (:warn, r"no penalty") match_mode = :any fit_model(ms, dms, NoLimits.Laplace(optim_kwargs = (; iterations = 2)); constants)
+        @test_throws ArgumentError fit_model(dms, NoLimits.Laplace(); penalty = (; σ = :auto))
+        @test_throws ErrorException fit_model(dms, NoLimits.Laplace(); penalty = (; nope = :auto))
+        @test_throws ErrorException fit_model(dms, NoLimits.Laplace(); penalty = (; ζ = [1.0, 2.0]))
+        @test_throws ArgumentError fit_model(dms, NoLimits.MLE(); penalty = (; ζ = :auto))
+    end
 end

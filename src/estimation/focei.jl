@@ -353,18 +353,28 @@ function _focei_collect_obs!(
     end
 
     obs_cols = get_obs_cols(dm)
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows],
+            length(obs_rows)
+        )
+    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     if _needs_rowwise_random_effects(dm, idx; obs_only = true)
         # Per-row η selection (rare; non-DE only).
-        t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
-            nothing
         isempty(obs_rows) && return true
         row_tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
+        st = nothing
         for i in eachindex(obs_rows)
-            vary = vary_cache === nothing ? _varying_at(dm, ind, i, t_obs) : vary_cache[i]
             η_row = _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true)
-            obs = sol_accessors === nothing ?
-                calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-                calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
+            ctx = (;
+                fixed_effects = θ, random_effects = η_row, prede = calculate_prede(model, θ, η_row, const_cov),
+                helpers = cache.helpers, model_funs = cache.model_funs,
+            )
+            obs, st = _row_obs(
+                promote_type(eltype(θ), eltype(η_ind)), st, model.formulas.obs, ctx,
+                sol_acc, const_cov, obs_series, vrows, i
+            )
             for col in obs_cols
                 y = getfield(obs_series, col)[i]
                 _obs_is_missing(y) && continue
@@ -379,13 +389,6 @@ function _focei_collect_obs!(
         fixed_effects = θ, random_effects = η_ind, prede = pre,
         helpers = cache.helpers, model_funs = cache.model_funs,
     )
-    vrows = vary_cache !== nothing ? vary_cache :
-        _build_vary_cache_individual(
-            get_vary(get_series(ind)), get_dyn(get_series(ind)),
-            _get_col(get_df(dm), get_time_col(dm))[obs_rows],
-            length(obs_rows)
-        )
-    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     rows_f!(
         out, model.formulas.obs, ctx, sol_acc, const_cov, obs_series, vrows,
         _focei_cols_val(obs_cols), _refree_rows(rf)
@@ -458,8 +461,10 @@ function _focei_rows_push!(
         out::Vector, obs_f::F, ctx::C, sol_acc::SA, const_cov::CC,
         obs_series::OS, vrows::Vector{V}, cols::Val, rb = nothing
     ) where {F, C, SA, CC, OS, V}
+    T = promote_type(eltype(ctx.fixed_effects), eltype(ctx.random_effects))
+    st = nothing
     for i in eachindex(vrows)
-        obs = obs_f(_row_ctx(ctx, rb, i), sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, _row_ctx(ctx, rb, i), sol_acc, const_cov, obs_series, vrows, i)
         _focei_push_cols!(out, obs, obs_series, i, cols)
     end
     return nothing
@@ -899,6 +904,10 @@ function _focei_negH_batch_impl(
     tctx === nothing &&
         ((tctx, own) = _prior_dists(dm, batch_info, θ_re, cache))
 
+    if interaction
+        st = _focei_stream(dm, batch_info, θ_re, b, const_cache, cache, T)
+        st === nothing || return st[2] .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own)
+    end
     parts = _focei_dists_jacobian(
         dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own
     )
@@ -1008,6 +1017,8 @@ function _foce_mixed_dists(
     memo = _foce_memo(tctx, dm, batch_info, θ_re, const_cache)
     dists_m = memo === nothing ? nothing : memo.mean_dists
     if dists_m === nothing
+        :CAR1 in get_formulas_ir(get_formulas(get_model(dm))).call_heads &&
+            error("FOCE does not support CAR1 outcomes: with the dispersion at the prior mean of the random effects, the rows do not multiply to a normal density. Use FOCEI() or Laplace().")
         m_b = _focei_prior_mean_b(
             dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
             own = own, shared_means = shared_means
@@ -1202,9 +1213,10 @@ function _focei_grad_negH_batch(
         own = nothing
         tctx === nothing &&
             ((tctx, own) = _prior_dists(dm, batch_info, θ_re, cache))
-        parts = _focei_dists_jacobian(
-            dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own, shared_means
-        )
+        st = interaction ? _focei_stream(dm, batch_info, θ_re, b, const_cache, cache, T) : nothing
+        parts = st !== nothing ? (nothing, nothing) : _focei_dists_jacobian(
+                dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own, shared_means
+            )
         parts === nothing && return nothing
         dists, J = parts
         lp = _FOCEIPriorLogf(
@@ -1215,7 +1227,11 @@ function _focei_grad_negH_batch(
         logf = with_logf ?
             _re_logpdf_batch(dm, batch_info, θ_re, b, const_cache, cache; tctx = tctx, own = own) : nothing
         Hdata = zeros(T, nb, nb)
-        if J !== nothing
+        if st !== nothing
+            grad = grad .+ st[1]
+            Hdata = st[2]
+            with_logf && (logf += st[3])
+        elseif J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
@@ -1281,10 +1297,13 @@ function _onepass_logdet_derivatives(
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
         shared_means = nothing, prior_cols::Bool = true, ysplit = nothing
     )
-    r = _focei_grad_negH_batch(
-        dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
-    )
-    (r === nothing || r[1] === nothing) && return nothing
+    # laplace_netode.jl checks the derivatives themselves (NaN) instead of a pass at (θ, b)
+    if !(ysplit isa NamedTuple && ysplit.ctx isa _NSYCtx)
+        r = _focei_grad_negH_batch(
+            dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
+        )
+        (r === nothing || r[1] === nothing) && return nothing
+    end
     nv = _ntri(length(b))
     # FOCE: H depends on θ through the prior mean too (dispersion at m(θ)), so no fixed
     # effect is prior-only and all of θ is differentiated through F (#423).
@@ -1502,7 +1521,7 @@ end
 function _foce_validate_prior_means(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ_re = _symmetrize_psd_params(get_θ0_untransformed(fe), fe)
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple(); logs = true)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
@@ -1545,11 +1564,11 @@ end
 
 # First outcome distribution FOCEI cannot handle (at the initial values and the default
 # inner start), or nothing.
-function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
+@light function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ0 = get_θ0_untransformed(fe)
     θ_re = _symmetrize_psd_params(θ0, fe)
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple(); logs = true)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
@@ -1581,7 +1600,7 @@ end
 # 8. Fit drivers.
 # -------------------------------------------------------------------------------------
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::FOCEI, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
@@ -1638,8 +1657,9 @@ Objective of `method` at the fixed-effect values `theta`, including the inner em
 solve, without optimizing. The value is on the scale of [`get_objective`](@ref) (the negative
 approximate marginal log-likelihood, plus `extra_objective` when given), so it
 equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate. An individual
-with several modes can be an exception: they are searched here from the prior mean, not from the
-modes of the fit, and a worse one gives a higher value.
+with several modes can be an exception: they are searched here afresh, from the prior mean and, where
+that ends at an improbable mode, once more from several starts, but not from the modes of the fit. A
+worse mode gives a higher value.
 
 `theta` is on the natural scale: a `ComponentArray` (e.g. `get_params(res; scale = :untransformed)`),
 a `FitParameters`, or a `NamedTuple`/`Dict` as for `theta_0_untransformed`, where fixed effects

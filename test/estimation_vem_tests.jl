@@ -129,7 +129,9 @@ end
         typeof.((NoLimits.FOCEI().optimizer, NoLimits.FOCEI().optim_kwargs, NoLimits.FOCEI().adtype))
     rf = fit_model(dm, fo)
     for (r, m) in ((rl, NoLimits.Laplace()), (rf, NoLimits.FOCEI()))
-        @test typeof(get_result(r).solution) in pc_sol_types(m)
+        # the two phases of the default pass a callback, which is part of the solution type
+        kw = merge(m.optim_kwargs, (; callback = NoLimits._NewtonEndSwitch(-Inf)))
+        @test typeof(get_result(r).solution) in pc_sol_types(m; kw)
     end
     # VEM passes a 0×0 Hessian prototype, which is part of the solution type
     mv = NoLimits.VEM()
@@ -144,7 +146,7 @@ end
     # SAEM/MCEM M-step: same erased OptimizationFunction, and the default optimizer takes
     # the preconditioned branch of `_saem_mstep_optimizer`.
     curv = NoLimits._SAEMMStepCurvature(
-        [:a, :b], [2.0 0.0; 0.0 2.0], 1, Vector{Float64}[], Vector{Float64}[]
+        [:a, :b], [2.0 0.0; 0.0 2.0], 1, Vector{Float64}[], Vector{Float64}[]; guard = true
     )
     for M in (NoLimits.SAEM, NoLimits.MCEM)
         m = M()
@@ -160,6 +162,33 @@ end
         push!(curv.gs, [4.0 1.0; 1.0 3.0] * z .+ noise)
     end
     @test opnorm(NoLimits._saem_mstep_curv_update!(curv, [1.0, 1.0]).B) < 10
+    # so do rejected trial points, and an approximation that lost positive definiteness is dropped
+    dual(v, g...) = ForwardDiff.Dual{:mstep}(v, g...)
+    NoLimits._saem_mstep_curv_reset!(curv, [:a, :b])
+    for (x, obj) in ((0.0, dual(2.0, -1.0, -1.0)), (1.0, dual(1.0e70, 1.0e71, 1.0e71)), (0.1, dual(1.9, -0.6, -0.7)))
+        NoLimits._saem_mstep_record!(curv, [dual(x, 1.0, 0.0), dual(x, 0.0, 1.0)], obj)
+    end
+    @test curv.zs == [[0.0, 0.0], [0.1, 0.1]]
+    curv.B = [1.0 2.0; 2.0 1.0]
+    @test isempty(NoLimits._saem_mstep_curv_update!(curv, [1.0, 1.0]).B)
+    # above 12 coordinates the gradients are recorded for the optimizer, and carried from M-step 2 on
+    A, c13, m13 = Diagonal(1.0:13.0) + fill(0.5, 13, 13), NoLimits._SAEMMStepCurvature(; from = 2, guard = true), NoLimits.SAEM()
+    updates = map(1:3) do _
+        NoLimits._saem_mstep_curv_reset!(c13, [:a])
+        optf = NoLimits._saem_mstep_optf((z, p) -> z' * A * z / 2, m13.adtype, 13; curv = c13)
+        prob = NoLimits.Optimization.OptimizationProblem(optf, ones(13))
+        NoLimits.Optimization.solve(prob, m13.optimizer; iterations = 4)
+        @test length(c13.zs) > 1 && all(((z, g),) -> g ≈ A * z, zip(c13.zs, c13.gs))
+        n13 = length(c13.zs)
+        optf.fg(zeros(13), fill(10.0, 13), prob.p)     # a rejected trial point
+        optf.grad(zeros(13), fill(10.0, 13), prob.p)
+        @test length(c13.zs) == n13
+        NoLimits._saem_mstep_curv_update!(c13, ones(13)).n_updates
+    end
+    @test 0 < updates[1] == updates[2] < updates[3]
+    # `refinements` switches both parts off
+    on, off = NoLimits._em_mstep_curvature(NoLimits.SAEM().saem.refinements), NoLimits._em_mstep_curvature(Symbol[])
+    @test (on.from, on.guard, off.from, off.guard) == (20, true, 1, false)
 end
 
 @testset "VEM, SAEM and MCEM with precision = Float32 (#412)" begin
@@ -1174,7 +1203,7 @@ end
     @test rm isa NoLimits.MultistartFitResult
     @test length(NoLimits.get_multistart_results(rm)) == 2
     @test isfinite(get_objective(rm))
-    # VEM runs are ranked by the Laplace marginal, BayesVEM runs by their bound
+    # VEM runs are ranked by the marginal log-likelihood, BayesVEM runs by their bound
     mb(m) = NoLimits.MiniBatch(m; schedule = 1, optimizer = Optimisers.Adam(0.01))
     by_laplace = NoLimits._multistart_rank_by_laplace
     @test by_laplace(m) && by_laplace(mb(m))
@@ -1588,6 +1617,13 @@ end
     end
     @test get_converged(r1) && get_objective(r1) === get_objective(r2)
     @test get_notes(r1).theta_q.mean == get_notes(r2).theta_q.mean
+    # the threads of the importance weights take different draws of θ, so they evaluate the same
+    # individual at the same time: no two slots of the likelihood cache may share buffers
+    u1, u2 = map((NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())) do ser
+        compute_uq(r1; method = :importance, n_draws = 400, rng = Xoshiro(5), serialization = ser)
+    end
+    @test get_uq_draws(u1) == get_uq_draws(u2)
+    @test get_uq_diagnostics(u1).log_evidence === get_uq_diagnostics(u2).log_evidence
 end
 
 # Opt-in like enzyme_compat_proxy_tests.jl: Enzyme is not a test dependency. One outer

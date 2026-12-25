@@ -15,8 +15,108 @@
   values, eigenvalue bounds, `fix_eigenvalues`, the `log_eigenvalues` keyword of the direct
   constructor (still the log of the eigenvalue) and natural-scale results are unaffected.
 
+- Event rows that use the NONMEM columns `ADDL` or `SS` without `addl_col`, `ii_col` and `ss_col` in
+  `DataModel` stop with an error, also when an old saved fit is loaded with such data (#753).
+- A random-effect distribution that names a signal, a node or an outcome of the model is an error.
+  A global variable of the same name was used without a message (#753).
+
 ### Changes
 
+- New in `DataModel`: steady-state and additional doses with `ss_col`, `ii_col` and `addl_col`
+  (#753). `ADDL = n` repeats the dose `n` times every `II`. `SS = 1` can stand on any dose row; the
+  states are set to the steady state of the dose, and earlier doses, running infusions and pending
+  `ADDL` doses end there. The equations must not read `t`. `SS = 2` and `AutoEnzyme()` are not
+  supported. Without a steady state the log-likelihood is `-Inf`, with a warning.
+- A parameter can switch an ODE (`t > T1`, `t1 < t < t2`) and has exact derivatives when `t` stands
+  alone on one side of the comparison in `@DifferentialEquation`; the solver stops at the switch
+  (ForwardDiff only). Before, the derivative was 0. Estimated delays such as `x(t - tau)` have
+  correct first and second derivatives (#753).
+- New model types (#753):
+  - mixtures of random effects (`MixtureModel`) are integrated component by component by `Laplace`,
+    `FOCEI` and `GHQuadrature`, and `SAEM` and `MCEM` update mixtures of normal or log-normal
+    components in closed form. Results of such models change, and fits with well-separated groups took
+    1.2 to 8 times as long in test runs;
+  - `LatentClass(p)`: a hidden class of each level as a random effect;
+  - `CAR1(μ, σ, τ, t; noise)`: a normal outcome with autocorrelated residuals (not with `FOCE`);
+  - `DataModel(...; re_correlation = (; a = (levels, K)))`: a known correlation matrix between the
+    levels of a scalar normal random effect (`Laplace`, `FOCEI`, `Pooled`; Wald and profile
+    uncertainty only);
+  - recursions over the rows of an individual with the helpers `recursion_start` and
+    `recursion_update`;
+  - `censored` and `truncated` `Gamma`, `Beta`, `TDist`, `Poisson`, `NegativeBinomial` and `Binomial`
+    outcomes have derivatives, so that the methods with automatic differentiation fit them
+    (`FOCEI` rejects them). Before, they needed `AutoFiniteDiff()` or could not be fitted.
+- `SAEM` finds the best solution more often, `MCEM` for nested and mixture random effects; seeded
+  results change (#753, #754):
+  - `SAEM` uses `SaemixMH(n_learned = 4)`, which also proposes all random effects of an individual
+    from a normal distribution learned from the chain, and draws the shift between two grouping
+    levels that enter as a sum;
+  - centering of nested sums, updates and starts for mixtures, limits and tolerances that follow the
+    units of the outcome, and guards of the curvature of the numeric M-step. In `MCEM` only the
+    parts for nested sums and mixtures are on by default. The default `rtol_theta`, `atol_theta` and M-step `optim_kwargs` of `SAEM` changed;
+  - `refinements = ()` and `SaemixMH(level_shift = false)` switch these parts off; `n_learned` is 0
+    in a sampler that you construct yourself;
+  - `SAEM(; location_step = :newton)`: one damped Newton step per iteration for the location of the
+    random effects, instead of the optimizer;
+  - `laplace_finish = true` (`SAEM`, `MCEM`; off by default): a final `Laplace` fit from the estimate,
+    kept if the sampled likelihood is not lower;
+  - a move of more than 1 on the transformed scale in one numeric M-step is taken back when the
+    objective of that step is then less than 0.1 worse (`:step_limit` in `refinements`), so that
+    parameters that the data do not determine rarely run off;
+  - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
+    prevents convergence, unless the likelihood rises away from the limit;
+    `get_notes(res).at_limit` names it.
+- The first `compute_uq` after a `Laplace` or `FOCEI` fit compiles less code, in particular for models
+  with occasions, where it uses the same split of the random effects as the fit (#753).
+- `Laplace` and `FOCEI` name the individuals whose log-density is nearly flat at the mode of the random
+  effects, where the approximation can be poor, and suggest `GHQuadrature`. Messages for models with
+  occasions name the levels of all grouping columns (#753).
+- `Laplace` and `FOCEI` expand `LogNormal` and `MvLogNormal` random effects on the log scale, where
+  their prior is Gaussian. Objective values and estimates of such models differ from older versions.
+  Estimates of the random effects stay on the natural scale. For own estimators,
+  `empirical_bayes_covariance` of such an effect now refers to its logarithm, while
+  `complete_data_loglikelihood_hessian` still refers to the effect itself (#753).
+- The default optimizer of `Laplace` and `FOCEI` ends with a second-order phase (a trust region on a
+  Hessian from differences of the gradient, up to 20 parameters). Fits can end at other points (#753).
+- Faster repeated `Laplace` and `FOCEI` fits (#753): for random effects inside an individual
+  (occasions, items), for `FOCEI` on models without a differential equation, and for linear ODE
+  models with 3 to 8 states, which are now solved in closed form, also with a stepwise covariate in a
+  rate.
+- `MCMC` starts the fixed effects at the values declared in `@fixedEffects` instead of at random
+  values, and `get_converged` is `true` or `false` from the split R-hat (at most 1.05) and the
+  effective sample size (at least 400), also for one chain, with a warning (#753).
+- New sampler `MCMC(; sampler = :bayesvem)` for models with random effects, also
+  `compute_uq(res; method = :mcmc_refit, mcmc_sampler = :bayesvem)`: four NUTS chains from a
+  `BayesVEM` fit, with time per gradient that grows linearly with the number of individuals. The
+  default sampler is unchanged (#753).
+- `Multistart` runs 10 starts without screening by default, instead of screening 100 candidates for
+  50 starts. A warning says when the sampled likelihoods cannot separate a run from the returned
+  one (#753).
+- Networks and soft trees (#753):
+  - `scale_inputs(dm)` centres and scales their inputs;
+  - `penalty = (; ζ = :auto)` estimates the strength of the quadratic penalty, and `:cv` chooses it by
+    leaving individuals out; a penalty can also be a vector with one weight per element;
+  - `Multistart` warns when network weights have no penalty;
+  - faster gradients, in particular for networks in a differential equation. Seeded fits of large
+    networks without a penalty can end at another optimum.
+- Shorter first fit (#753): in test runs 46 instead of 68 s on average over 18 model and method
+  combinations, with later fits up to a few percent slower. Installation takes 1.5 to 3.5 minutes
+  longer and more memory. Functions that run once are interpreted, so Julia's profiler and coverage
+  do not see them.
+- New `store_compiled(dm, method)` (Julia 1.11 or newer): stores the compiled code of a model for
+  later sessions (#753).
+- Symbolics is no longer a dependency, so NoLimits loads faster; closed forms are detected without it.
+  An expression such as `y - y` now counts as a use of `y`, so that such a state can be solved
+  numerically (#747). LinearSolve 4 or 5 is a new direct dependency.
+- New `vcov = :cr2` and `:cr3` in `compute_uq` for fits with few individuals: sandwich covariances
+  corrected for the leverage of each batch, with t quantiles with N - 1 degrees of freedom for N
+  batches. For `MLE`, `Laplace`, `FOCEI` and `GHQuadrature` fits without weights, penalty and
+  `extra_objective`. In a simulation study with two models (14 and 15 parameters; a two-compartment
+  PK model in closed form and a PK/PD model with differential equations), 500 data sets per
+  scenario and N = 10 and 20, the 95 % intervals of `:cr2` covered 95 to 96 % (mean over the fixed
+  effects) and 95 to 97 % (variance parameters), those of `:sandwich` 83 to 92 % and 83 to 90 %, and
+  those of `:cr3` 97 to 99 %. Data sets with a collapsed standard deviation or without convergence
+  were left out (#743).
 - ODE solves use `abstol = 1e-8` and `reltol = 1e-6` when neither the model
   (`set_solver_config(model; kwargs)`) nor `ode_kwargs` sets them, instead of the OrdinaryDiffEq
   defaults `abstol = 1e-6`, `reltol = 1e-3` (#728). Estimates, objectives and simulations of
@@ -65,6 +165,12 @@
   automatic differentiation instead of finite differences (11 percent faster in benchmarks).
   Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree to
   about 1e-6 at tight tolerances (#728).
+- The search for the modes of the random effects (`Laplace`, `FOCEI`, `GHQuadrature`,
+  `evaluate_objective` and the empirical Bayes estimates of the other methods) searches again when
+  a solve without a previous mode ends far out in the random-effect distribution, from modes of
+  other individuals and from draws. Such a mode can be a second solution that fits the data equally
+  well, for example with exchanged absorption and elimination rates. Fits could end with such modes
+  and report convergence (#753).
 - `MCMC` with random effects takes the gradient of the likelihood in one pass per individual
   instead of one pass over all individuals per 12 sampled coordinates: with 120 individuals a
   gradient took 0.9 instead of 10.9 ms, and 120 NUTS iterations 12 to 13 instead of 81 to 87 s.
@@ -81,9 +187,30 @@
   shows; before, it used the sampled random effects of the observed individuals. For a `Pooled`
   fit, which estimates no spread of the random effects, it uses the plug-in values instead of
   draws with the start values of the spreads (#748).
-- `Multistart` ranks `VEM` runs by the Laplace approximation of the marginal log-likelihood, as it
-  does for `SAEM` and `MCEM`. The objective of a run whose quadrature fails can be far too low
-  (#748).
+- `Multistart` ranks `Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` runs by the marginal
+  log-likelihood at their estimates, computed by importance sampling with the same random seeds for
+  all runs, instead of by the objective or, for `SAEM` and `MCEM`, by the Laplace approximation.
+  Models with a simplex-valued random effect keep the old ranking.
+  With 4 starts, the run with the best `Laplace` or `FOCEI` objective was more than 1
+  log-likelihood unit worse than the best run in 173 of 845 test rankings on six benchmark models; with
+  the new ranking this happens in one. It takes 2 % of the time of the fits, and nothing when all runs
+  end at the same estimate. The returned run and the scores in the result can change. A run whose
+  objective cannot be computed at its estimate is ranked last.
+  Warnings say when the approximate value prefers a run that is more than 1 worse, and when the
+  objective of the returned `Laplace` or `FOCEI` run is more than 1 away from its marginal
+  log-likelihood.
+- `get_marginal_likelihood` and `get_loglikelihood_quadrature` with `level = :auto` check the
+  quadrature with importance-sampling draws. Where the quadrature around one mode per batch misses
+  part of the integral, for example with a mixture random effect, or does not settle and is clearly
+  too low, they return the sampled value with a warning that gives its standard error. In 139 test fits
+  of two models with a mixture random effect, 22 values were more than 1 log-likelihood unit too low
+  before, by up to 13.5; the largest error is now 0.3. They also warn when the objective of a `Laplace`
+  or `FOCEI` fit is more than 1 away from the result.
+- `fit_cv` with `unseen_re_mode = :montecarlo` computes the log-likelihood of a test individual with
+  a new random-effect level by importance sampling around its mode, with a standard error of
+  about 0.05, instead of from `n_mc_samples` draws of the random-effect distribution. A warning
+  counts the individuals that are still scored from the draws, such as those that share a new level. The mean over 100
+  such draws was too low by more than 1 per individual on 10 of 22 benchmark problems, and by 22 on one.
 - `VEM` reports `converged = false` when the quadrature rule is not accurate at the estimate;
   before, it only warned (#748). `get_notes(res).not_converged` gives the reason why a fit is not
   converged, as for `Laplace`, `FOCEI` and the other methods (#646).
@@ -143,12 +270,13 @@
   `MiniBatch`. Parameters with a prior leave the closed-form updates and are updated numerically;
   the others keep them, and the centering of fixed effects stays on. The reported objective and
   likelihood exclude the prior; `get_notes(res).log_prior` records it. Wald UQ adds the curvature
-  of the log-prior, and `Multistart` ranks the runs by the Laplace marginal plus the log-prior.
+  of the log-prior, and `Multistart` ranks the runs by the marginal log-likelihood plus the log-prior.
   `SAEM` and `MCEM` still ignore priors.
 - A second-order outer optimizer of `Laplace` and `FOCEI`, for example
   `OptimizationOptimJL.NewtonTrustRegion()`, gets the exact Hessian instead of finite differences
   of the gradient (#737, #742). It is built from the modes, factorizations and derivatives that
-  the gradient at the same point leaves behind. `LBFGS` stays the default. `KrylovTrustRegion`
+  the gradient at the same point leaves behind. `LBFGS` stays the default optimizer (with the
+  second-order end described above). `KrylovTrustRegion`
   gets products with that Hessian; before, its curvature held the empirical Bayes modes fixed. Its
   default `optim_kwargs` now include `x_abstol = 1e-8`, without which it does not stop after a
   rejected step.
@@ -375,10 +503,8 @@
 - New warnings (#751):
   - `fit_model`, when all hidden states of a Markov outcome start with the same emission
     distribution, because the gradient cannot separate them;
-  - `@Model`, when a parameter moves a switch in `@DifferentialEquation`, for example `t > T1`.
-    Automatic differentiation returns 0 for the derivative of a comparison;
-  - `DataModel`, when event rows contain doses coded in the NONMEM columns `ADDL` or `SS`, which
-    are not supported;
+  - `@Model`, when a parameter moves a switch in `@DifferentialEquation` in a form whose derivative
+    is 0, for example `t - T1 > 0`;
   - `compute_uq` with `vcov = :sandwich`, when the fit has an `extra_objective`. It counts as a
     penalty, so the standard errors are too small if it stands for data.
 - The type of a model no longer changes with a parameter named like a `Base` function, a global
@@ -387,6 +513,11 @@
 
 ### Documentation
 
+- New tutorials "Event Times and Joint Models" and "Delays and Growth Curves Without a Numerical
+  Solver" (#753).
+- New passages on multiple imputation of missing covariates, on adding published results through
+  `extra_objective`, on threads and on compiled code with CSV.jl, and a corrected statement on
+  interval-censored observations (#753).
 - The `pooled_init` docstring and the Pooled page state that the pooled pre-fit can end in
   the flip-flop mirror solution of an oral absorption model, where the main fit can stay
   at a worse marginal log-likelihood, and that the result should be compared with a fit
@@ -404,12 +535,25 @@
   `FOCEI` is not faster than `Laplace` in general; `SAEM` for a random lag time; events with exactly
   known times in Markov outcomes; what `weights` mean for standard errors; scaled inputs for
   networks and soft trees; missing constant covariates; which methods an outcome distribution of
-  your own needs; random start values and the single chain of `MCMC`; that `BayesVEM` estimates the
+  your own needs; that `BayesVEM` estimates the
   standard deviations of random effects slightly too low; what `maxiters` and the tolerances do in
   a fit with bounds; and the Monte Carlo score of `fit_cv`, which is too low with few draws.
 
 ### Bug fixes
 
+- `SAEM` and `MCEM`: an asymmetric start covariance matrix no longer changes or stops a fit
+  (#754).
+- `SAEMMAP` and `MCEMMAP`: the step that moves a mean together with its draws could lower the
+  objective when the prior is not log-concave (#753).
+- `Laplace` and `FOCEI` no longer report convergence when the optimizer never saw a finite
+  objective (#753).
+- `compute_uq(...; pseudo_inverse = true)` reported a standard error of 0 or a huge one for entries of a
+  covariance matrix that the data do not determine. They are now `NaN`, with a message, and listed in
+  the diagnostics as `undetermined_covariance`; so are the other entries of that matrix to whose
+  variance the undetermined directions add more than 1 % (#753).
+- `simulate_data` of ODE models could step over a short input window, could not simulate rows that
+  read the solution at several times, and differed from the likelihood for a negative state to a
+  negative whole-number power (#753).
 - Hidden Markov outcomes (#748):
   - nested derivatives dropped the derivatives of the transition matrix and of the initial
     probabilities where the emissions carried more nested levels than these. The gradient was

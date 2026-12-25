@@ -161,6 +161,56 @@ end
     @test occursin("accepted iterate", txt)
 end
 
+@testset "Second search after a mode that is improbable under the prior" begin
+    # exp(η) * (2 - exp(η)) = y has two solutions. The prior mean -0.1 is closer to the upper
+    # one but lies on the slope towards the lower one, where the first search ends. `z` only
+    # gives a fit something to estimate.
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(-0.1)
+            ω = RealNumber(0.2, scale = :log)
+            σ = RealNumber(0.05, scale = :log)
+            b = RealNumber(0.0)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η) * (2 - exp(η)), σ)
+            z ~ Normal(b, 1.0)
+        end
+    end
+    ys, z = (0.58, 0.4), [0.3, 0.9, 1.1, 1.7]
+    dm = DataModel(
+        model, DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = repeat(collect(ys); inner = 2), z = z);
+        primary_id = :ID, time_col = :t
+    )
+    # reference on a grid: the highest mode, and the integral at b = mean(z)
+    logf(η, y) = 2 * logpdf(Normal(exp(η) * (2 - exp(η)), 0.05), y) + logpdf(Normal(-0.1, 0.2), η)
+    grid = -3:1.0e-4:3
+    best = [grid[argmax(logf.(grid, y))] for y in ys]
+    nll = -sum(y -> log(sum(η -> exp(logf(η, y)), grid) * step(grid)), ys) - sum(logpdf.(Normal(1.0, 1.0), z))
+    θ = (; μ = -0.1, ω = 0.2, σ = 0.05)
+    modes(r) = sort(only.(NoLimits.get_eb_modes(NoLimits.get_result(r))))   # in the order of the batches
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        at(; kw...) = fit_model(dm, M(; kw...); constants = (; θ..., b = 1.0))   # no optimizer
+        @test all(<(-0.9), modes(at(; multistart_n = 0, multistart_k = 0)))
+        r = at()
+        @test modes(r) ≈ best atol = 1.0e-3
+        @test NoLimits.get_objective(r) ≈ nll atol = 0.05
+        @test NoLimits.evaluate_objective(dm, M(); theta = (; θ..., b = 1.0)) ≈ nll atol = 0.05
+        @test NoLimits.get_marginal_likelihood(r) ≈ -nll atol = 0.05
+        # a fit tracks the lower solutions, finds the modes at the end and goes on from there
+        r = fit_model(dm, M(); constants = θ)
+        @test NoLimits.get_converged(r)
+        @test modes(r) ≈ best atol = 1.0e-3
+        @test NoLimits.get_objective(r) ≈ nll atol = 0.05
+    end
+end
+
 const _LAPLACE_OUTCOME_MODEL = @Model begin
     @fixedEffects begin
         b0 = RealNumber(1.0)
@@ -226,6 +276,18 @@ end
     end
     @test get_uq_diagnostics(uq).hessian_backend == :ad_gradient
     @test get_uq_vcov(uq; scale = :transformed) ≈ get_uq_vcov(uq_fd; scale = :transformed) rtol = 1.0e-3
+
+    # the same through the ODE solver
+    m_num = set_solver_config(model; closed_form = :off, kwargs = (; abstol = 1.0e-12, reltol = 1.0e-12))
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    res_num = NoLimits.build_fit_result(
+        DataModel(m_num, df; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ̂; objective = 1.0
+    )
+    V(r; kw...) = get_uq_vcov(compute_uq(r; method = :wald, n_draws = 2, rng = Xoshiro(1), kw...); scale = :transformed)
+    for kw in ((;), (; vcov = :sandwich), (; penalty = (; k = 30.0)), (; constants = (; σ = θ̂.σ)))
+        @test V(res_num; kw...) ≈ V(res; kw...) rtol = 1.0e-5
+        @test V(res_num; kw...) ≈ V(res_num; kw..., hessian_backend = :fd_gradient) rtol = 1.0e-3
+    end
 end
 
 @testset "Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)" begin

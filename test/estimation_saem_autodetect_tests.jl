@@ -1402,6 +1402,70 @@ end
     end
 end
 
+@testset "SAEM closed form: normal mixture of a random effect" begin
+    model = @Model begin
+        @fixedEffects begin
+            m1 = RealNumber(0.0)
+            m2 = RealNumber(3.0)
+            ω = RealNumber(0.5, scale = :log)
+            p = RealNumber(0.4, scale = :logit)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(m1, ω), Normal(m2, ω)], [1 - p, p]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    x = [0.2, -0.4, 0.5, 2.6, 3.3, 1.4]
+    dm = DataModel(model, DataFrame(ID = 1:6, t = zeros(6), y = x); primary_id = :ID, time_col = :t)
+    fe = NoLimits.get_fixed(model)
+    θ = NoLimits.get_θ0_untransformed(fe)
+    mix = only(NoLimits._saem_mixture_init(dm, θ, [:m1, :m2, :ω, :p, :σ]))
+    @test Set(mix.names) == Set([:m1, :m2, :ω, :p])
+    @test !NoLimits._em_finish_applies(dm, :all, 5, θ)     # no Laplace finish for mixtures
+    _, infos, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    u = NoLimits._saem_mixture_update!(
+        mix, dm, infos, [[[xi]] for xi in x], 1, θ, 1.0, NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    )
+    # one EM step for these draws, by hand
+    T = [w * exp(-abs2((xi - μ) / θ.ω) / 2) for xi in x, (w, μ) in ((1 - θ.p, θ.m1), (θ.p, θ.m2))]
+    T ./= sum(T; dims = 2)
+    r = vec(sum(T; dims = 1))
+    μ = (T' * x) ./ r
+    @test [u.m1, u.m2, u.p, u.ω] ≈ [μ; r[2] / 6; sqrt(sum(T .* (x .- μ') .^ 2) / 6)] rtol = 1.0e-6
+
+    # The start finds the two groups from components far off, and keeps their order
+    y = [-0.1, 0.1, 0.2, -0.2, 0.0, 0.3, 2.9, 3.1, 3.2, 2.8]
+    dm2 = DataModel(model, DataFrame(ID = repeat(1:10, inner = 3), t = repeat(1.0:3.0, 10), y = repeat(y, inner = 3)); primary_id = :ID, time_col = :t)
+    start(m1, m2) = NoLimits._saem_mixture_start(
+        dm2, ComponentArray(; m1, m2, ω = 2.0, p = 0.1, σ = 0.3), [mix], nothing, NamedTuple(), Random.Xoshiro(1);
+        constants = (; σ = 0.3), penalty = NamedTuple(), ode_args = (), ode_kwargs = NamedTuple(), serialization = EnsembleSerial()
+    )
+    s = start(7.0, 8.0)
+    @test s.m1 ≈ 0.05 atol = 0.1
+    @test s.m2 ≈ 3.0 atol = 0.1
+    @test s.p ≈ 0.4 atol = 0.05
+    s = start(8.0, 7.0)
+    @test s.m1 ≈ 3.0 atol = 0.1
+    @test s.p ≈ 0.6 atol = 0.05
+    # a constant holds from the first split on, and mini-batches start from the given components
+    fixed = only(NoLimits._saem_mixture_init(dm, θ, [:m2, :ω, :p, :σ]))
+    split(schedule) = NoLimits._saem_mixture_start(
+        dm2, ComponentArray(; m1 = 8.0, m2 = 7.0, ω = 2.0, p = 0.1, σ = 0.3), [fixed], nothing, NamedTuple(), Random.Xoshiro(1);
+        constants = (; σ = 0.3, m1 = 0.05), penalty = NamedTuple(), ode_args = (), ode_kwargs = NamedTuple(),
+        serialization = EnsembleSerial(), schedule
+    )
+    s = split(:all)
+    @test s.m1 == 0.05
+    @test s.m2 ≈ 3.0 atol = 0.1
+    @test split(3).m1 == 8.0
+end
+
 @testset "SAEM closed form: maps that the update does not fit" begin
     # The start values hide it: variances of 1, an identity matrix, β = 0 next to a large q.
     model = @Model begin

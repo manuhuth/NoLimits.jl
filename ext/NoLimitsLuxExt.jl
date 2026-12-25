@@ -11,7 +11,7 @@ using Optimisers
 using Random: Xoshiro
 import NoLimits: NNParameters, _nn_model_fun, _nn_axes_template, _to_type, _value_type,
     _check_nn_prior, Priorless, _check_param_length, _nl_within_enzyme
-import NoLimits: _model_fun_stacked
+import NoLimits: _model_fun_stacked, _dense_layers
 
 function NNParameters(
         chain::Lux.Chain; name::Symbol = :unnamed, function_name::Symbol,
@@ -151,6 +151,13 @@ function _model_fun_stacked(f::_LuxModelFun, xs::AbstractVector, θ)
     y = f(stack(xs), θ)
     y isa AbstractArray && ndims(y) >= 1 && size(y, ndims(y)) == length(xs) || return nothing
     return [_nn_unstack(x1, y, i, l) for i in eachindex(xs)]
+end
+function _dense_layers(f::_LuxModelFun)
+    ls = values(f.chain.layers)
+    all(l -> l isa Lux.Dense, ls) || return nothing
+    return map(collect(zip(ls, values(f.plan)))) do (l, p)
+        (; W = p.weight.range, p.weight.dims, b = haskey(p, :bias) ? p.bias.range : nothing, act = l.activation)
+    end
 end
 _nn_stackable(x, l) = false
 _nn_stackable(x::AbstractVector{<:Number}, l) = l !== nothing

@@ -13,8 +13,10 @@ include("distributions/outcomes/DiscreteTimeObservedStatesMarkovModel.jl")
 include("distributions/outcomes/ContinuousTimeObservedStatesMarkovModel.jl")
 include("distributions/outcomes/CoarsedObservedStatesMarkoModel.jl")
 include("distributions/outcomes/_HMMSimulationUtils.jl")
+include("distributions/outcomes/CAR1.jl")
 include("distributions/outcomes/CategoricalLogits.jl")
 include("distributions/random_effects/NormalizingPlanarFlows.jl")
+include("distributions/random_effects/LatentClass.jl")
 include("soft_trees/SoftTrees.jl")
 include("model/Parameters.jl")
 include("model/MacroUtils.jl")
@@ -39,8 +41,10 @@ include("data_model/DataModel.jl")
 include("summaries/data_model_summary.jl")
 include("summaries/model_summary.jl")
 include("data_simulation/data_simulation.jl")
+include("model/input_scaling.jl")
 include("datasets/datasets.jl")
 include("estimation/common.jl")
+include("estimation/cdf_duals.jl")
 include("estimation/re_batch.jl")
 include("estimation/population_moments.jl")
 include("estimation/mle.jl")
@@ -48,10 +52,15 @@ include("estimation/map.jl")
 include("estimation/mcmc_types.jl")
 include("estimation/laplace.jl")
 include("estimation/focei.jl")
+include("estimation/row_compress.jl")
 include("estimation/laplace_kink.jl")
 include("estimation/laplace_edge.jl")
 include("estimation/laplace_nest.jl")
 include("estimation/laplace_power.jl")
+include("estimation/laplace_static.jl")
+include("estimation/newton_end.jl")
+include("estimation/cells.jl")
+include("estimation/laplace_netode.jl")
 include("estimation/block_arrow.jl")
 include("estimation/laplace_hess.jl")
 include("estimation/pooled.jl")
@@ -64,15 +73,18 @@ include("estimation/ghquadrature.jl")
 include("estimation/adaptive_mh.jl")
 include("estimation/saemix_mh.jl")
 include("estimation/mcem.jl")
+include("estimation/marginal_is.jl")
 include("estimation/saem.jl")
 include("estimation/louis.jl")
 include("estimation/vem.jl")
 include("estimation/bayesvem.jl")
 include("estimation/minibatch.jl")
 include("estimation/hmmem.jl")
+include("estimation/auto_penalty.jl")
 include("estimation/Multistart.jl")
 include("estimation/cv.jl")
 include("estimation/serialization.jl")
+include("estimation/stored_code.jl")
 include("estimation/identifiability.jl")
 include("estimation/dev_api.jl")
 include("uq/types.jl")
@@ -99,6 +111,35 @@ include("plotting/plotting_observation_distributions.jl")
 include("plotting/plotting_residuals.jl")
 include("plotting/plotting_random_effects.jl")
 include("plotting/plotting_uq.jl")
+
+# Homes of the methods marked with `@once` and `@light` (utils/extensions.jl).
+module _Interpreted
+    Base.Experimental.@compiler_options compile = min optimize = 0
+end
+module _Light
+    Base.Experimental.@compiler_options optimize = 0
+end
+let once = Dict(_ONCE_METHODS), light = Dict(_LIGHT_METHODS)
+    for (home, methods) in ((_Interpreted, _ONCE_METHODS), (_Light, _LIGHT_METHODS))
+        # shortcut: compiled as usual before Julia 1.12, where `names` cannot list the names from `using`
+        if VERSION >= v"1.12"
+            Core.eval(home, :(import ..NoLimits))
+            for n in names(NoLimits; all = true, imported = true, usings = true)
+                if startswith(String(n), '#') || n in (:eval, :include, :NoLimits, :_Interpreted, :_Light) || !isdefined(NoLimits, n)
+                    continue    # not defined: two packages export the name
+                elseif home === _Light && haskey(once, n) && !haskey(light, n) && getfield(NoLimits, n) isa Function
+                    # a variable, not a constant: keeps the interpreted functions out of the inference of `_Light`
+                    Core.eval(home, :(global $n = NoLimits.$n))
+                else
+                    Core.eval(home, :(import ..NoLimits: $n))
+                end
+            end
+        end
+        foreach(m -> Core.eval(VERSION >= v"1.12" ? home : NoLimits, last(m)), methods)
+    end
+end
+empty!(_ONCE_METHODS)
+empty!(_LIGHT_METHODS)
 # Precompilation workload (outer-optimizer glue, #408, and two fits of a small model); last,
 # so that every method it exercises is defined.
 include("precompile.jl")

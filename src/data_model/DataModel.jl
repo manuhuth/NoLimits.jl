@@ -44,6 +44,7 @@ algorithm, save-time mode, and the integration start time.
 - `evid_col::Union{Nothing, Symbol}`: EVID column name, or `nothing` for non-PKPD data.
 - `amt_col::Symbol`: AMT column name (used when `evid_col` is set).
 - `rate_col::Symbol`: RATE column name (used when `evid_col` is set).
+- `ss_col`, `ii_col`, `addl_col`: SS, II and ADDL column names, or `nothing`.
 - `cmt_col::Symbol`: CMT column name (used when `evid_col` is set).
 - `obs_cols::Vector{Symbol}`: observation outcome column names.
 - `serialization::S`: SciML ensemble algorithm (e.g. `EnsembleSerial()`, `EnsembleThreads()`).
@@ -58,6 +59,9 @@ struct DataModelConfig{S, T}
     amt_col::Symbol
     rate_col::Symbol
     cmt_col::Symbol
+    ss_col::Union{Nothing, Symbol}
+    ii_col::Union{Nothing, Symbol}
+    addl_col::Union{Nothing, Symbol}
     obs_cols::Vector{Symbol}
     serialization::S
     saveat_mode::Symbol
@@ -75,7 +79,16 @@ struct LaplaceREIndex{L, M}
     level_to_index::M
 end
 
-struct LaplaceRECache{N, D, S, I, X, TMP, TMPS, ROW}
+# Known correlation between the levels of a random effect (`re_correlation` of the DataModel):
+# inv(K) - I and log det K for the levels in the data, in their order, and the user's input.
+struct _RECorrelation
+    K1::Matrix{Float64}
+    ld::Float64
+    levels::Vector
+    K::Matrix{Float64}
+end
+
+struct LaplaceRECache{N, D, S, I, X, TMP, TMPS, ROW, C}
     re_names::N
     dims::D
     is_scalar::S
@@ -92,6 +105,9 @@ struct LaplaceRECache{N, D, S, I, X, TMP, TMPS, ROW}
     eta_templates::TMPS
     # One level per RE group: the η of a single row, whatever the level counts (#582).
     row_template::ROW
+    # Dict of `_RECorrelation` by random effect, or `nothing`; a type parameter so models
+    # without `re_correlation` compile to the code without it.
+    re_corr::C
 end
 
 struct REIndividualRowIndex{LA, LO, PA, PO}
@@ -142,9 +158,31 @@ mutable struct Individual{S, C, CB, TS, RG, SA}
     saveat::SA
     # Dynamic-covariate knot times inside `tspan`; empty unless the DE reads one (#309).
     tstops::Vector{Float64}
+    # Change times of the stepwise covariates in the DE: the closed form reads its matrix there again.
+    knots::Vector{Float64}
 end
 
-struct EventCallbacks{C, R, RS, B}
+# A steady-state dose: interval, flat compartment, amount and rate (0: bolus), and the flat states
+# that an equation reads (the others can be sums without a steady state).
+struct _SSDose
+    ii::Float64
+    cmt::Int
+    amt::Float64
+    rate::Float64
+    read::Vector{Bool}
+end
+
+# The steady-state doses of one individual. The states before the `later` ones are solved ahead of
+# the integration: per dose the states and a flag (1: set, 0: a sum that keeps its value). They sit
+# at the end of the flat solve parameters, or in `states` for solves with other parameters.
+struct _SSDoses
+    start::Union{Nothing, _SSDose}      # at the integration start
+    later::Vector{_SSDose}
+    times::Vector{Float64}              # of `later`
+    states::Vector{Float64}
+end
+
+struct EventCallbacks{C, R, RS, B, S}
     callback::C
     infusion_rates::R
     init_infusion_rates::R
@@ -160,9 +198,23 @@ struct EventCallbacks{C, R, RS, B}
     bolus_by_time::Dict{Float64, Vector{Float64}}
     reset_by_time::Dict{Float64, Vector{Tuple{Int, Float64}}}
     rate_delta_by_time::Dict{Float64, Vector{Float64}}
+    ss::S
+end
+
+# Whether the right-hand side or a signal reads t other than as a state or signal argument.
+function _de_reads_time(de)
+    names = vcat(get_de_states(de), get_de_signals(de))
+    reads(ex) = ex === :t || ex === :ξ || (
+        ex isa Expr && !(
+            ex.head === :call && length(ex.args) == 2 && ex.args[1] in names &&
+                ex.args[2] in (:t, :ξ)
+        ) && any(reads, ex.args)
+    )
+    return any(line -> reads(last(line.args)), get_de_lines(de))
 end
 
 @inline get_callback(e::EventCallbacks) = e.callback
+_has_ss(events) = events !== nothing && events.ss !== nothing
 @inline get_infusion_rates(e::EventCallbacks) = e.infusion_rates
 @inline get_init_infusion_rates(e::EventCallbacks) = e.init_infusion_rates
 @inline get_init_resets(e::EventCallbacks) = e.init_resets
@@ -449,16 +501,18 @@ function _warn_time_layout(df, config::DataModelConfig)
     return nothing
 end
 
-# NONMEM tables code further doses in ADDL and SS (with the interval II). No event is built
-# for them. Some tables fill SS with 99 (and II = 0) on ordinary rows.
-function _warn_dose_codes(model, df, evt_idx)
+# NONMEM tables code further doses in ADDL and SS (with the interval II). Without the keywords no
+# event would be built for them. Some tables fill SS with 99 (and II = 0) on ordinary rows.
+function _check_dose_codes(model, df, evt_idx, config)
     cols = Dict(uppercase(string(c)) => c for c in propertynames(df) if !_is_covariate_column(model, c))
     # A column with "." on the other rows is read as text.
     number(v) = v isa AbstractString ? something(tryparse(Float64, v), missing) : v
     coded(name, test) = haskey(cols, name) ?
         [v isa Real && test(v) for v in number.(_get_col(df, cols[name])[evt_idx])] : falses(length(evt_idx))
-    any(coded("ADDL", >(0)) .| (coded("SS", in((1, 2))) .& coded("II", >(0)))) || return nothing
-    @warn "The columns ADDL, SS and II are not supported and are ignored: each event row gives one dose, although some rows have ADDL > 0 or SS = 1. Write the additional doses as rows of their own (for a steady state, enough doses before the first observation)."
+    addl = config.addl_col === nothing && any(coded("ADDL", >(0)))
+    ss = config.ss_col === nothing && any(coded("SS", in((1, 2))) .& coded("II", >(0)))
+    (addl || ss) &&
+        error("Some event rows have ADDL > 0 or SS = 1 with II > 0, but no keyword names these columns. Pass them to DataModel (ss_col = :SS, ii_col = :II, addl_col = :ADDL), or remove the columns if every dose already has a row of its own.")
     return nothing
 end
 
@@ -479,7 +533,7 @@ end
 
 _has_observations(dm) = _has_observations(get_df(dm), dm.config)
 
-function _validate_schema(model, df, config::DataModelConfig)
+@light function _validate_schema(model, df, config::DataModelConfig)
     _require_col(df, config.primary_id, "primary id")
     _require_col(df, config.time_col, "time")
     _require_cols(df, config.obs_cols)
@@ -487,6 +541,14 @@ function _validate_schema(model, df, config::DataModelConfig)
 
     nrow(df) == 0 &&
         error("DataModel received a DataFrame with 0 rows. At least one observation is required.")
+
+    if config.ss_col !== nothing || config.addl_col !== nothing
+        config.evid_col === nothing && error("ss_col and addl_col need evid_col.")
+        config.ii_col === nothing && error("ss_col and addl_col need ii_col (the dosing interval).")
+        for c in (config.ss_col, config.ii_col, config.addl_col)
+            c === nothing || _require_col(df, c, "dosing")
+        end
+    end
 
     # Every declared covariate needs its backing column: an absent one otherwise
     # surfaces as a raw DataFrames error from whichever later `_get_col` hits it (#315).
@@ -553,10 +615,10 @@ function _validate_schema(model, df, config::DataModelConfig)
             # Event-only individuals stay legal without a DE (#237.29); with one, every
             # solve path indexes the individual's first observation time.
             if model.de.de !== nothing
-                # The event builder converts AMT/RATE of event rows with Float64(...).
-                for c in (config.amt_col, config.rate_col)
+                # The event builder converts these columns of event rows with Float64(...).
+                for c in filter(!isnothing, (config.amt_col, config.rate_col, config.ss_col, config.ii_col, config.addl_col))
                     col = _get_col(df, c)
-                    bad = findfirst(r -> !(col[r] isa Real), evt_idx)
+                    bad = findfirst(r -> !(col[r] isa Union{Real, Missing}), evt_idx)
                     bad === nothing ||
                         error("Column $(c) must contain numeric values on event rows ($(config.evid_col) != 0); row $(evt_idx[bad]) has $(repr(col[evt_idx[bad]])) of type $(typeof(col[evt_idx[bad]])). If the table was read from a file with '.' placeholders, read them as missing (e.g. CSV.read(...; missingstring = \".\")).")
                 end
@@ -575,7 +637,7 @@ function _validate_schema(model, df, config::DataModelConfig)
                 ]
                 isempty(dosing_only) ||
                     error("$(config.primary_id) $(join(sort(dosing_only), ", ")) has only event rows ($(config.evid_col) != 0). With a @DifferentialEquation each individual needs at least one $(config.evid_col) == 0 row.")
-                _warn_dose_codes(model, df, evt_idx)
+                _check_dose_codes(model, df, evt_idx, config)
             end
             # Without a DE block, EVID only excludes rows from the observations -- the
             # dose amounts have nowhere to go (#174).
@@ -759,7 +821,7 @@ function _count_observation_vectors(df, config::DataModelConfig, col::Symbol)
     return n_nonmissing, n_vectors, n_nonvectors
 end
 
-function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
+@light function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
     isempty(config.obs_cols) && return nothing
     _has_observed_markov_outcomes(model) || return nothing
     obs_probe = _probe_first_observation_distributions(
@@ -1060,7 +1122,7 @@ function _probe_first_observation_distributions(
         η = _probe_random_effects(model, const_cov)
         vary = _probe_varying_covariates(cov, df, rows, obs_rows[1], time_col)
         θ0 = get_θ0_untransformed(model.fixed.fixed)
-        return calculate_formulas_obs(model, θ0, η, const_cov, vary)
+        return calculate_formulas_obs(model, θ0, η, const_cov, _rec_probe(model, θ0, η, const_cov, vary))
     end
     return NamedTuple()
 end
@@ -1523,10 +1585,11 @@ function _formula_query_range(queries, df, obs_rows, vary, dyn, tobs, const_cov)
             vrow = _vary_row(vary, dyn, tobs, k)
             for a in other
                 τ = _formula_time_value(a, vrow, const_cov)
-                τ isa Real || continue
-                τ = Float64(τ)
-                τ < lo && ((lo, lo_y) = (τ, y))
-                hi = max(hi, τ)
+                τ isa Union{Real, AbstractVector{<:Real}} || continue
+                for s in τ
+                    s < lo && ((lo, lo_y) = (Float64(s), y))
+                    hi = max(hi, Float64(s))
+                end
             end
         end
     end
@@ -1557,6 +1620,18 @@ function _dyn_interpolant(itp, y, t)
     itp in _DUP_TIME_UNSAFE_INTERPOLATIONS || return itp(y, t)
     yu, tu, _ = _dyn_nodes(y, t)
     return itp(yu, tu)
+end
+
+# Times where a stepwise dynamic covariate of the DE changes its value.
+function _dyn_knots(covariates, df, rows, t, de_dyn)
+    out = Float64[]
+    for name in de_dyn
+        p = getfield(covariates.params, name)
+        p isa DynamicCovariate && p.interpolation === DataInterpolations.ConstantInterpolation || continue
+        y = _get_col(df, p.column)[rows]
+        append!(out, t[i] for i in 2:length(t) if !isequal(y[i], y[i - 1]))
+    end
+    return sort!(unique!(out))
 end
 
 function _build_dyn_cov(covariates, df, rows, time_col)
@@ -1670,6 +1745,70 @@ _masked_obs(df, obs_cols) = NamedTuple(c => map(_mask_cell, _get_col(df, c)) for
 _mask_cell(y) = y
 _mask_cell(y::AbstractArray) = _MaskedCell(y)
 
+# Every solve restarts from the t0 rates, also one that the AD rules start on their own
+# (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
+struct _EventReset
+    has_infusions::Bool
+    rates::Vector{Float64}
+    init_rates::Vector{Float64}
+end
+function (r::_EventReset)(c, u, t, integrator)
+    r.has_infusions && copyto!(r.rates, r.init_rates)
+    SciMLBase.u_modified!(integrator, false)
+    return nothing
+end
+
+struct _EventAffect
+    resets::Dict{Float64, Vector{Tuple{Int, Float64}}}
+    bolus::Dict{Float64, Vector{Float64}}
+    rate_deltas::Dict{Float64, Vector{Float64}}
+    rates::Vector{Float64}
+    ss::Union{Nothing, _SSDoses}
+end
+function (a::_EventAffect)(integrator)
+    t = integrator.t
+    a.ss === nothing || _ss_reset!(integrator, a.ss, a.rates)
+    if haskey(a.resets, t)
+        for (idx, val) in a.resets[t]
+            integrator.u[idx] = val
+        end
+    end
+    if haskey(a.bolus, t)
+        delta = a.bolus[t]
+        for j in eachindex(delta)
+            dj = delta[j]
+            dj == 0.0 && continue
+            integrator.u[j] += dj
+        end
+    end
+    if haskey(a.rate_deltas, t)
+        delta = a.rate_deltas[t]
+        for j in eachindex(delta)
+            dj = delta[j]
+            dj == 0.0 && continue
+            a.rates[j] += dj
+        end
+    end
+    return nothing
+end
+# Before a later steady-state dose: its steady state, and no infusion running.
+function _ss_reset!(integrator, ss::_SSDoses, rates)
+    k = findfirst(==(integrator.t), ss.times)
+    k === nothing && return nothing
+    u = integrator.u
+    n = length(u)
+    p = integrator.p isa AbstractVector ? integrator.p : ss.states
+    o = length(p) - 2n * (length(ss.times) - k + 1)
+    for j in 1:n
+        iszero(p[o + n + j]) || (u[j] = p[o + j])
+    end
+    fill!(rates, 0.0)
+    return nothing
+end
+const _NO_EVENTS_CB = PresetTimeCallback(
+    Float64[], _EventAffect(Dict(), Dict(), Dict(), Float64[], nothing); initialize = _EventReset(false, Float64[], Float64[])
+)
+
 # `t0` is the individual's actual integration start (see the `tspan` construction in
 # `_data_model`): only events recorded exactly there are folded into u0 / the initial
 # infusion rates, every later event becomes a PresetTimeCallback at its own time.
@@ -1687,7 +1826,7 @@ function _build_callbacks(
     evt_idx = findall(!=(0), evid)
     isempty(evt_idx) && return nothing
 
-    tvals = _get_col(df, config.time_col)[rows][evt_idx]
+    tvals = Float64.(_get_col(df, config.time_col)[rows][evt_idx])   # one callback type for all models
     amt = _get_col(df, config.amt_col)[rows][evt_idx]
     rate = _get_col(df, config.rate_col)[rows][evt_idx]
     cmt = _get_col(df, config.cmt_col)[rows][evt_idx]
@@ -1697,6 +1836,7 @@ function _build_callbacks(
     layout === nothing &&
         (layout = NamedTuple{Tuple(state_names)}(Tuple(1:length(state_names))))
     n_states = _de_layout_length(layout)
+    ss_ii, cut, more_rows, more_times = _dose_codes(df, rows, evt_idx, config, id_val)
     flat_names = _de_flat_state_names(layout)
     Tt = eltype(tvals)
     bolus_by_time = Dict{Tt, Vector{Float64}}()
@@ -1742,8 +1882,9 @@ function _build_callbacks(
         end
     end
 
-    for i in eachindex(tvals)
-        t = tvals[i]
+    ss_start, ss_later, ss_times = nothing, _SSDose[], Float64[]
+    # ADDL doses follow as copies of their row at t + k*II
+    for (i, t) in Iterators.flatten((zip(eachindex(tvals), tvals), zip(more_rows, more_times)))
         ev = evid[i]
         amt_i = Float64(amt[i])
         rate_i = Float64(rate[i])
@@ -1755,27 +1896,26 @@ function _build_callbacks(
             error("Infusion event at time $(t) has AMT=$(amt_i) and RATE=$(rate_i) with opposite signs. RATE must share AMT's sign.")
         end
 
+        t < cut[i] || continue
+        if ss_ii[i] > 0 && t == tvals[i]
+            amt_i != 0.0 || error("SS = 1 for individual $(id_val) needs a nonzero AMT.")
+            rate_i != 0.0 && amt_i / rate_i > ss_ii[i] &&
+                error("SS = 1 for individual $(id_val): the infusion (AMT/RATE = $(amt_i / rate_i)) is longer than II = $(ss_ii[i]), which is not supported.")
+            rhs = map(l -> last(l.args), get_de_lines(model.de.de))
+            read = Bool[any(ex -> _de_mentions(ex, Symbol(first(split(s, '[')))), rhs) for s in flat_names]
+            ss = _SSDose(ss_ii[i], cmt_i, amt_i, rate_i, read)
+            t == t0 ? (ss_start = ss) : (push!(ss_later, ss); push!(ss_times, t))
+        end
+
         if ev == 1
-            if t == t0
-                if rate_i == 0.0
-                    init_bolus[cmt_i] += amt_i
-                else
-                    init_rate_starts[cmt_i] += rate_i
-                    duration = abs(amt_i / rate_i)
-                    stop_t = t + duration
-                    stop_t > tend && push!(truncated, (id_val, t, stop_t))
-                    stop_delta = _get_or_init!(rate_delta_by_time, stop_t, n_states)
-                    stop_delta[cmt_i] -= rate_i
-                end
+            if rate_i == 0.0
+                delta = t == t0 ? init_bolus : _get_or_init!(bolus_by_time, t, n_states)
+                delta[cmt_i] += amt_i
             else
-                if rate_i == 0.0
-                    delta = _get_or_init!(bolus_by_time, t, n_states)
-                    delta[cmt_i] += amt_i
-                else
-                    duration = abs(amt_i / rate_i)
-                    start_delta = _get_or_init!(rate_delta_by_time, t, n_states)
-                    start_delta[cmt_i] += rate_i
-                    stop_t = t + duration
+                start_delta = t == t0 ? init_rate_starts : _get_or_init!(rate_delta_by_time, t, n_states)
+                start_delta[cmt_i] += rate_i
+                stop_t = t + abs(amt_i / rate_i)
+                if stop_t < cut[i]      # else a steady-state dose has ended it
                     stop_t > tend && push!(truncated, (id_val, t, stop_t))
                     stop_delta = _get_or_init!(rate_delta_by_time, stop_t, n_states)
                     stop_delta[cmt_i] -= rate_i
@@ -1799,39 +1939,10 @@ function _build_callbacks(
     infusion_rates .+= init_rate_starts
     init_infusion_rates = copy(infusion_rates)
     has_infusions = !isempty(rate_delta_by_time) || any(!iszero, init_infusion_rates)
-    # Every solve restarts from the t0 rates, also one that the AD rules start on their own
-    # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
-    reset_rates! = function (c, u, t, integrator)
-        has_infusions && copyto!(infusion_rates, init_infusion_rates)
-        SciMLBase.u_modified!(integrator, false)
-        return nothing
-    end
-
-    affect! = function (integrator)
-        t = integrator.t
-        if haskey(reset_by_time, t)
-            for (idx, val) in reset_by_time[t]
-                integrator.u[idx] = val
-            end
-        end
-        if haskey(bolus_by_time, t)
-            delta = bolus_by_time[t]
-            for j in eachindex(delta)
-                dj = delta[j]
-                dj == 0.0 && continue
-                integrator.u[j] += dj
-            end
-        end
-        if haskey(rate_delta_by_time, t)
-            delta = rate_delta_by_time[t]
-            for j in eachindex(delta)
-                dj = delta[j]
-                dj == 0.0 && continue
-                infusion_rates[j] += dj
-            end
-        end
-        return nothing
-    end
+    reset_rates! = _EventReset(has_infusions, infusion_rates, init_infusion_rates)
+    ss = ss_start === nothing && isempty(ss_later) ? nothing :
+        _SSDoses(ss_start, ss_later, ss_times, zeros(2 * n_states * length(ss_later)))
+    affect! = _EventAffect(reset_by_time, bolus_by_time, rate_delta_by_time, infusion_rates, ss)
 
     times = unique!(
         vcat(
@@ -1851,11 +1962,54 @@ function _build_callbacks(
     resets_out = isempty(init_resets) ? nothing : init_resets
     bolus_out = isempty(init_bolus_pairs) ? nothing : init_bolus_pairs
     (cb === nothing && resets_out === nothing && bolus_out === nothing) && return nothing
+    ss_start !== nothing && resets_out !== nothing &&
+        error("SS = 1 together with a reset (EVID = 2) at the start is not supported (individual $(id_val)).")
     return EventCallbacks(
         cb, infusion_rates, init_infusion_rates, resets_out, bolus_out, times,
         _cf_f64keys(bolus_by_time), _cf_f64keys(reset_by_time),
-        _cf_f64keys(rate_delta_by_time)
+        _cf_f64keys(rate_delta_by_time), ss
     )
+end
+
+# SS and ADDL of one individual. Per event row the interval of its steady state (0: none) and the
+# time of the next steady-state dose, from which on the row has no effect; then the row positions
+# and times of the further doses.
+function _dose_codes(df, rows, evt_idx, config, id_val)
+    n = length(evt_idx)
+    ss_ii, cut = zeros(n), fill(Inf, n)
+    more_rows, more_times = Int[], Float64[]
+    (config.ss_col === nothing && config.addl_col === nothing) &&
+        return ss_ii, cut, more_rows, more_times
+    read(col) = col === nothing ? zeros(n) :
+        Float64.(coalesce.(_get_col(df, col)[rows][evt_idx], 0))
+    ss, ii, addl = read(config.ss_col), read(config.ii_col), read(config.addl_col)
+    tvals = Float64.(_get_col(df, config.time_col)[rows])
+    evid = _get_col(df, config.evid_col)[rows]
+    for (i, r) in enumerate(evt_idx)
+        t = tvals[r]
+        at = "individual $(id_val) at time $(t)"
+        (ss[i] == 0 || (ss[i] == 99 && ii[i] == 0) || ss[i] == 1) ||
+            error("SS = $(ss[i]) for $(at) is not supported. Use SS = 1 with II > 0, or SS = 0.")
+        (isinteger(addl[i]) && addl[i] >= 0) || error("ADDL must be a nonnegative integer; got $(addl[i]) for $(at).")
+        (ss[i] == 1 || addl[i] > 0) || continue
+        evid[r] == 1 || error("SS = 1 and ADDL > 0 belong on dose rows (EVID = 1); $(at) has EVID = $(evid[r]).")
+        ii[i] > 0 || error("SS = 1 or ADDL > 0 needs II > 0; $(at) has II = $(ii[i]).")
+        ss[i] == 1 && (ss_ii[i] = ii[i])
+        for k in 1:Int(addl[i])
+            s = t + k * ii[i]
+            # 3 * 0.7 is not 2.1: a row at the same time up to rounding gives the time
+            j = findfirst(x -> isapprox(x, s; rtol = 0, atol = 8 * eps(max(abs(t), abs(s)))), tvals)
+            push!(more_rows, i)
+            push!(more_times, j === nothing ? s : tvals[j])
+        end
+    end
+    times = tvals[evt_idx]
+    for i in findall(>(0), ss_ii), j in 1:n
+        j != i && times[j] == times[i] && ss_ii[j] > 0 &&
+            error("Individual $(id_val) has two doses with SS = 1 at time $(times[i]). Only one is supported.")
+        (times[j], j) < (times[i], i) && (cut[j] = min(cut[j], times[i]))
+    end
+    return ss_ii, cut, more_rows, more_times
 end
 
 function _de_first_element_name(layout::NamedTuple)
@@ -1911,14 +2065,14 @@ end
 # in parallel take a private copy; deepcopy keeps the struct field and the closure's
 # captured buffer pointing at the same new vector.
 @inline _private_event_callbacks(::Nothing) = nothing
-_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) ? deepcopy(e) : e
+_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) || _has_ss(e) ? deepcopy(e) : e
 # Without infusions the rates stay zero and are never written, so the schedule can be shared.
 _has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszero, e.init_infusion_rates)
 
 # Non-DE models ignore event rows, so their RE levels come from observation rows only.
 _re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
 
-function _build_re_groups(model, df, rows)
+@once function _build_re_groups(model, df, rows)
     groups = get_re_groups(model.random.random)
     re_names = get_re_names(model.random.random)
     pairs = Pair{Symbol, Any}[]
@@ -1930,8 +2084,10 @@ function _build_re_groups(model, df, rows)
     return NamedTuple(pairs)
 end
 
-function _build_re_group_info(model, df, individuals, row_groups::RowGroups)
+@light function _build_re_group_info(model, df, individuals, row_groups::RowGroups, re_correlation = nothing)
     re_names = get_re_names(model.random.random)
+    isempty(re_names) && re_correlation !== nothing &&
+        error("re_correlation needs a model with random effects.")
     isempty(re_names) &&
         return REGroupInfo(NamedTuple(), NamedTuple(), NamedTuple(), NamedTuple(), nothing)
     re_groups = get_re_groups(model.random.random)
@@ -2000,13 +2156,13 @@ function _build_re_group_info(model, df, individuals, row_groups::RowGroups)
     index_nt = NamedTuple(index_pairs)
     index_by_individual_nt = NamedTuple(index_by_individual_pairs)
     representative_row_nt = NamedTuple(representative_row_pairs)
-    cache = _build_laplace_re_cache(model, individuals, values_nt)
+    cache = _build_laplace_re_cache(model, individuals, values_nt, re_correlation)
     return REGroupInfo(
         values_nt, index_nt, index_by_individual_nt, representative_row_nt, cache
     )
 end
 
-function _build_pairing(individuals, model)
+@light function _build_pairing(individuals, model)
     n = length(individuals)
     n == 0 && return PairingInfo(Int[], Vector{Vector{Int}}())
     uf = UnionFind(n)
@@ -2049,7 +2205,7 @@ function _batch_positions!(batch_ids::Vector{Int}, batches::Vector{Vector{Int}})
     return batch_ids
 end
 
-function _build_laplace_re_cache(model, individuals, values_nt)
+@light function _build_laplace_re_cache(model, individuals, values_nt, re_correlation = nothing)
     re_names = get_re_names(model.random.random)
     isempty(re_names) && return nothing
     nre = length(re_names)
@@ -2142,7 +2298,66 @@ function _build_laplace_re_cache(model, individuals, values_nt)
     end
     return LaplaceRECache(
         re_names, dims, is_scalar, ind_level_ids, re_index, eta_template, eta_templates,
-        row_template
+        row_template,
+        re_correlation === nothing ? nothing :
+            _build_re_correlation(model, _as_namedtuple(re_correlation), values_nt, ind_level_ids)
+    )
+end
+
+function _build_re_correlation(model, re_correlation, values_nt, ind_level_ids)
+    types = get_re_types(model.random.random)
+    re_correlation isa NamedTuple && !isempty(re_correlation) ||
+        error("re_correlation must be a NamedTuple with one entry per correlated random effect, e.g. (; a = (levels, K)).")
+    length(ind_level_ids) >= 2 || error("re_correlation needs at least two individuals.")
+    other = [re for re in keys(types) if !(types[re] in _EDGE_FREE_RE_TYPES)]
+    isempty(other) ||
+        error("re_correlation cannot be combined with the random effect(s) $(join(["$(re) ($(types[re]))" for re in other], ", ")): mixtures and distributions with a support edge or a kink are integrated without the correlation. Supported beside a correlated effect: $(join(_EDGE_FREE_RE_TYPES, ", ")).")
+    out = Dict{Symbol, _RECorrelation}()
+    for (re, spec) in Base.pairs(re_correlation)
+        haskey(types, re) ||
+            error("re_correlation: $(re) is not a random effect of the model. Random effects: $(join(keys(types), ", ")).")
+        types[re] === :Normal ||
+            error("re_correlation: $(re) must be a scalar Normal random effect; its distribution is $(types[re]).")
+        (spec isa Union{Tuple, AbstractVector} && length(spec) == 2 && spec[1] isa AbstractVector && spec[2] isa AbstractMatrix{<:Real}) ||
+            error("re_correlation: the entry of $(re) must be (levels, K), a vector of levels and a matrix with one row per level in the same order.")
+        levels, K = collect(spec[1]), Matrix{Float64}(spec[2])
+        size(K) == (length(levels), length(levels)) ||
+            error("re_correlation: K of $(re) has size $(size(K)), but there are $(length(levels)) levels.")
+        allunique(levels) || error("re_correlation: the levels of $(re) contain duplicates.")
+        all(isfinite, K) && isapprox(K, K'; rtol = 1.0e-10) ||
+            error("re_correlation: K of $(re) must be symmetric with finite entries.")
+        K = (K .+ K') ./ 2
+        isposdef(Symmetric(K)) ||
+            error("re_correlation: K of $(re) is not positive definite. Levels with identical rows (clones, repeated locations) must share one level.")
+        vals = getfield(values_nt, re)
+        pos = indexin(vals, levels)
+        any(isnothing, pos) &&
+            error("re_correlation: level(s) $(join(repr.(first(vals[isnothing.(pos)], 10)), ", ")) of $(re) occur in the data but not in `levels` (compared by value and type of number or string).")
+        ri = findfirst(==(re), collect(keys(values_nt)))
+        length(unique(Iterators.flatten(ids[ri] for ids in ind_level_ids))) == length(vals) ||
+            error("re_correlation: some levels of $(re) have no observation row; remove their rows.")
+        # The marginal distribution of the levels with data: the other rows of K drop out.
+        c = cholesky(Symmetric(K[pos, pos]))
+        out[re] = _RECorrelation(inv(c) - I, logdet(c), levels, K)
+    end
+    return out
+end
+
+@inline function _re_corr(dm::DataModel)
+    cache = dm.re_group_info.laplace_cache
+    return cache === nothing ? nothing : cache.re_corr
+end
+
+# The one refusal of everything that treats the levels of a random effect as independent.
+function _check_re_correlation(dm::DataModel, what)
+    _re_corr(dm) === nothing && return nothing
+    throw(
+        ArgumentError(
+            "$(what) does not support `re_correlation` (known correlation between the levels of " *
+                "$(join(sort!(collect(keys(_re_corr(dm)))), ", "))) and would ignore it. It is supported by Laplace " *
+                "and FOCEI fits, their Wald UQ (vcov = :hessian), the profile UQ of Laplace fits, and Pooled. Rebuild the DataModel " *
+                "without re_correlation for independent levels."
+        )
     )
 end
 
@@ -2171,6 +2386,12 @@ observation counts, and saveat-mode resolution.
   EVID=1 are dose events; EVID=2 are reset events.
 - `amt_col::Symbol = :AMT`: AMT column (dose amounts, used when `evid_col` is set).
 - `rate_col::Symbol = :RATE`: RATE column (infusion rates, used when `evid_col` is set).
+- `addl_col = nothing`: column with the number of further doses like the one of the row
+  (same amount, rate and compartment at `t + k * II`, `k = 1, ..., ADDL`).
+- `ss_col = nothing`: column with the steady-state flag. `SS = 1` with `II > 0` sets the states at
+  the time of the dose to the steady state of repeating that dose every `II`, before the dose is
+  given. Earlier doses no longer count: running infusions and pending `ADDL` doses end there. `SS = 0`, or `SS = 99` with `II = 0`, means none.
+- `ii_col = nothing`: column with the dosing interval, needed by `addl_col` and `ss_col`.
 - `cmt_col::Symbol = :CMT`: CMT column (compartment index or name, used when `evid_col` is set).
 - `t0::Union{Nothing, Real} = 0.0`: integration start time. Each individual's
   integration starts at `min(t0, first row time)`, so rows before `t0` move the start
@@ -2186,6 +2407,12 @@ observation counts, and saveat-mode resolution.
   positive value, and equal within each batch of individuals that share a random-effect
   level. Weights are not normalized. They are sampling weights: with a weight that counts
   identical individuals the sandwich standard errors are too large. See [`get_weights`](@ref).
+- `re_correlation = nothing`: known correlation (or relationship) matrix between the levels of
+  random effects, `(; a = (levels, K))` with one entry per correlated effect: the levels of
+  `a` have the covariance `σ_a^2 K`, row `k` of the symmetric positive definite `K` belonging to
+  `levels[k]`. `levels` may contain levels without data. For scalar `Normal` effects, with `Laplace`, `FOCEI` and
+  `Pooled`; everything that needs independent levels raises an error. All individuals form one
+  batch. Unless the effect follows `K` exactly, add a second, independent effect on the same column.
 - `likelihood_weights::Union{Nothing, Symbol} = nothing`: column of per-individual
   conditional-likelihood weights `v_i`. The objective becomes
   `Σ_b w_b log ∫ Π_{i∈b} p(y_i | η, θ)^{v_i} p(η | θ) dη`: each individual's conditional
@@ -2199,7 +2426,9 @@ observation counts, and saveat-mode resolution.
 Every column keyword also accepts a `String` (`time_col = "TIME"`), which is convenient
 from the Python and R bindings.
 """
-function DataModel(
+DataModel(model, df; kwargs...)
+
+@once function DataModel(
         model,
         df;
         primary_id::Union{Nothing, Symbol, AbstractString} = nothing,
@@ -2208,10 +2437,14 @@ function DataModel(
         amt_col::Union{Symbol, AbstractString} = :AMT,
         rate_col::Union{Symbol, AbstractString} = :RATE,
         cmt_col::Union{Symbol, AbstractString} = :CMT,
+        ss_col::Union{Nothing, Symbol, AbstractString} = nothing,
+        ii_col::Union{Nothing, Symbol, AbstractString} = nothing,
+        addl_col::Union{Nothing, Symbol, AbstractString} = nothing,
         t0::Union{Nothing, Real} = 0.0,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
         weights::Union{Nothing, Symbol, AbstractString} = nothing,
-        likelihood_weights::Union{Nothing, Symbol, AbstractString} = nothing
+        likelihood_weights::Union{Nothing, Symbol, AbstractString} = nothing,
+        re_correlation::Union{Nothing, NamedTuple, AbstractDict} = nothing
     )
     model isa Model ||
         error("DataModel expects a Model built with @Model as its first argument; got $(typeof(model)). Check the argument order: DataModel(model, df; ...).")
@@ -2223,6 +2456,9 @@ function DataModel(
     amt_col = _as_symbol(amt_col)
     rate_col = _as_symbol(rate_col)
     cmt_col = _as_symbol(cmt_col)
+    ss_col = _as_symbol(ss_col)
+    ii_col = _as_symbol(ii_col)
+    addl_col = _as_symbol(addl_col)
     weights_col = _as_symbol(weights)
     lik_weights_col = _as_symbol(likelihood_weights)
     # A non-finite integration start otherwise reaches the ODE solver internals (#220).
@@ -2254,7 +2490,7 @@ function DataModel(
     saveat_mode = saveat_mode == :auto ? (requires_dense ? :dense : :saveat) : saveat_mode
     config = DataModelConfig(
         primary_id, time_col, evid_col, amt_col, rate_col,
-        cmt_col, obs_cols, serialization, saveat_mode, t0, weights_col
+        cmt_col, ss_col, ii_col, addl_col, obs_cols, serialization, saveat_mode, t0, weights_col
     )
     _validate_schema(model, df, config)
     # Event dictionaries, callbacks and tspan expect Float64 times.
@@ -2349,6 +2585,8 @@ function DataModel(
             model, df, rows, config, tspan[1], tspan[2], keys_sorted[i],
             truncated_infusions, layout
         )
+        _has_ss(callbacks) && _de_reads_time(model.de.de) &&
+            error("SS = 1 needs a @DifferentialEquation that does not read t (also not in switches such as ifelse(t > tlag, ...) or through covariates w(t)).")
         if !isempty(de_dyn) && tspan[1] < minimum(tvals) && off_min >= 0
             error("The integration starts at t0 = $(tspan[1]) for individual $(keys_sorted[i]), before the first row at t = $(minimum(tvals)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation cannot be extrapolated before that row. Pass t0 = nothing to start at the first row, or add a covariate row at t = $(tspan[1]).")
         end
@@ -2375,10 +2613,11 @@ function DataModel(
         # right-hand side; the adaptive controller only respects it if told (#309).
         tstops = isempty(de_dyn) ? Float64[] :
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
+        knots = _dyn_knots(cov, df, rows, tvals, de_dyn)
         re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
         saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
-        individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
+        individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops, knots)
     end
 
     if !isempty(truncated_infusions)
@@ -2401,10 +2640,11 @@ function DataModel(
     # dispatches dynamically. `Union{T} === T`, so homogeneous data is unaffected.
     individuals = isempty(individuals) ? individuals :
         convert(Vector{Union{unique(map(typeof, individuals))...}}, individuals)
-    pairing = _build_pairing(individuals, model)
+    pairing = re_correlation === nothing ? _build_pairing(individuals, model) :
+        PairingInfo(ones(Int, length(individuals)), [collect(eachindex(individuals))])
     id_index = Dict{Any, Int}((keys_sorted[i] => i) for i in eachindex(keys_sorted))
     row_groups = RowGroups(groups, obs_groups)
-    re_group_info = _build_re_group_info(model, df, individuals, row_groups)
+    re_group_info = _build_re_group_info(model, df, individuals, row_groups, re_correlation)
     ind_weights = _build_individual_weights(df, weights_col, groups, keys_sorted, pairing, primary_id)
     lik_weights = lik_weights_col === nothing ? nothing :
         _LikWeights(
@@ -2718,6 +2958,7 @@ Return the individual's `saveat` grid, or `nothing` for dense saving.
 @inline get_saveat(ind::Individual) = ind.saveat
 
 @inline get_tstops(ind::Individual) = ind.tstops
+@inline _get_knots(ind::Individual) = ind.knots
 
 # Default step budget of one ODE solve. A failing solve runs it out, so it is small; but the
 # solver restarts at every event and covariate knot, so long dosing records need more.

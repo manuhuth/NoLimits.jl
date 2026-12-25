@@ -420,10 +420,48 @@ end
 
         # At t = 0 the data say nothing about η[2]: Ω_2_1 and Ω_2_2 are named and do not disturb
         # Ω_1_1, whose standard error has a closed form at fixed a and σ.
-        scale === :cholesky || continue
         df0 = _uq_psd_re_df()
         df0.t .= 0.0
         a, σ, ω = 0.13, 0.07, 0.134
+        # on the natural scale at the maximum v = S / 12 of the variance v of a person's mean
+        let v = mean(abs2, vec(mean(reshape(df0.y, 3, 12); dims = 1)) .- a), ω2 = v - σ^2 / 3
+            θ̂ = ComponentArray(a = a, σ = σ, Ω = [ω2 0.3 * sqrt(ω2); 0.3 * sqrt(ω2) 0.1])
+            r = NoLimits.build_fit_result(
+                DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ̂; objective = 1.0
+            )
+            u = @test_logs (:warn, r"do not determine the covariance entries Ω") match_mode = :any compute_uq(
+                r; method = :wald, pseudo_inverse = true, n_draws = 10
+            )
+            Vn = get_uq_vcov(u)
+            @test sqrt(Vn[1, 1]) ≈ v / sqrt(6) rtol = 1.0e-3
+            @test all(isnan, diag(Vn)[2:3])
+            @test length(get_uq_diagnostics(u).undetermined_covariance) == 2
+        end
+        scale === :cholesky || continue
+        # A direction without curvature that is too small for the limit of 10 (Ω_2_2 has the standard error
+        # 6.6), but not for a standard error without it (2.0)
+        x = [0.0, 1.0, log(0.01)]
+        nat(x) = [exp(2 * x[1]), exp(x[1]) * x[2], x[2]^2 + exp(2 * x[3])]
+        H = Matrix(Diagonal([1.0e-12, 1.0, 1.0e-9]))
+        nm = [:Ω_1_1, :Ω_2_1, :Ω_2_2]
+        function kept_cov(H, G)
+            Vn = Matrix(1.0I, 3, 3)
+            det = NoLimits._wald_determined_vcov(H, G, [true, false, true])
+            ints = NoLimits.UQIntervals(0.95, zeros(3), ones(3))
+            out = @test_logs (:warn,) NoLimits._wald_undetermined_cov!(
+                Vn, ints, NoLimits.get_fixed(model), [:Ω], [1, 2, 3], nm, x, nat(x), (inv(H),), det, nat
+            )
+            return out, Vn[3, 3]
+        end
+        for G in (nothing, [0.0 0.0; 1.0 -1.0; 0.0 0.0])
+            out, v3 = kept_cov(H, G)
+            @test out == nm && isnan(v3)
+            H[3, 3] = 1.0      # determined
+            out, v3 = kept_cov(H, G)
+            @test out == nm[1:2]
+            @test v3 ≈ (G === nothing ? 4 : 8) rtol = 1.0e-6
+            H[3, 3] = 1.0e-9
+        end
         θ0 = ComponentArray(a = a, σ = σ, Ω = [ω 0.0; 0.3 0.1] * [ω 0.3; 0.0 0.1])
         res0 = NoLimits.build_fit_result(
             DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ0; objective = 1.0
@@ -941,6 +979,13 @@ end
     ) rtol = 1.0e-9   # scores by AD, not finite differences
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
+    let x = collect(get_params(res; scale = :transformed)), ys = [df.y[df.ID .== i] for i in 1:4]
+        nll(q, y) = -sum(logpdf.(Normal(q[1], exp(q[2])), y))
+        G = reduce(hcat, (ForwardDiff.gradient(q -> nll(q, y), x) for y in ys))
+        H = [ForwardDiff.hessian(q -> nll(q, y), x) for y in ys]
+        @test get_uq_vcov(compute_uq(res; vcov = :cr2, n_draws = 30); scale = :transformed) ≈
+            NoLimits._wald_leverage_sandwich(G, H, :cr2)[1] rtol = 1.0e-9
+    end
     # weight 0 removes an individual, also when its squared score overflows
     dfw = vcat(df, DataFrame(ID = 5, t = [0.0, 1.0], y = 1.0e150))
     dfw.w = [id == 5 ? 0.0 : 1.0 for id in dfw.ID]
@@ -961,6 +1006,78 @@ end
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
     @test d.hessian_backend == :ad_gradient
+end
+
+# #743: with known variance 1, the scores X_b'z with z = ±1 have variance H_b = X_b'X_b. The mean over
+# all sign vectors is the exact expectation, and CR2 must return the true variance.
+@testset "Leverage-corrected sandwich: exact expectation" begin
+    rng = Random.Xoshiro(3)
+    X = [randn(rng, 3, 2) for _ in 1:4]
+    H = [x'x for x in X]
+    A = sum(H)
+    E = Dict(k => zeros(2, 2) for k in (:sandwich, :cr2, :cr3))
+    c = [1.0e6, 1.0e-3]   # units of the parameters
+    for z in Iterators.product(ntuple(_ -> (-1.0, 1.0), 12)...)
+        s = reduce(hcat, [X[b]' * collect(z[(3b - 2):(3b)]) for b in 1:4])
+        G = s - reduce(hcat, [H[b] * (A \ vec(sum(s; dims = 2))) for b in 1:4])
+        E[:sandwich] .+= inv(A) * G * G' * inv(A) ./ 2^12
+        for k in (:cr2, :cr3)
+            E[k] .+= NoLimits._wald_leverage_sandwich(G, H, k)[1] ./ 2^12
+        end
+        z[1] > 0 && all(==(1.0), z[4:end]) || continue
+        Gc, Hc = G ./ c, [h ./ (c .* c') for h in H]
+        @test NoLimits._wald_leverage_sandwich(Gc, Hc, :cr2)[1] ≈ (c .* c') .* NoLimits._wald_leverage_sandwich(G, H, :cr2)[1]
+    end
+    @test E[:cr2] ≈ inv(A) rtol = 1.0e-10
+    ratio(V) = round.(diag(V) ./ diag(inv(A)); digits = 3)
+    @test ratio(E[:sandwich]) == [0.696, 0.662]
+    @test ratio(E[:cr3]) == [1.098, 1.176]
+    # a batch that alone identifies a parameter stays finite
+    V, d = NoLimits._wald_leverage_sandwich([1.0 0.5; 0.0 0.3], [[2.0 0.0; 0.0 1.0], [0.0 0.0; 0.0 1.0]], :cr3)
+    @test all(isfinite, V) && d == (; df = 1, max_leverage = 1.0)
+end
+
+@testset "vcov = :cr2 and :cr3" begin
+    ys = ([0.2, 0.25], [0.1, 0.15], [0.3, 0.35])
+    θ = get_params(_UQ_RE_RES_LAP; scale = :untransformed)
+    x = [θ.a, log(θ.ω)]
+    nll(q, y) = -logpdf(MvNormal(fill(q[1], 2), Symmetric(θ.σ^2 * I(2) + exp(2 * q[2]) * ones(2, 2))), y)
+    G = reduce(hcat, (ForwardDiff.gradient(q -> nll(q, y), x) for y in ys))
+    H = [ForwardDiff.hessian(q -> nll(q, y), x) for y in ys]
+    res_ghq = NoLimits.build_fit_result(
+        _UQ_RE_DM, NoLimits.GHQuadrature(), θ; kind = :ghquadrature, objective = NoLimits.get_objective(_UQ_RE_RES_LAP)
+    )
+    for v in (:cr2, :cr3), (r, rtol) in ((_UQ_RE_RES_LAP, 1.0e-8), (res_ghq, 1.0e-4))
+        uq = compute_uq(r; method = :wald, vcov = v, n_draws = 30, rng = Random.Xoshiro(13))
+        V = get_uq_vcov(uq; scale = :transformed)
+        @test V ≈ NoLimits._wald_leverage_sandwich(G, H, v)[1] rtol = rtol
+        d = get_uq_diagnostics(uq)
+        @test d.vcov == v && d.df == 2
+        ci = get_uq_intervals(uq; scale = :transformed)
+        @test ci.upper .- ci.lower ≈ 2 * quantile(TDist(2), 0.975) .* sqrt.(diag(V)) rtol = 1.0e-8
+        cin = get_uq_intervals(uq; scale = :natural)
+        @test cin.lower ≈ [ci.lower[1], exp(ci.lower[2])]
+    end
+    # blocks without a closed form: quantiles of t draws, a covariance from Gaussian ones
+    draws = randn(Random.Xoshiro(1), 20_000, 1)
+    t = NoLimits._wald_t_draws(Random.Xoshiro(2), [0.0], draws, 4, copy)
+    @test quantile(vec(t), 0.975) ≈ quantile(TDist(4), 0.975) rtol = 0.05
+    # not derived: penalties, weights, priors, EM fits
+    @test_throws ArgumentError compute_uq(_UQ_RE_RES_LAP; vcov = :cr2, penalty = (; a = 1.0))
+    dfw = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.2, 0.3, 0.1, 0.2], w = [1.0, 1.0, 2.0, 2.0])
+    resw = NoLimits.build_fit_result(
+        DataModel(_UQ_RE_MODEL, dfw; primary_id = :ID, time_col = :t, weights = :w), NoLimits.Laplace(), θ;
+        kind = :frequentist_re, objective = 0.0
+    )
+    @test_throws ArgumentError compute_uq(resw; vcov = :cr3)
+    res_saem = NoLimits.build_fit_result(_UQ_RE_DM, NoLimits.SAEM(), θ; kind = :saem, objective = 0.0)
+    @test_throws ArgumentError compute_uq(res_saem; vcov = :cr2)
+    @test_throws r"at least two" NoLimits._wald_check_cr(:cr2, 1, nothing)
+    @test_throws r"positive definite" NoLimits._wald_check_cr(:cr2, 5, (; min_eig_rel = -0.1))
+    # more parameters than batches: usable one by one, unless the scores vanish
+    md(B; kw...) = NoLimits._wald_meat_diag(B, Matrix(1.0I, 3, 3), 2; kw...)
+    @test_logs (:warn, r"single parameters only") md(diagm([1.0, 1.0, 0.0]); leverage = true)
+    @test_logs (:warn, r"degenerate") md(zeros(3, 3); leverage = true)
 end
 
 @testset "no exact Hessian: finite differences with the reason" begin

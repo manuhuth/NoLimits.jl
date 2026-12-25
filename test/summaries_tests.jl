@@ -552,7 +552,7 @@ end
     txt_fit = sprint(show, MIME"text/plain"(), s_fit)
     @test occursin("objective", txt_fit)
     @test !occursin("NaN", txt_fit)
-    @test occursin(r"converged\s*:\s*not tracked", txt_fit)
+    @test occursin(r"converged\s*:\s*false", txt_fit)     # two draws
     @test occursin(r"iterations\s*:\s*not tracked", txt_fit)
     ll_notes = filter(n -> startswith(n, "Log-likelihood unavailable"), s_fit.notes)
     @test length(ll_notes) == 1 && occursin("not defined for sampling-based fits", only(ll_notes))

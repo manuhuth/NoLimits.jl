@@ -16,6 +16,7 @@ using Random
 using SciMLBase
 using OrdinaryDiffEq
 using ForwardDiff
+import LikelihoodProfiler
 import Optimisers
 using Statistics
 
@@ -581,6 +582,73 @@ end
         collect(NoLimits.get_params(rt, scale = :untransformed))
 end
 
+# Known correlation between the levels: a linear normal model has a closed-form marginal.
+@testset "re_correlation: closed form and refusals" begin
+    df = fx_re_df()
+    K0 = [0.6^abs(i - j) for i in 1:7, j in 1:7]
+    levels = [3, 1, 7, 2, 5, 6, 4]          # own order, and level 7 has no data
+    build(spec) = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t, re_correlation = spec)
+    dm = build((; η = (levels, K0)))
+    pos = indexin(df.ID, levels)
+    function closed(x)
+        e = df.y .- x[1]
+        C = cholesky(Symmetric(x[3]^2 .* K0[pos, pos] + x[2]^2 * I))
+        return (length(e) * log(2π) + logdet(C) + dot(e, C \ e)) / 2
+    end
+    θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed)
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        @test v ≈ -closed(collect(θ)) rtol = 1.0e-8
+        @test collect(g) ≈ -ForwardDiff.gradient(closed, collect(θ)) rtol = 1.0e-6
+    end
+    @test_throws "does not support `re_correlation`" fit_model(dm, NoLimits.SAEM())
+    @test_throws "does not support `re_correlation`" simulate_data(dm)
+    @test_throws "not positive definite" build((; η = (levels, ones(7, 7))))
+    @test_throws "occur in the data but not in" build((; η = (levels[2:end], K0[2:end, 2:end])))
+end
+
+# Given the classes a linear normal model is exact, so the marginal is a sum over them.
+@testset "LatentClass: the sum over the classes" begin
+    model = @Model begin
+        @fixedEffects begin
+            p = RealNumber(0.3; scale = :logit)
+            d = RealNumber(1.5)
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            cl = RandomEffect(LatentClass([1 - p, p]); column = :ID)
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal((cl < 1.5 ? 0.0 : d) + η, σ)
+        end
+    end
+    df = fx_re_df()
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed)
+    exact(v) = sum(groupby(df, :ID)) do g
+        n = nrow(g)
+        V = Symmetric(v[3]^2 * I + fill(v[4]^2, n, n))
+        log((1 - v[1]) * pdf(MvNormal(zeros(n), V), g.y) + v[1] * pdf(MvNormal(fill(v[2], n), V), g.y))
+    end
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        @test v ≈ exact(collect(θ)) rtol = 1.0e-3
+        @test collect(g) ≈ ForwardDiff.gradient(exact, collect(θ)) rtol = 1.0e-2
+    end
+    _, infos, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    cache = build_ll_cache(dm)
+    @test_logs (:warn, r"LatentClass") NoLimits._vem_warn_classes(dm, infos, θ, cache, "VEM")
+    dm_n = fx_re_dm()
+    _, infos_n, _ = NoLimits._build_re_batch_infos(dm_n, NamedTuple())
+    θ_n = get_θ0_untransformed(NoLimits.get_model(dm_n).fixed.fixed)
+    @test_logs NoLimits._vem_warn_classes(dm_n, infos_n, θ_n, build_ll_cache(dm_n), "VEM")
+end
+
 # #408: nested REs (ID + SITE) make each site a block-arrow batch; its structured path
 # (per-individual sub-batches, Schur complement on the shared block) must reproduce the
 # dense path.
@@ -893,8 +961,10 @@ end
                 @test t.Gθ ≈ d.Gθ rtol = rt
                 @test t.Hex ≈ d.Hex rtol = rt
                 @test t.grad_logf ≈ d.grad_logf rtol = rt
-                # a solve that fails along one column (here by a NaN) takes the full array
                 J(args...) = NoLimits._onepass_J_x_inner(dm, info, θ0, b, cc, cache, sp[1], args...)
+                # all rows, one solve per entry of the Hessian in b (for the exact Hessian)
+                @test J(zeros(0, 0), Float64[]) ≈ J() rtol = rt
+                # a solve that fails along one column (here by a NaN) takes the full array
                 U[end, end] = NaN
                 k = 1 + length(b)
                 @test J(U, w) ≈ vcat(J()[1:k, :], w' * J()[(k + 1):end, :]) rtol = 1.0e-12
@@ -1070,7 +1140,76 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     # V of order 1e4 and k of order 1e-3 in one batch; reference: the dense inner solve
     θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
-    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ 44.752403 rtol = 1.0e-6
+    # 41.472316 (44.752403 before): log-normal effects are expanded in log b; the exact value is 40.741891
+    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ 41.472316 rtol = 1.0e-6
+
+    # LogNormal(m, s) is the same model as exp(Normal(m, s)), so the objectives agree
+    twin = @Model begin
+        @fixedEffects begin
+            lV = RealNumber(log(2.0e4))
+            lk = RealNumber(log(5.0e-3))
+            ω = RealNumber(1.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            V = RandomEffect(Normal(lV, ω); column = :ID)
+            k = RandomEffect(Normal(lk, ω); column = :ID)
+            s = RandomEffect(Normal(0.0, 0.3); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(V - exp(k) * t + s, σ)
+        end
+    end
+    dmt = DataModel(twin, df; primary_id = :ID, time_col = :t)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        o, ot = (evaluate_objective(d, m; theta = θ, serialization = _SER) for d in (dm, dmt))
+        @test o ≈ ot rtol = 1.0e-8
+    end
+    # the warm starts draw log V and log k
+    margs = map((dm, dmt)) do d
+        info = only(NoLimits._build_re_chart_batch_infos(d, NamedTuple(); logs = true)[2])
+        NoLimits._laplace_prior_marginals(d, info, θ, build_ll_cache(d), nothing)
+    end
+    @test margs[1] == margs[2]
+
+    # Every public function that reads or solves modes gives the same numbers for both forms: the
+    # modes of the first one are modes of log V and log k. Without noise σ would go to 0 in the fits.
+    df.y .+= 0.3 .* randn(Xoshiro(5), nrow(df))
+    df.SITE = repeat(1:3; inner = 20)
+    dm, dmt = (DataModel(m, df; primary_id = :ID, time_col = :t) for m in (model, twin))
+    logs(d, x) = d === dm ? log.(x) : x
+    re(d, nt) = logs(d, Float64.(vcat(nt.V[!, end], nt.k[!, end])))
+    wald(r, vcov) = diag(get_uq_vcov(compute_uq(r; method = :wald, vcov = vcov, rng = Xoshiro(2)); scale = :transformed))
+    readers = (;
+        get_random_effects = (d, r, m) -> re(d, get_random_effects(r)),
+        reestimate_ebes = (d, r, m) -> re(d, get_random_effects(NoLimits.reestimate_ebes(r; rng = Xoshiro(3)))),
+        sample_random_effects = (d, r, m) -> re(d, sample_random_effects(r; n_samples = 3, rng = Xoshiro(4))),
+        compute_uq_hessian = (d, r, m) -> wald(r, :hessian),
+        compute_uq_sandwich = (d, r, m) -> wald(r, :sandwich),
+        compute_uq_profile = (d, r, m) -> (u = NoLimits.get_uq_intervals(compute_uq(r; method = :profile); scale = :transformed, as_component = false); [u.lower; u.upper]),
+        compute_shrinkage = (d, r, m) -> [s.shrinkage for s in NoLimits.compute_shrinkage(r)],
+        identifiability_report = (d, r, m) -> log(NoLimits.identifiability_report(r).condition_number),
+        predict = (d, r, m) -> reduce(vcat, [NoLimits.predict(r, df; re_mode = k).prediction for k in (:ebe, :reestimate)]),
+        get_residuals = (d, r, m) -> NoLimits.get_residuals(r; residuals = [:pearson]).res_pearson,
+        get_loglikelihood = (d, r, m) -> NoLimits.get_loglikelihood(r),
+        get_marginal_likelihood = (d, r, m) -> NoLimits.get_marginal_likelihood(r; level = 3),
+        evaluate_objective = (d, r, m) -> evaluate_objective(d, m; theta = θ, constants_re = (; V = Dict(1 => d === dm ? 1.5e4 : log(1.5e4))), serialization = _SER),
+        empirical_bayes = (d, r, m) -> reduce(vcat, [logs(d, b[1:10]) for b in NoLimits.empirical_bayes(d, θ)]),
+        empirical_bayes_covariance = (d, r, m) -> reduce(vcat, vec.(NoLimits.empirical_bayes_covariance(d, θ, NoLimits.empirical_bayes(d, θ)))),
+        laplace_marginal = (d, r, m) -> NoLimits.laplace_marginal(d, θ),
+        laplace_marginal_gradient = (d, r, m) -> collect(NoLimits.laplace_marginal_gradient(d, θ; scale = :transformed)[2]),
+    )
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        fits = map(d -> fit_model(d, m; serialization = _SER, rng = Xoshiro(1)), (dm, dmt))
+        @testset "$(name)" for (name, f) in Base.pairs(readers)
+            m isa NoLimits.FOCEI && name === :compute_uq_profile && continue   # not implemented
+            a, b = f(dm, fits[1], m), f(dmt, fits[2], m)
+            @test !isempty(a) && all(isfinite, a) && isapprox(a, b; rtol = 1.0e-3)
+        end
+    end
 end
 
 @testset "Laplace: block-arrow structure of a crossed design" begin

@@ -451,6 +451,234 @@ end
     @test 1.5 < state.domega2[1][1, 1] / (0.01 / sqrt(2)) < 4.5
 end
 
+@testset "SaemixMH shift between grouping levels and learned proposals leave the posterior invariant" begin
+    # Persons 1 and 2 at site A of a linear model: the log-posterior of the three effects is quadratic.
+    dm = fx_mg_dm()
+    names = [:η_id, :η_site]
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm)
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    f(b) = NoLimits._laplace_logf_batch(dm, infos[1], θ, b, cc, cache)
+    P = Symmetric(-NoLimits.ForwardDiff.hessian(f, zeros(3)))
+    m = P \ NoLimits.ForwardDiff.gradient(f, zeros(3))
+    for sampler in (SaemixMH(), SaemixMH(n_learned = 4))
+        rng, state = Xoshiro(1), nothing
+        for it in 1:306     # the proposals are learned in these iterations of SAEM
+            _, state, _ = NoLimits._mcem_sample_batch(
+                dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, names, true, state; outer_iter = it
+            )
+        end
+        s, state, _ = NoLimits._mcem_sample_batch(
+            dm, infos[1], θ, cc, cache, sampler, (n_samples = 100_000,), rng, names, true, state; outer_iter = 307
+        )
+        @test length(state.shifts) == 1
+        # one sweep instead of the automatic number only while the learned proposals replace kernel 3
+        kw = (n_samples = 5, auto_sweeps = true)
+        @test NoLimits._saem_sweeps(kw, state).n_samples == (sampler.n_learned == 0 ? 5 : 1)
+        @test NoLimits._saem_sweeps((n_samples = 5,), state).n_samples == 5
+        state.all_learned = false
+        @test NoLimits._saem_sweeps(kw, state).n_samples == 5
+        @test all(l -> l.tP > 0 && l.rate > 0.5, state.learned) && isempty(state.learned) == (sampler.n_learned == 0)
+        z = cholesky(P).U * (s .- m)
+        @test maximum(abs, mean(z; dims = 2)) < 0.03
+        @test maximum(abs, z * z' / size(z, 2) - I) < 0.04
+    end
+
+    # `a + η_id + η_site`: the step moves a and centers the site effects, the sums stay
+    pairs = NoLimits._saem_level_pairs(dm, [:a, :σ], NoLimits._saem_detect_centering_pairs(dm, [:a, :σ]))
+    @test pairs == [(; fe = :a, with = :none, kw = 0, re = :η_site, k = 0, mode = :add)]
+    b = [randn(Xoshiro(bi), 3, 5) for bi in eachindex(infos)]
+    rows(θ, b) = [θ.a .+ x[i, :] .+ x[3, :] for x in b for i in 1:2]
+    before = rows(θ, b)
+    site = [x[3, 1] for x in b]
+    blocks = [[(; μ_run = [0.0]), (; μ_run = [0.0])] for _ in infos]     # running means of importance-sampling proposals
+    θn = NoLimits._mcem_center_levels!(pairs, θ, dm, infos, b, nothing, blocks, Any[nothing, nothing], cache, names)
+    @test rows(θn, b) ≈ before
+    @test [only(p[2].μ_run) for p in blocks] ≈ [x[3, 1] for x in b] .- site
+    @test all(p -> p[1].μ_run == [0.0], blocks)
+    @test isempty(NoLimits._saem_level_pairs(dm, [:a, :σ], NoLimits._saem_detect_centering_pairs(dm, [:a, :σ]); on = false))
+    @test isempty(NoLimits._saemixmh_init_state(dm, infos[1], θ, cc, cache, Xoshiro(1), names, 0.5; level_shift = false).shifts)
+    @test abs(mean(x -> mean(x[3, :]), b)) < 1.0e-12 && θn.a != θ.a
+
+    # `η + s` with the mean μ in the distribution of η, outcomes 0 and 4, all SDs 1: μ = 2 is stationary, with
+    # posterior means of η - μ and s of -2/3 and 2/3. The likelihood weights must not move it.
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(2.0)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, 1.0); column = :ID)
+            s = RandomEffect(Normal(0.0, 1.0); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η + s, 1.0)
+        end
+    end
+    dfw = DataFrame(ID = [1, 2], SITE = [1, 2], t = [0.0, 0.0], y = [0.0, 4.0], v = [1.0, 3.0])
+    dmw = DataModel(model, dfw; primary_id = :ID, time_col = :t, likelihood_weights = :v)
+    pw = NoLimits._saem_level_pairs(dmw, [:μ], NoLimits._saem_detect_centering_pairs(dmw, [:μ]))
+    @test pw == [(; fe = :μ, with = :η, kw = 0, re = :s, k = 0, mode = :add)]
+    θw, cw = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model)), NoLimits.build_ll_cache(dmw)
+    _, iw, _ = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+    none = Any[nothing, nothing]
+    chains = [[[2.0 + e, e]] for e in (-2 / 3, 2 / 3)]
+    @test NoLimits._mcem_center_levels!(pw, θw, dmw, iw, [reshape(copy(c[1]), 2, 1) for c in chains], nothing, nothing, none, cw, [:η, :s]).μ ≈ 2.0
+    θs, _ = NoLimits._saem_center_levels!(
+        pw, θw, dmw, iw, first.(chains), chains, [none, none], NoLimits._init_saem_sample_store(1, 0.0, 1, iw), cw, [:η, :s], 1, 1.0, nothing
+    )
+    @test θs.μ ≈ 2.0
+    # The smoothed moments move with the effects. Those of η about its known mean stay, because the mean moves with it.
+    moments(known) = (; mean = [0.0], second = [1.0;;], known_mean = known)
+    for known in (true, false)
+        ch = [[[2.0, 0.5]], [[3.0, 0.5]]]
+        θm, st = NoLimits._saem_center_levels!(
+            pw, θw, dmw, iw, first.(ch), ch, [none, none], NoLimits._init_saem_sample_store(1, 0.0, 1, iw), cw, [:η, :s], 1, 1.0,
+            (; re = (; η = moments(known), s = merge(moments(true), (; mean = [0.5]))))
+        )
+        @test θm.μ ≈ 2.5
+        @test (only(st.re.η.mean), only(st.re.η.second)) == (known ? (0.0, 1.0) : (0.5, 1.25))
+        @test (only(st.re.s.mean), only(st.re.s.second)) == (0.0, 0.75)
+    end
+    # With a prior that is not log-concave the shift is never worse than none, also when the step size shortens it.
+    lp(a) = logpdf(Cauchy(0.0, 0.01), a)
+    G(δ) = 3 * δ - δ^2 / 2 + lp(δ)
+    for γ in (1.0, 0.5)
+        δ = only(NoLimits._cs_prior_shift([(; fe = :a, mode = :add)], ComponentArray(a = 0.0), θ -> -lp(θ.a), [1.0;;], [3.0], γ))
+        @test G(δ) >= G(0.0)
+        @test 0 < δ < 0.01
+    end
+    # A flat prior gives the plain mean, times the step size.
+    @test NoLimits._cs_prior_shift([(; fe = :a, mode = :add)], ComponentArray(a = 0.0), _ -> 0.0, [1.0;;], [3.0], 0.5) ≈ [1.5]
+
+    # Occasion effects as they are usually written, and vectors: the step centers every second effect and changes
+    # neither the likelihood nor the prior density of the first effects.
+    occ = @Model begin
+        @fixedEffects begin
+            cl = RealNumber(2.0; scale = :log)
+            m1 = RealNumber(1.0)
+            m2 = RealNumber(-1.0)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            e = RandomEffect(Normal(0.0, 1.0); column = :ID)
+            o = RandomEffect(Normal(0.0, 1.0); column = :SITE)
+            η = RandomEffect(MvNormal([m1, m2], LinearAlgebra.I(2)); column = :ID)
+            s = RandomEffect(MvNormal(zeros(2), LinearAlgebra.I(2)); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(cl * exp(e) * exp(o) + (η[1] + s[1]) + (η[2] + s[2]) * t, 1.0)
+        end
+    end
+    dmo = DataModel(occ, DataFrame(ID = 1:4, SITE = [1, 1, 2, 2], t = 1.0:4.0, y = zeros(4)); primary_id = :ID, time_col = :t)
+    po = NoLimits._saem_level_pairs(dmo, [:cl, :m1, :m2], NoLimits._saem_detect_centering_pairs(dmo, [:cl, :m1, :m2]))
+    @test Set(po) == Set(
+        [
+            (; fe = :cl, with = :none, kw = 0, re = :o, k = 0, mode = :mul),
+            (; fe = :m1, with = :η, kw = 1, re = :s, k = 1, mode = :add),
+            (; fe = :m2, with = :η, kw = 2, re = :s, k = 2, mode = :add),
+        ]
+    )
+    no = collect(Symbol, NoLimits.get_re_names(NoLimits.get_random(occ)))
+    θo, co = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(occ)), NoLimits.build_ll_cache(dmo)
+    _, io, cco = NoLimits.build_re_batch_infos(dmo, NamedTuple())
+    bo = [randn(Xoshiro(bi), NoLimits.get_n_b(io[bi]), 5) for bi in eachindex(io)]
+    second = [reduce(vcat, NoLimits._cs_batch_indices(info, no, re, k) for (re, k) in ((:o, 0), (:s, 1), (:s, 2))) for info in io]
+    rest(θ) = [
+        NoLimits._laplace_logf_batch(dmo, io[bi], θ, collect(b), cco, co) + sum(abs2, b[second[bi]]) / 2
+            for bi in eachindex(io) for b in eachcol(bo[bi])
+    ]
+    kept = rest(θo)
+    θc = NoLimits._mcem_center_levels!(po, θo, dmo, io, bo, nothing, nothing, none, co, no)
+    @test rest(θc) ≈ kept
+    @test maximum(abs, mean(mean(bo[bi][second[bi], :]; dims = 2) for bi in eachindex(io))) < 1.0e-12
+    @test all(k -> getproperty(θc, k) != getproperty(θo, k), (:cl, :m1, :m2))
+
+    # All persons at all sites: the sites are independent units, and a sweep does not grow with their number.
+    df = DataFrame(ID = repeat(1:4, inner = 9), SITE = repeat(1:9, 4), t = repeat(1.0:9.0, 4), y = zeros(36))
+    crossed = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
+    _, ci, _ = NoLimits.build_re_batch_infos(crossed, NamedTuple())
+    @test NoLimits._saem_fully_crossed(crossed, ci, names, SaemixMH()) && !NoLimits._saem_fully_crossed(dm, infos, names, SaemixMH())
+    # samplers without the shift between the levels get no reduced number of chains
+    @test !any(s -> NoLimits._saem_fully_crossed(crossed, ci, names, s), (AdaptiveNoLimitsMH(), SaemixMH(level_shift = false)))
+    @test NoLimits._saem_n_units(ci) == 4
+    @test NoLimits._saem_auto_sweeps(crossed, ci, names, true) == 1
+    @test NoLimits._saem_auto_sweeps(crossed, ci, names, false) == 5
+end
+
+@testset "SAEM/MCEM Laplace finish" begin
+    # A linear normal model: Laplace is exact, so every fit ends at the maximum.
+    dm = _mh_scalar_dm(MersenneTwister(5); n_id = 30)
+    P(res) = collect(NoLimits.get_params(res; scale = :transformed))
+    lap = fit_model(dm, NoLimits.Laplace())
+    ml = P(lap)
+    se(res) = sqrt.(diag(NoLimits.get_uq_vcov(compute_uq(res; method = :wald); scale = :transformed)))
+    fast = (; maxiters = 10, progress = false, louis = false, laplace_finish = true)
+    for mk in (kw -> SAEM(; fast..., kw...), kw -> MCEM(; fast..., kw...))
+        res = fit_model(dm, mk((;)); rng = Xoshiro(1))
+        note = NoLimits.get_notes(res).laplace_finish
+        @test note.accepted && note.converged && NoLimits.get_converged(res)
+        @test note.m2ll_laplace <= note.m2ll_em
+        @test P(res) ≈ ml atol = 1.0e-3
+        fixed = fit_model(dm, mk((;)); rng = Xoshiro(1), constants = (; σ = 0.35))
+        @test NoLimits.get_params(fixed; scale = :untransformed).σ ≈ 0.35
+        plain = fit_model(dm, mk((; laplace_finish = false)); rng = Xoshiro(1))
+        @test NoLimits.get_notes(plain).laplace_finish === nothing
+        # the draws of the fit belong to the estimate before the finish, so the information comes from new ones
+        r = fit_model(dm, mk((; louis = :online)); rng = Xoshiro(1), theta_0_untransformed = (; ω = 3.0))
+        @test NoLimits.get_notes(r).laplace_finish.accepted && NoLimits.get_notes(r).louis.status === :deferred
+        @test se(r) ≈ se(lap) rtol = 0.15
+    end
+    # Where Laplace is biased (three Bernoulli outcomes per person) its estimate is worse and is not taken.
+    df = DataFrame(ID = repeat(1:40, inner = 3), t = repeat(0.0:2.0, 40), y = [i <= 14 ? 1 : i <= 28 ? 0 : k % 2 for i in 1:40 for k in 1:3])
+    dmb = DataModel(fx_bern_model(), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(fit_model(dmb, NoLimits.GHQuadrature(; level = 6)); scale = :untransformed)
+    fin = NoLimits._em_laplace_finish(
+        dmb, θ, NoLimits.build_ll_cache(dmb), "SAEM"; lb = nothing, ub = nothing, constants = (;), constants_re = (;),
+        penalty = (;), extra_objective = nothing, ode_args = (), ode_kwargs = (;), serialization = EnsembleSerial(), seed = 1
+    )
+    @test !fin.accepted && fin.θ == θ && fin.m2ll_laplace > fin.m2ll_em
+    # An error after the Laplace fit, in the check by sampling, keeps the finished fit.
+    fails = Ref(false)
+    failed = @test_logs (:warn, r"SAEM estimate is kept") match_mode = :any NoLimits._em_laplace_finish(
+        dmb, θ, NoLimits.build_ll_cache(dmb), "SAEM"; lb = nothing, ub = nothing, constants = (;), constants_re = (;),
+        penalty = (;), extra_objective = _ -> fails[] ? error("table") : 0.0, ode_args = (), ode_kwargs = (;),
+        serialization = EnsembleSerial(), seed = 1, floor = θ -> (fails[] = true; θ)
+    )
+    @test failed === nothing
+    @test NoLimits._em_at_floor(ComponentArray(ω = [1.0, 1.0e-5], σ = 1.0), (:ω, :σ), 1.0e-5)
+    @test !NoLimits._em_at_floor(ComponentArray(ω = [1.0, 2.0e-5], σ = 1.0), (:ω, :σ), 1.0e-5)
+    # A spread without a scale step: the finish cannot set the flag, and the reasons say so.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, sqrt(0.01 + ω^2)); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    reasons = map(1:4) do seed
+        rng = Xoshiro(seed)
+        y = [b + 1 + randn(rng) for b in 0.5 .* randn(rng, 40) for _ in 1:2]
+        dms = DataModel(model, DataFrame(ID = repeat(1:40, inner = 2), t = repeat([1.0, 2.0], 40), y = y); primary_id = :ID, time_col = :t)
+        NoLimits.get_notes(fit_model(dms, SAEM(; maxiters = 30, progress = false, louis_draws = 50, laplace_finish = true); rng = Xoshiro(seed))).not_converged
+    end
+    @test !any(isempty, reduce(vcat, reasons))
+    @test any(r -> any(contains("does not count"), r), reasons)
+end
+
 @testset "SAEM with one chain recovers a weakly identified ω (#613)" begin
     # Two observations per individual at m ± σ̂/√2, with individual means m of variance
     # ω̂² + σ̂²/2: the ML estimates are a = 1, ω̂ = 0.3, σ̂ = 0.6, and SE(log ω) = 0.36.

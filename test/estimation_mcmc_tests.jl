@@ -11,6 +11,10 @@ using OptimizationNLopt: NLopt
 using Random
 using SciMLBase
 
+struct _BarePrior <: ContinuousMultivariateDistribution end
+Base.length(::_BarePrior) = 2
+Distributions._logpdf(::_BarePrior, x::AbstractVector{<:Real}) = all(>(0), x) ? -sum(x) : -Inf
+
 @testset "MCMC sampler-dependent defaults" begin
     # Sampling internals live in NoLimitsTuringExt now (#36).
     _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
@@ -560,7 +564,7 @@ end
     )
     for (v, bound) in ((1.0, "upper bound 1.0"), (-1.0, "lower bound -1.0"))
         th.priors = v
-        for sampler in (nothing, HMC(0.01, 2))
+        for sampler in (NUTS(0.75), HMC(0.01, 2))
             @test_throws Regex("theta_0_untransformed.priors = $(v) lies on the $(bound) of the support of its prior Uniform") run1(sampler, th)
         end
         @test run1(MH(), th) isa NoLimits.FitResult
@@ -573,10 +577,15 @@ end
     mode = fit_model(up, NoLimits.PooledMap(; optimizer = NLopt.LN_BOBYQA(), precondition = false); constants = (dm = 0.2, re_meta = 0.4), serialization = SciMLBase.EnsembleSerial())
     th_hat = NoLimits.get_params(mode; scale = :untransformed)
     @test th_hat.priors ≈ 1.0 atol = eps()
-    @test_throws r"theta_0_untransformed.priors = \S+ lies (on|within rounding of) the upper bound 1.0" run1(nothing, th_hat)
+    @test_throws r"theta_0_untransformed.priors = \S+ lies (on|within rounding of) the upper bound 1.0" run1(NUTS(0.75), th_hat)
 
     # Per parameter in Gibbs, per element for vector priors.
     ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    # a prior without `insupport`: its density decides
+    for spl in (MH(), NUTS(0.75))
+        @test ext._mcmc_start(ComponentArray(; v = [0.5, 0.2]), (; v = _BarePrior()), spl) isa Turing.DynamicPPL.InitFromParams
+        @test_throws r"outside the support" ext._mcmc_start(ComponentArray(; v = [-0.5, 0.2]), (; v = _BarePrior()), spl)
+    end
     gibbs = Turing.Gibbs(:a => HMC(0.01, 2), :v => MH())
     U = Uniform(0.0, 1.0)
     @test_throws r"a = 1.0 lies on the upper bound" ext._mcmc_check_start_edge(:a, 1.0, U, gibbs)
