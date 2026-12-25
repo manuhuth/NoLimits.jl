@@ -190,6 +190,90 @@ end
 end
 ```
 
+## Example: Mixtures and Hidden Classes
+
+If the individuals come from several groups that are not recorded, the distribution of a random effect can be a `MixtureModel` of `Distributions.jl`:
+
+```julia
+using NoLimits
+using DataFrames
+using Distributions
+using Random
+
+model = @Model begin
+    @fixedEffects begin
+        m1 = RealNumber(0.0)
+        m2 = RealNumber(2.5)
+        p = RealNumber(0.4, scale=:logit)
+        omega = RealNumber(0.3, scale=:log)
+        sigma = RealNumber(0.4, scale=:log)
+    end
+
+    @covariates begin
+        t = Covariate()
+    end
+
+    @randomEffects begin
+        eta = RandomEffect(MixtureModel([Normal(m1, omega), Normal(m2, omega)], [1 - p, p]); column=:ID)
+    end
+
+    @formulas begin
+        y ~ Normal(eta, sigma)
+    end
+end
+
+df = DataFrame(ID=repeat(1:40; inner=4), t=repeat(1.0:4.0, 40), y=0.0)
+dm = simulate_data_model(DataModel(model, df; primary_id=:ID, time_col=:t); rng=Xoshiro(1))
+res = fit_model(dm, NoLimits.Laplace())
+```
+
+`Laplace`, `FOCEI` and `GHQuadrature` sum over the components, each with its own mode. All other estimators accept mixtures, too.
+
+[`LatentClass`](@ref) describes a hidden class that changes more than one effect, or the equations of the model. The value of the effect is the number of the class:
+
+```julia
+using NoLimits
+using DataFrames
+using Distributions
+using Random
+
+model = @Model begin
+    @fixedEffects begin
+        lk1 = RealNumber(-1.5)
+        lk2 = RealNumber(0.0)
+        p = RealNumber(0.4, scale=:logit)
+        omega = RealNumber(0.2, scale=:log)
+        sigma = RealNumber(0.3, scale=:log)
+    end
+
+    @covariates begin
+        t = Covariate()
+    end
+
+    @randomEffects begin
+        class = RandomEffect(LatentClass([1 - p, p]); column=:ID)
+        eta = RandomEffect(Normal(0.0, omega); column=:ID)
+    end
+
+    @formulas begin
+        k = exp((class < 1.5 ? lk1 : lk2) + eta)
+        y ~ Normal(5 * exp(-k * t), sigma)
+    end
+end
+
+df = DataFrame(ID=repeat(1:40; inner=5), t=repeat([0.5, 1.0, 2.0, 4.0, 6.0], 40), y=0.0)
+dm = simulate_data_model(DataModel(model, df; primary_id=:ID, time_col=:t); rng=Xoshiro(1))
+res = fit_model(dm, NoLimits.Laplace())
+classes = round.(Int, get_random_effects(res).class.class_1)     # most probable class of each individual
+```
+
+- Read the class as `class < 1.5` with two classes, or as `round(Int, class)`. Do not use its value as a number.
+- Exchanging the classes gives the same likelihood. Start values that differ between the classes, and [Multistart](../estimation/multistart.md), help to reach the best solution.
+- Fits take longer than without a mixture, because each component has its own mode.
+- **Several levels in one batch**: a mixture can stand beside an effect that several levels share, such as a site effect. A `LatentClass` cannot for `Laplace`, `FOCEI` and `GHQuadrature`, which stop with an error; use `SAEM`.
+- Models with `re_correlation` do not accept mixtures.
+- **Estimators**: use `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM` or `MCEM`. `VEM` and `BayesVEM` run, but their normal approximation cannot change the class of an individual: they can end at a wrong solution and still report convergence. The gradient-based samplers of `MCMC` rarely move an individual between the classes, so compare several chains.
+
 ## Metadata and Builder Accessors
 
 The parsed random-effects object exposes accessor functions for its components. The most commonly used are:
