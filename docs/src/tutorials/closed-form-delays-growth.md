@@ -367,6 +367,10 @@ Both `vm` and `km` can only be estimated when the data contain concentrations ab
 below `km`. Far below `km` the elimination is linear, and the data determine only the ratio
 `vm / km`.
 
+All dose amounts must be positive. With a first dose of 0, as in a placebo group, `mm_doses` returns the right value, but its derivatives are `NaN`. Leave such doses out of `dose_times` and `dose_amounts`.
+
+The formula is not always the faster choice: with `SAEM` and several doses per subject, the numerical solver can be faster.
+
 Do not use this formula for infusions, for a drug that is absorbed from another compartment,
 for models with several compartments, or when linear and saturable elimination act together.
 Write these models with `@DifferentialEquation`.
@@ -383,7 +387,8 @@ Both curves start at the size `y0`, have the growth rate `r`, and approach the f
 
 The rate `r` does not mean the same in the two curves. Do not compare its values between
 them. The logistic curve grows fastest at half of the final size, the Gompertz curve earlier,
-at $K / e$ (about 37 % of the final size).
+at $K / e$ (about 37 % of the final size). This holds if the start value $y_0$ is not above this
+size; otherwise the growth is fastest at the start.
 
 ```julia
 model_growth = @Model begin
@@ -449,6 +454,7 @@ or when growth depends on another state, write the model with `@DifferentialEqua
 
 ## Where to go next
 
+- [Neural Differential Equations (SAEM)](mixed-effects-nn-saem.md) - the next tutorial.
 - [Vector-Valued ODE States](vector-valued-states.md) - transit chains as differential
   equations.
 - [@helpers](../model-building/helpers.md) - the rules for helper functions.

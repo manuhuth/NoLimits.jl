@@ -208,7 +208,7 @@ summary0 = get_random_effects(fit0).logCL.logCL_1     # one row per person, in t
 Z = [ones(n) summary0]                                # further complete covariates: more columns
 ```
 
-The imputation model is a linear regression of the covariate on this summary, fitted to the persons whose covariate is known. For every completed data set the regression coefficients and the residual standard deviation are drawn first and the missing values second. The first draw carries the uncertainty of the regression into the result.
+The imputation model is a linear regression of the covariate on this summary, fitted to the persons whose covariate is known. For every completed data set the regression coefficients and the residual standard deviation are drawn first and the missing values second. The first draw carries the uncertainty of the regression into the result. This is Bayesian imputation under the normal linear model [rubin1987multiple](@cite), given as Algorithm 3.1 by [vanbuuren2018flexible](@citet).
 
 ```julia
 function impute(rng, w, Z)
@@ -227,7 +227,7 @@ all(get_converged, fits) || @warn "not every fit converged"
 uqs = [compute_uq(f; method=:wald, vcov=:hessian) for f in fits]
 ```
 
-Rubin's rules [rubin1987multiple](@cite) combine the fits. For one parameter, let ``\hat\theta_m`` be the estimate and ``u_m`` the squared standard error from completed data set ``m = 1, \dots, M``. Then
+Rubin's rules [rubin1987multiple, vanbuuren2018flexible](@cite) combine the fits. For one parameter, let ``\hat\theta_m`` be the estimate and ``u_m`` the squared standard error from completed data set ``m = 1, \dots, M``. Then
 
 ```math
 \bar\theta = \frac1M \sum_m \hat\theta_m, \quad

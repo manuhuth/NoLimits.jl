@@ -144,19 +144,12 @@ With `serialization = NoLimits.EnsembleThreads()` the threads of one Julia proce
 individuals of a fit. This helps up to a point. With more than about 16 threads, the same fit can
 take longer than with 16, even with thousands of individuals. This was seen in test runs of
 `Laplace` and `FOCEI` with Julia 1.12; other models, machines and Julia versions can behave
-differently. There are two reasons:
+differently.
 
-- **Garbage collection.** This is the step in which Julia frees memory that is no longer used.
-  The computing threads wait during most of it. By default Julia uses as many threads for
-  the collection as for the computation, and with many threads the collection itself gets slower.
-  Models with an ordinary differential equation (ODE) are affected most, because each solve
-  needs new memory.
-- **The matrix library.** Julia passes matrix factorizations to the library OpenBLAS. In
-  Julia 1.12, OpenBLAS takes one global lock in every Cholesky factorization, even for a 3 × 3
-  matrix. Only one thread at a time can hold this lock. `Laplace` and `FOCEI` factorize a small
-  matrix for every individual, again and again, so many threads wait for each other. Models with an
-  explicit formula are affected most, because the rest of their work is short. Setting OpenBLAS to
-  one thread does not remove the lock.
+A common reason is **garbage collection**, the step in which Julia frees memory that is no longer
+used. The computing threads wait during most of it. By default Julia uses as many threads for the
+collection as for the computation, and with many threads the collection itself gets slower. Models
+with an ordinary differential equation (ODE) are affected most, because each solve needs new memory.
 
 **Compare thread counts first.** Start Julia with 8 and with 16 threads and time the second fit.
 The first one also contains compilation:
@@ -175,11 +168,11 @@ julia --threads=48 --gcthreads=8,1 my_fit.jl
 
 Then 8 threads search for unused memory, and 1 more thread frees it while the fit goes on. The
 option does not change the estimates. It has to be set when Julia starts. With 16 threads or
-fewer, expect little or no gain. The option does not remove the lock of the matrix library.
+fewer, expect little or no gain.
 
 **Run several fits as separate processes.** For several data sets, starting points or models,
-several processes with few threads each usually use a large machine better than one process with
-many threads, because each process has its own garbage collection and its own lock. This example fits one
+several processes with few threads each can use a large machine better than one process with many
+threads, because each process has its own garbage collection. This example fits one
 model to several data sets. `MyModels` is the model package from
 [Precompiling Models](estimation/precompiling-models.md), so the processes do not have to compile
 the whole model again:

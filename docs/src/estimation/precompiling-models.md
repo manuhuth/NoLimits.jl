@@ -108,6 +108,20 @@ dm = MyModels.build_dm(real_df)
 res = MyModels.fit(dm)
 ```
 
+### Standard errors
+
+The first `compute_uq` of a session compiles a lot of code too. If you need standard errors, add
+them to the workload by replacing its line `fit(dm)` by
+
+```julia
+    res = fit(dm)
+    compute_uq(res; method = :wald)
+```
+
+and call `compute_uq` with the same options in your analysis. The price is paid when the package is
+stored: this takes much longer and needs much more memory, possibly more than a small computer
+has.
+
 ## What is cached and what is not
 
 - Cached: every estimator and data path the workload exercises, such as `DataModel`

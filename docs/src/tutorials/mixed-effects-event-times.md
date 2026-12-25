@@ -29,7 +29,7 @@ One data record describes one interval from `start` to `stop`. With $\Delta H = 
 | event exactly at `stop` | $\log h(\text{stop}) - \Delta H$ |
 | event somewhere in the interval | $\log\left(1 - e^{-\Delta H}\right)$ |
 
-All these formulas assume that censoring and late entry carry no information about the event time, given the covariates and random effects in the model. If persons leave a study because they are about to have the event, the estimates are biased.
+All these formulas assume that censoring and late entry carry no information about the event time, given the covariates in the model. For late entry in a model with random effects this does not hold, see the warning in Step 3. If persons leave a study because they are about to have the event, the estimates are biased.
 
 ## Step 1: Exact and Right-Censored Times
 
@@ -207,7 +207,10 @@ function node_rows(stop, status; start=0.0, K=10, power=1)
 end
 ```
 
-`start` covers late entry. With `power = 3` the nodes are placed more densely after `start`. This is needed for a Weibull baseline: for `k < 1` the hazard is infinite at time 0, and for other values that are not whole numbers it is not smooth there. Without the denser nodes the log-likelihood has a visible error, above all for `k < 1`.
+`start` splits a follow-up into intervals. In a hazard without random effects it also covers late entry, as in Step 2. With `power = 3` the nodes are placed more densely after `start`. This is needed for a Weibull baseline: for `k < 1` the hazard is infinite at time 0, and for other values that are not whole numbers it is not smooth there. Without the denser nodes the log-likelihood has a visible error, above all for `k < 1`.
+
+!!! warning "Late entry and random effects (Steps 3 to 5)"
+    A person who enters late is in the data only because no event happened before. Persons with a high hazard are therefore rarer at entry than in the population, so their random effects do not have the distribution in `@randomEffects`. The likelihood must be divided by the probability of no event until entry, averaged over the random effects. None of the rows on this page does this: a `start` above 0 on the first row of a person gives a wrong likelihood if the hazard has random effects, both with node rows and with the ODE state of Step 4. All data of this page start at time 0, except in Step 2, which has no random effects.
 
 The model has two outcomes, the marker `y` and the counts `ev`. `max(t, 1e-8)` avoids an infinite hazard on the marker rows at time 0.
 
@@ -289,6 +292,7 @@ function joint_data(rng, study, sigma; visits=[0.0, 2.0, 6.0, 12.0, 18.0], K=10)
     return sort!(reduce(vcat, parts), [:ID, :t])
 end
 
+rng_marker = copy(rng)
 joint_df = joint_data(rng, study, truth.sigma)
 dm_joint = DataModel(model_joint, joint_df; primary_id=:ID, time_col=:t)
 res_joint = fit_model(dm_joint, NoLimits.Laplace())
@@ -301,6 +305,8 @@ NoLimits.summarize(res_joint)
 res_focei = fit_model(dm_joint, NoLimits.FOCEI())
 ```
 
+On these rows `FOCEI` is slower than `Laplace`.
+
 Three points need attention:
 
 - **Number of nodes.** Fit again with twice the nodes. If the log-likelihood (after the correction below) or the estimates change visibly, use more. A hazard with sharp peaks, for example after each dose of a rapidly absorbed drug, needs separate node rows for each dose interval: call `node_rows` once per interval, with `status = 0` in all but the last.
@@ -309,6 +315,20 @@ Three points need attention:
 ```julia
 events = coalesce.(joint_df.ev, 0) .== 1
 loglik = get_marginal_likelihood(res_joint) - sum(log, joint_df.w[events])
+```
+
+Too few or badly placed nodes give no error message, so make the comparison with twice the nodes. `rng_marker` below is a copy of the random number generator from before the data were built, so both data sets hold the same marker values:
+
+```julia
+function corrected_loglik(res, df)
+    events = coalesce.(df.ev, 0) .== 1
+    return get_marginal_likelihood(res) - sum(log, df.w[events])
+end
+
+joint_df20 = joint_data(copy(rng_marker), study, truth.sigma; K=20)
+dm_joint20 = DataModel(model_joint, joint_df20; primary_id=:ID, time_col=:t)
+res_joint20 = fit_model(dm_joint20, NoLimits.Laplace())
+(nodes10=corrected_loglik(res_joint, joint_df), nodes20=corrected_loglik(res_joint20, joint_df20))
 ```
 
 - **Interval-censored events do not fit this form**, because their contribution is not that of Poisson counts. Use the outcome type of Step 2 with the ODE state of Step 4.
@@ -364,7 +384,7 @@ model_pk = @Model begin
 end
 ```
 
-The data need dose rows (`EVID = 1`, see [Data Model Construction](../data-model-construction.md)), concentration rows and event rows. We simulate 120 persons with a dose of 100 every day for 14 days. The concentration is measured on days 0.1, 1, 3.2 and 7. In odd persons the event time is known exactly. In even persons it is only known to the day.
+The data need dose rows (`EVID = 1`, see [Data Model Construction](../data-model-construction.md)), concentration rows and event rows. We simulate 120 persons with a dose of 100 every day for 14 days. The concentration is measured on days 0.1, 1, 3.2 and 7. In odd persons the event time is known exactly. In even persons it is only known to the day. A concentration that was measured shows that the person had no event until then, so the interval of such a person must start at the last measurement if that is later than the start of the day. Otherwise the likelihood is wrong.
 
 ```julia
 # concentration after daily doses, as a sum over the doses given so far
@@ -380,17 +400,19 @@ function pk_rows(rng, id)
     time, status = draw_event_time(rng, hazard, 14.0)
     row(; t, start=0.0, y=missing, ev=missing, EVID=0, AMT=0.0, CMT=missing) =
         (; ID=id, t, start, y, ev, EVID, AMT, CMT, RATE=0.0)
+    sampled = [s for s in (0.1, 1.0, 3.2, 7.0) if s < time]
     day = floor(time)
+    lower = max(day, maximum(sampled; init=0.0))   # no event until here
     events = if status == 0 || isodd(id)
         [row(t=time, ev=status)]
-    elseif day == 0
+    elseif lower == 0
         [row(t=1.0, ev=2)]
     else
-        [row(t=day, ev=0), row(t=day + 1, start=day, ev=2)]
+        [row(t=lower, ev=0), row(t=day + 1, start=lower, ev=2)]
     end
     stop = last(events).t
     doses = [row(t=d, EVID=1, AMT=100.0, CMT="depot") for d in 0.0:13.0 if d < stop]
-    concs = [row(t=s, y=concentration(s, ke) + 0.3 * randn(rng)) for s in (0.1, 1.0, 3.2, 7.0) if s < time]
+    concs = [row(t=s, y=concentration(s, ke) + 0.3 * randn(rng)) for s in sampled]
     return DataFrame([doses; concs; events])
 end
 
@@ -405,8 +427,9 @@ NoLimits.summarize(res_pk)
 
 - Use the ODE state if some events are interval-censored, or if the ODE is nonlinear anyway.
 - Use nodes if the marker or the concentration has a closed form without `H`. With the default settings an extra nonlinear state such as `H` forces the numerical solver for the whole system, and that is slower. Nodes also allow `FOCEI`.
-- If nobody enters late and no event is interval-censored, write `H(t)` instead of `H(t) - H(start)`. A state that is read at a time from another column makes the package store the full solution of the ODE during a fit, which takes longer.
 - With a Weibull baseline in the ODE, write `max(t, 1e-8)^(k - 1)`. Without it the right-hand side can be infinite at time 0 and the fit stops at the start.
+
+Some events are not random in this sense: the event is that a state of the model crosses a level, for example a concentration that falls below a threshold. Such a model needs no hazard. [`crossing_time`](@ref) computes the time from the solution of the ODE.
 
 ## Step 5: Choose an Estimator
 

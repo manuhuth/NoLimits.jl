@@ -259,68 +259,21 @@ res_paper = fit_model(dm_pk, NoLimits.Laplace(); extra_objective=from_paper)
 - **The published model must mean the same thing.** The SD of the clearance in a model with clearance and volume is not the SD of the elimination rate constant in a model with rate constants. Some publications report the variance ω² or a coefficient of variation in percent instead of the SD. Convert these values and their standard errors first.
 - **The standard errors must be published.** Do not guess them from the number of persons: the confidence intervals can then be too narrow.
 - The penalty ignores correlations between the published estimates. If the publication reports their covariance matrix, use the full quadratic form with its inverse instead.
-- `SAEM` and `MCEM` accept `extra_objective` too. Alternatively, `SAEMMAP` and `MCEMMAP` use priors that are declared in the model. The prior `LogNormal(log(p) + s^2, s)`, with the published value `p` and its relative standard error `s`, is the same penalty up to a constant.
+- `SAEM` and `MCEM` accept `extra_objective` too. Alternatively, `SAEMMAP` and `MCEMMAP` use priors that are declared in the model.
 
-### Does the Published Population Fit the Own Data?
+### Compare with the Own Data
 
-Fit the model once more without the penalty and compare the objectives:
+Fit the model once more without the penalty and compare the estimates of the penalized parameters:
 
 ```julia
 res_alone = fit_model(dm_pk, NoLimits.Laplace())
-
-Q = 2 * (get_objective(res_paper) - get_objective(res_alone))
-p_value = ccdf(Chisq(length(published)), Q)
+(
+    own=get_params(res_alone; scale=:untransformed),
+    with_published=get_params(res_paper; scale=:untransformed),
+)
 ```
 
-If both populations have the same values of the penalized parameters, `Q` approximately follows a chi-square distribution with as many degrees of freedom as there are penalized parameters. `Q` is the statistic of Cochran's test for a meta-analysis [cochran1954combination](@cite) with two studies, the own one and the published one. A small `p_value`, for example below 0.05, says that the two studies disagree by more than their uncertainty explains.
-
-The check is a warning and not an automatic switch:
-
-- After a small `p_value`, compare the estimates of `res_alone` and `res_paper` for each penalized parameter, and compare the two study populations. An own SD that is estimated near zero does not speak against the publication: a small study often gives such an estimate by chance.
-- A large `p_value` does not prove that the populations agree. A small own study cannot detect every difference.
-- Both fits must reach their best optimum. Use several starting values, for example with [`Multistart`](multistart.md). A negative `Q` shows that the fit without the penalty did not reach it.
-- Use `Laplace`, `FOCEI` or `GHQuadrature` for the check. The objective of `SAEM` and `MCEM` is not the marginal likelihood, so its difference has no such meaning.
-- The chi-square distribution is an approximation. It is poor when an own SD is estimated near zero.
-
-### A Published Mean Curve
-
-Some publications show only the mean concentration at each time, with its standard error (the SD divided by the square root of the number of persons). The model value to compare with is the mean over the random effects. It is not the curve at `η = 0`, because the model is nonlinear in the random effects.
-
-```julia
-curve = (t=[2.0, 6.0, 10.0], mean=[2.75, 1.85, 1.26], se=[0.10, 0.07, 0.07])
-
-# mean over both random effects on a grid of standard normal values
-z = -5:0.4:5
-pz = pdf.(Normal(), z) ./ sum(pdf.(Normal(), z))
-function mean_conc(θ, t)
-    return exp(θ.σ^2 / 2) * sum(
-        pz[i] * pz[j] * 100 / (θ.V * exp(θ.ω_V * z[j])) *
-            exp(-θ.CL * exp(θ.ω_CL * z[i] - θ.ω_V * z[j]) / θ.V * t)
-        for i in eachindex(z), j in eachindex(z)
-    )
-end
-
-from_curve(θ) = sum(
-    ((curve.mean[k] - mean_conc(θ, curve.t[k])) / curve.se[k])^2 for k in eachindex(curve.t)
-) / (2 * length(curve.t))
-
-res_curve = fit_model(dm_pk, NoLimits.Laplace(); extra_objective=from_curve)
-```
-
-The factor `exp(σ^2 / 2)` belongs to the `LogNormal` outcome, whose mean is larger than its median. Leave it out for a `Normal` outcome. `mean_conc` must use the dose of the published study.
-
-The means at different times come from the same persons and are therefore correlated, but publications do not report this correlation. The division by the number of times in `from_curve` is a safe choice: whatever the correlation is, the curve then never counts for more than it is worth. Without the division the curve can count several times.
-
-- A mean curve informs mainly the typical values. It says little about the SDs of the random effects, so prefer published estimates when they exist.
-- The curve must be the arithmetic mean. For a geometric mean, compare the logarithms.
-- Because of the division, `Q` does not follow the chi-square distribution above. Compare the curve with the fit to the own data directly:
-
-```julia
-θ_alone = get_params(res_alone; scale=:untransformed)
-DataFrame(t=curve.t, published=curve.mean, se=curve.se, own_fit=[mean_conc(θ_alone, t) for t in curve.t])
-```
-
-If the differences are many standard errors large and all in one direction, do not use the curve. The fit to the own data is uncertain too, so a difference slightly above two standard errors is no proof.
+If they differ by much more than their uncertainty explains, compare the two study populations before you use the published values. An own SD that is estimated near zero does not speak against the publication: a small study often gives such an estimate by chance. Similar estimates do not prove that the populations agree, because a small own study cannot detect every difference.
 
 ### Standard Errors
 

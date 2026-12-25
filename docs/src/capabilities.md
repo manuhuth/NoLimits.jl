@@ -9,7 +9,7 @@ NoLimits.jl provides a broad set of modeling, estimation, and diagnostic capabil
 - **ODE-based and non-ODE models** within the same modeling framework: algebraic structural models and mechanistic ODE systems share the same specification language.
 - **Multiple outcomes** in one model, including mixed outcome types (e.g., continuous and count outcomes jointly).
 - **Markov outcome models** in discrete and continuous time, covering both hidden Markov models, where the state is latent and drives an emission distribution (`DiscreteTimeDiscreteStatesHMM`, `ContinuousTimeDiscreteStatesHMM`, and the multivariate `MVDiscreteTimeDiscreteStatesHMM` / `MVContinuousTimeDiscreteStatesHMM`), and observed-state Markov models, where the state itself is the observation (`DiscreteTimeObservedStatesMarkovModel`, `ContinuousTimeObservedStatesMarkovModel`), including coarsed/set-valued observations (`CoarsedObservedStatesMarkovModel`). Dedicated parameter types `ProbabilityVector`, `DiscreteTransitionMatrix`, and `ContinuousTransitionMatrix` provide AD-compatible, automatically constrained representations of initial-state distributions and transition or rate matrices.
-- **Left-censored and interval-censored observations** through `censored(...)` in the observation model.
+- **Censored observations**: values beyond a limit through `censored(...)` in the observation model. Interval-censored observations need `interval_censored(...)` of CensoredDistributions.jl or an outcome type written by the user.
 
 ## Random-Effects Flexibility
 
