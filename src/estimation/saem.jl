@@ -4444,9 +4444,9 @@ end
     base = dist.uncensored
     lo, hi = dist.lower, dist.upper
     if lo !== nothing && y <= lo
-        return rand(rng, truncated(base; upper = lo)), base
+        return rand(rng, _outcome_truncated(base; upper = lo)), base
     elseif hi !== nothing && y >= hi
-        return rand(rng, truncated(base; lower = hi)), base
+        return rand(rng, _outcome_truncated(base; lower = hi)), base
     else
         return y, base
     end

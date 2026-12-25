@@ -8006,10 +8006,11 @@ function _container_logpdf(d::MixtureModel, y)
     return m == -Inf ? m : m + log(s)
 end
 
-# At a censoring bound the mass is a cdf, left to Distributions.
+# At a censoring bound the mass is a cdf (`_censored_mass`).
 function _container_logpdf(d::Distributions.Censored, y::Real)
     inside = (d.lower === nothing || y > d.lower) && (d.upper === nothing || y < d.upper)
-    return inside ? _component_logpdf(d.uncensored, y) : _censored_mass(d.uncensored, d.lower, d.upper, y)
+    inside || return _censored_mass(d.uncensored, d.lower, d.upper, y)
+    return _has_dual(d.uncensored) ? _component_logpdf(d.uncensored, y) : nothing
 end
 _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
@@ -8086,10 +8087,12 @@ function _logpdf_ad(d::Truncated, x::Real)
     d0 = d.untruncated
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return _outcome_logpdf(d0, x)
-    # plain numbers keep logcdf, which is finite below 1e-308 as well
-    d0 isa _OwnCdf && !(d.logtp isa AbstractFloat) && return _outcome_logpdf(d0, x) - d.logtp
-    lo_inf && return _outcome_logpdf(d0, x) - logcdf(d0, d.upper)
-    hi_inf && d0 isa ContinuousUnivariateDistribution && return _outcome_logpdf(d0, x) - logccdf(d0, d.lower)
+    # plain numbers keep the cdf itself, which is finite below 1e-308 as well
+    own = d0 isa _OwnCdf
+    own && !(d.logtp isa AbstractFloat) && return _outcome_logpdf(d0, x) - d.logtp
+    lo_inf && return _outcome_logpdf(d0, x) - (own ? _mass_log(d0, d.upper, Val(1)) : logcdf(d0, d.upper))
+    hi_inf && d0 isa ContinuousUnivariateDistribution &&
+        return _outcome_logpdf(d0, x) - (own ? _mass_log(d0, d.lower, Val(2)) : logccdf(d0, d.lower))
     return _outcome_logpdf(d0, x) - d.logtp
 end
 
