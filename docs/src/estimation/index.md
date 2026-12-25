@@ -72,6 +72,7 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `constants`: fix selected fixed effects to known values (specified on the natural, untransformed scale).
 - `constants_re`: fix selected random-effect levels to known values (available for mixed-effects methods only).
 - `penalty`: L2-style parameter penalties (not supported by `MCMC` or `VI`; use `MAP` for penalized estimation instead). In `SAEM` and `MCEM` a penalized parameter is updated numerically, never in closed form, and is not shifted by the automatic centering of additive random effects. A parameter with a finite user `lb`/`ub` is also excluded from that centering, and an `extra_objective` turns the centering off.
+- `extra_objective`: a function of the fixed effects on the natural scale whose value is added to the objective, for example a penalty from a published study (not supported by `BayesVEM`). See [Using Published Results](#Using-Published-Results).
 - `optim_kwargs` (a method constructor option of `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`): with finite bounds Optimization.jl wraps an Optim.jl optimizer in `Optim.Fminbox`, so `maxiters` limits the outer barrier rounds, not the inner iterations, and `reltol` and `abstol` act on the inner run of each round.
 - `ode_args`, `ode_kwargs`: extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver during likelihood evaluation. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
 - `serialization`: `EnsembleSerial()` or `EnsembleThreads()` for parallel evaluation across individuals. Other ensemble algorithms (`EnsembleDistributed()`, `EnsembleSplitThreads()`) raise an `ArgumentError`.
@@ -191,6 +192,146 @@ res_laplace_fixed = fit_model(
 ```
 
 A fixed level is conditioned on: it contributes the conditional likelihood of its observations, and its random-effect prior density is no longer added to the objective; only whether the fixed value lies in the support of the random-effect distribution is checked.
+
+## Using Published Results
+
+A small study often cannot determine every parameter, in particular the standard deviations (SDs) of the random effects. A published analysis of a similar population can add information, even when its individual data are not available. The keyword `extra_objective` adds the published result to the objective as a penalty.
+
+Use this only if you would also accept the individual data of the published study in your own fit. The penalty pulls the estimates towards the published values, also when these are wrong for your population. If the two populations have different SDs, the result can be worse than a fit to your own data alone.
+
+### Published Estimates with Standard Errors
+
+The example simulates an own study with 12 persons. The published numbers are invented.
+
+```julia
+using NoLimits
+using DataFrames
+using Distributions
+using Random
+using Statistics
+
+model_pk = @Model begin
+    @fixedEffects begin
+        CL = RealNumber(2.0, scale=:log)
+        V = RealNumber(20.0, scale=:log)
+        ω_CL = RealNumber(0.5, scale=:log)
+        ω_V = RealNumber(0.5, scale=:log)
+        σ = RealNumber(0.3, scale=:log)
+    end
+
+    @covariates begin
+        t = Covariate()
+    end
+
+    @randomEffects begin
+        η_CL = RandomEffect(Normal(0.0, ω_CL); column=:ID)
+        η_V = RandomEffect(Normal(0.0, ω_V); column=:ID)
+    end
+
+    @formulas begin
+        v = V * exp(η_V)
+        conc = 100 / v * exp(-CL * exp(η_CL) / v * t)
+        y ~ LogNormal(log(conc), σ)
+    end
+end
+
+rng = Xoshiro(2)
+df_pk = DataFrame(ID=Int[], t=Float64[], y=Float64[])
+for id in 1:12
+    cl = 3.0 * exp(0.3 * randn(rng))
+    v = 30.0 * exp(0.2 * randn(rng))
+    for t in [1.0, 4.0, 8.0, 12.0]
+        push!(df_pk, (id, t, 100 / v * exp(-cl / v * t + 0.15 * randn(rng))))
+    end
+end
+dm_pk = DataModel(model_pk, df_pk; primary_id=:ID, time_col=:t)
+
+# published estimate and its relative standard error (standard error / estimate)
+published = (ω_CL=(0.31, 0.12), ω_V=(0.21, 0.13))
+from_paper(θ) = sum((log(θ[k] / published[k][1]) / published[k][2])^2 for k in keys(published)) / 2
+
+res_paper = fit_model(dm_pk, NoLimits.Laplace(); extra_objective=from_paper)
+```
+
+`from_paper` is the negative log-density of a normal distribution on the log scale, without its constant. On the log scale the standard error is approximately the relative standard error. For a parameter that is not on the log scale, such as a covariate effect `b`, use `((θ.b - estimate) / se)^2 / 2`.
+
+- **Take only the SDs of the random effects**, as in the example, unless the populations are the same in every respect. Typical values such as `CL` often differ between populations, and the residual error depends on the assay.
+- **The published model must mean the same thing.** The SD of the clearance in a model with clearance and volume is not the SD of the elimination rate constant in a model with rate constants. Some publications report the variance ω² or a coefficient of variation in percent instead of the SD. Convert these values and their standard errors first.
+- **The standard errors must be published.** Do not guess them from the number of persons: the confidence intervals can then be too narrow.
+- The penalty ignores correlations between the published estimates. If the publication reports their covariance matrix, use the full quadratic form with its inverse instead.
+- `SAEM` and `MCEM` accept `extra_objective` too. Alternatively, `SAEMMAP` and `MCEMMAP` use priors that are declared in the model. The prior `LogNormal(log(p) + s^2, s)`, with the published value `p` and its relative standard error `s`, is the same penalty up to a constant.
+
+### Does the Published Population Fit the Own Data?
+
+Fit the model once more without the penalty and compare the objectives:
+
+```julia
+res_alone = fit_model(dm_pk, NoLimits.Laplace())
+
+Q = 2 * (get_objective(res_paper) - get_objective(res_alone))
+p_value = ccdf(Chisq(length(published)), Q)
+```
+
+If both populations have the same values of the penalized parameters, `Q` approximately follows a chi-square distribution with as many degrees of freedom as there are penalized parameters. `Q` is the statistic of Cochran's test for a meta-analysis [cochran1954combination](@cite) with two studies, the own one and the published one. A small `p_value`, for example below 0.05, says that the two studies disagree by more than their uncertainty explains.
+
+The check is a warning and not an automatic switch:
+
+- After a small `p_value`, compare the estimates of `res_alone` and `res_paper` for each penalized parameter, and compare the two study populations. An own SD that is estimated near zero does not speak against the publication: a small study often gives such an estimate by chance.
+- A large `p_value` does not prove that the populations agree. A small own study cannot detect every difference.
+- Both fits must reach their best optimum. Use several starting values, for example with [`Multistart`](multistart.md). A negative `Q` shows that the fit without the penalty did not reach it.
+- Use `Laplace`, `FOCEI` or `GHQuadrature` for the check. The objective of `SAEM` and `MCEM` is not the marginal likelihood, so its difference has no such meaning.
+- The chi-square distribution is an approximation. It is poor when an own SD is estimated near zero.
+
+### A Published Mean Curve
+
+Some publications show only the mean concentration at each time, with its standard error (the SD divided by the square root of the number of persons). The model value to compare with is the mean over the random effects. It is not the curve at `η = 0`, because the model is nonlinear in the random effects.
+
+```julia
+curve = (t=[2.0, 6.0, 10.0], mean=[2.75, 1.85, 1.26], se=[0.10, 0.07, 0.07])
+
+# mean over both random effects on a grid of standard normal values
+z = -5:0.4:5
+pz = pdf.(Normal(), z) ./ sum(pdf.(Normal(), z))
+function mean_conc(θ, t)
+    return exp(θ.σ^2 / 2) * sum(
+        pz[i] * pz[j] * 100 / (θ.V * exp(θ.ω_V * z[j])) *
+            exp(-θ.CL * exp(θ.ω_CL * z[i] - θ.ω_V * z[j]) / θ.V * t)
+        for i in eachindex(z), j in eachindex(z)
+    )
+end
+
+from_curve(θ) = sum(
+    ((curve.mean[k] - mean_conc(θ, curve.t[k])) / curve.se[k])^2 for k in eachindex(curve.t)
+) / (2 * length(curve.t))
+
+res_curve = fit_model(dm_pk, NoLimits.Laplace(); extra_objective=from_curve)
+```
+
+The factor `exp(σ^2 / 2)` belongs to the `LogNormal` outcome, whose mean is larger than its median. Leave it out for a `Normal` outcome. `mean_conc` must use the dose of the published study.
+
+The means at different times come from the same persons and are therefore correlated, but publications do not report this correlation. The division by the number of times in `from_curve` is a safe choice: whatever the correlation is, the curve then never counts for more than it is worth. Without the division the curve can count several times.
+
+- A mean curve informs mainly the typical values. It says little about the SDs of the random effects, so prefer published estimates when they exist.
+- The curve must be the arithmetic mean. For a geometric mean, compare the logarithms.
+- Because of the division, `Q` does not follow the chi-square distribution above. Compare the curve with the fit to the own data directly:
+
+```julia
+θ_alone = get_params(res_alone; scale=:untransformed)
+DataFrame(t=curve.t, published=curve.mean, se=curve.se, own_fit=[mean_conc(θ_alone, t) for t in curve.t])
+```
+
+If the differences are many standard errors large and all in one direction, do not use the curve. The fit to the own data is uncertain too, so a difference slightly above two standard errors is no proof.
+
+### Standard Errors
+
+```julia
+uq_paper = compute_uq(res_paper; method=:wald, vcov=:hessian)
+```
+
+`vcov=:hessian` counts the published result as data, as intended. It is what `vcov=:auto` selects for a `DataModel` without weights. The standard errors assume that the published population is the same as the own one.
+
+!!! warning "No sandwich standard errors with published data"
+    `vcov=:sandwich` counts `extra_objective` as a penalty: it adds curvature, but no variability. When it stands for data, the standard errors are too small, and `compute_uq` warns. A `DataModel` with `weights` or `likelihood_weights` accepts only `:sandwich`, so do not combine weights with published results when you need standard errors. See [Covariance Choice](../uncertainty-quantification/wald.md#Covariance-Choice).
 
 ## Fixed-Effects-Only Path
 
