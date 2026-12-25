@@ -504,6 +504,15 @@ end
     end
 end
 
+# The generic chart density of a Normal random effect doubled the time to compile nested derivatives.
+@testset "the log chart compiles for log-normal random effects only" begin
+    fx_laplace()
+    m = which(NoLimits._logpdf_alr, Tuple{Any, Any})
+    @test !any(mi -> Base.unwrap_unionall(mi.specTypes).parameters[2] <: Normal, Base.specializations(m))
+    @test NoLimits._logpdf_log(LogNormal(0.2, 0.5), [0.3]) ≈ logpdf(Normal(0.2, 0.5), 0.3)
+    @test_throws ArgumentError NoLimits._logpdf_log(Normal(), [0.3])
+end
+
 # Nested random effects (site, individual): a site batch is block-arrow structured.
 const _LAPLACE_OUTCOME_MODEL3 = @Model begin
     @fixedEffects begin

@@ -197,7 +197,7 @@ function _hess_prior_scalar(dm::DataModel, info::REBatchInfo, θ, b, cache, λ, 
         re, rinfo = _hess_re_names(dm)[ri], get_re_info(info)[ri]
         scalar, chart = get_is_scalar(rinfo), _is_chart(rinfo)
         S += _curvature_scalar(b[r], _inverse_root(W[r, r]), λ[r]) do v
-            chart ? _re_chart_prior_lp(dists, re, v, false, NamedTuple(), eltype(v)) :
+            chart ? _re_chart_prior_lp(rinfo.chart, dists, re, v, false, NamedTuple(), eltype(v)) :
                 _re_prior_lp(dists, re, scalar ? v[1] : v, false, NamedTuple(), eltype(v))
         end
     end

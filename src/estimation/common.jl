@@ -4044,7 +4044,7 @@ end
 # distribution finds it: more draws (about max_mean per batch on average at most) until every batch is clearly higher
 # than its quadrature value or not higher by tol. If one of them or the sum is higher, all are sampled, because the others
 # then often miss a little. A quadrature that has not settled is compared with a more precise sampled value.
-function _quadrature_checked(
+@once function _quadrature_checked(
         dm::DataModel, res::FitResult, v::Float64, parts, kw; settled = true, tol = 0.05, max_draws = 32_000, max_mean = 1000
     )
     isfinite(v) || return v
