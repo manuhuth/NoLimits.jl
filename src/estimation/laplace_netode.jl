@@ -398,6 +398,16 @@ _ns_seed(::Type{ForwardDiff.Dual{T, Float64, n}}, x, i, ::Val{n}) where {T, n} =
 _ns_seed(::Type{ForwardDiff.Dual{T, V, n}}, x, i, v::Val{n}) where {T, V <: ForwardDiff.Dual, n} =
     ForwardDiff.Dual{T}(_ns_seed(V, x, i, v), ForwardDiff.Partials(ntuple(k -> convert(V, Float64(k == i)), Val(n))))
 
+# Symbols outside of the differential equation. Weights used there need the usual route: most uses give a derivative that
+# is NaN (see `_ns_onepass`), but a comparison with NaN is just `false`.
+function _ns_other_syms(model)
+    syms = Set{Symbol}(get_formulas(model).ir.var_syms)
+    foreach(s -> union!(syms, s), values(get_re_syms(get_random(model))))
+    model.de.prede === nothing || union!(syms, model.de.prede.meta.syms)
+    model.de.initial === nothing || union!(syms, model.de.initial.ir.var_syms)
+    return syms
+end
+
 # Augmented solves of the batch at (θ, b) and the list of the state reads.
 function _ns_capture!(ctx, dm, info, θ, b, const_cache, cache, ::Type{D0}, vn) where {D0}
     foreach(st -> st.sol = nothing, ctx.stores)     # the solutions of the last batch
@@ -413,7 +423,7 @@ function _ns_capture!(ctx, dm, info, θ, b, const_cache, cache, ::Type{D0}, vn) 
     if isempty(ctx.wθ)
         # the weights in the right-hand side must be a fixed effect as it is
         st, slots = first(ctx.stores), ctx.slots
-        if all(n -> n isa Symbol && hasproperty(θ, n), slots.names)
+        if all(n -> n isa Symbol && hasproperty(θ, n), slots.names) && isdisjoint(slots.names, _ns_other_syms(get_model(dm)))
             ctx.wθ = reduce(vcat, [_flat_positions(θ, (n,)) for n in slots.names])
         end
         if θ[ctx.wθ] != [_laplace_value(st.vals[st.nu + j]) for j in slots.weights]

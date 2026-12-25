@@ -41,8 +41,8 @@ using SciMLBase
 
 ms = NoLimits.Multistart(;
     dists=NamedTuple(),
-    n_draws_requested=100,
-    n_draws_used=50,
+    n_draws_used=10,                 # starts that are fitted
+    n_draws_requested=10,            # candidates; more than n_draws_used turns screening on
     sampling=:random,                # :random or :lhs
     serialization=EnsembleThreads(), # controls parallelism across starts
     rng=nothing,                     # nothing: fresh Xoshiro(42) per fit_model call
@@ -133,7 +133,7 @@ The `n_draws_requested` and `n_draws_used` parameters control the two phases:
 
 If `n_draws_used` exceeds `n_draws_requested`, the number of requested draws is automatically increased to match and a warning is emitted.
 
-Setting `n_draws_requested == n_draws_used` disables screening: all candidates proceed directly to optimization without any pre-evaluation.
+With `n_draws_requested == n_draws_used` (the default, 10 starts) nothing is screened: all candidates proceed directly to optimization without any pre-evaluation.
 
 ## Scoring and Best-Run Selection
 

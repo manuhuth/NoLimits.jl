@@ -1,4 +1,4 @@
-# The sampler of `MCMC()` for models with random effects: NUTS that starts from a BayesVEM fit and moves in its coordinates.
+# `MCMC(; sampler = :bayesvem)` for models with random effects: NUTS that starts from a BayesVEM fit and moves in its coordinates.
 #
 # z: free fixed effects on the transformed scale; b_k: random effects of batch k (standardized for
 # non-Gaussian distributions). NUTS moves u = (u_0, u_1, ..., u_K):
@@ -264,40 +264,42 @@ function _beyond_scale(spec, pr, v)
     return any(enumerate(kinds)) do (i, k)
         a, b = k === :log ? (0.0, Inf) : NoLimits._is_logit_scale(k) ? NoLimits._logit_domain(k) : (-Inf, Inf)
         any((a - 1.0e-8, b + 1.0e-8)) do x
-            isfinite(x) && insupport(pr, v isa Real ? x : [j == i ? x : float(v[j]) for j in eachindex(v)])
+            isfinite(x) && _mcmc_insupport(pr, v isa Real ? x : [j == i ? x : float(v[j]) for j in eachindex(v)])
         end
     end
 end
 
-# The fit by this sampler, or `nothing` where the model or an option needs Turing's.
-function _mcmc_from_fit(dm::DataModel, method::MCMC, args, fit_kwargs::NamedTuple, priors, re_meta, lay)
+# Why this sampler cannot run the model or an option; `nothing` if it can.
+function _mcmc_from_fit_obstacle(dm::DataModel, method::MCMC, fit_kwargs::NamedTuple, priors, re_meta, infos)
     kw = method.turing_kwargs
     w = NoLimits.get_weights(dm)
-    infos = NoLimits._build_re_batch_infos(dm, fit_kwargs.constants_re)[2]
     fe = get_fixed(get_model(dm))
     θ, specs = get_θ0_untransformed(fe), Dict(spec.name => spec for spec in NoLimits.get_transforms(fe).forward.specs)
-    (
-        method.sampler !== nothing || method.adtype !== nothing || isempty(priors) || all(m -> isempty(m.levels), values(re_meta)) ||
-            fit_kwargs.extra_objective !== nothing || !(w === nothing || all(isone, w)) ||
-            !issubset(keys(kw), (:n_samples, :n_adapt, :n_chains, :nchains, :parallel, :progress, :verbose)) ||
-            any(n -> _beyond_scale(specs[n], priors[n], getproperty(θ, n)), keys(priors)) ||
-            # shortcut: dense map per batch, cubic in its random effects; use the blocks of independent levels to go beyond
-            maximum(get_n_b, infos) > 50
-    ) && return nothing
-    rng, θ0 = fit_kwargs.rng, fit_kwargs.theta_0_untransformed
-    shared = Base.structdiff(fit_kwargs, (penalty = 0, extra_objective = 0, store_data_model = 0, theta_0_untransformed = 0))
-    fallback(why) = (@warn "MCMC: $(why); using Turing's NUTS(0.75)."; nothing)
-    t0 = time()
-    fit = try
-        NoLimits.fit_model(dm, NoLimits.BayesVEM(); shared..., (θ0 === nothing ? (;) : (; theta_0_untransformed = θ0))...)
-    catch err
-        err isa InterruptException && rethrow()
-        return fallback("the BayesVEM fit to start from failed ($(NoLimits._brief_error_message(err)))")
+    method.adtype === nothing || return "it does not take an adtype"
+    isempty(priors) && return "all fixed effects are constants"
+    all(m -> isempty(m.levels), values(re_meta)) && return "constants_re fixes all random effects"
+    fit_kwargs.extra_objective === nothing || return "it does not support an extra_objective (or, in mcmc_refit, a penalty)"
+    w === nothing || all(isone, w) || return "it does not support weights"
+    known = (:n_samples, :n_adapt, :n_chains, :nchains, :parallel, :progress, :verbose)
+    other = setdiff(keys(kw), known)
+    isempty(other) || return "it does not know the turing_kwargs $(join(other, ", "))"
+    get(kw, :parallel, MCMCSerial()) isa Union{MCMCSerial, MCMCThreads} || return "parallel must be MCMCSerial() or MCMCThreads()"
+    for (n, pr) in Base.pairs(priors)
+        # The eigenvalues read off a draw have no fixed order, and the rotations have no bounded domain here.
+        pr isa NoLimits._StructuredLiePrior && return "$(n) is a covariance matrix with blocks or fixed eigenvalues"
+        _beyond_scale(specs[n], pr, getproperty(θ, n)) && return "the prior of $(n) has mass outside the domain of its scale"
     end
-    t_fit = time() - t0
+    # shortcut: dense map per batch, cubic in its random effects; use the blocks of independent levels to go beyond
+    maximum(get_n_b, infos) > 50 && return "more than 50 random effects belong to one group of linked individuals"
+    return nothing
+end
+
+# The density for every chain, the first map and the chain columns from a BayesVEM fit
+function _fit_densities(dm::DataModel, fit, priors, re_meta, lay, n_chains::Int; ode_args = (), ode_kwargs = NamedTuple())
+    fe = get_fixed(get_model(dm))
+    θ = get_θ0_untransformed(fe)
     pb = NoLimits._is_problem(fit)
     (; re_q, theta_q) = NoLimits.get_notes(fit)
-    n_samples, n_adapt, n_chains = Int(get(kw, :n_samples, 1000)), Int(get(kw, :n_adapt, 300)), _mcmc_n_chains(method)
     p, nb = pb.p, pb.nb
     ranges = [(o + 1):(o + n) for (o, n) in zip(p .+ cumsum(nb) .- nb, nb)]
     names, at = _fit_columns(dm, pb, priors, re_meta)
@@ -305,21 +307,46 @@ function _mcmc_from_fit(dm::DataModel, method::MCMC, args, fit_kwargs::NamedTupl
     outcome_side = intersect(NoLimits._flat_positions(θ, keys(priors)), NoLimits._theta_split_obs_re(dm, θ)[1])
     fs = map(1:n_chains) do _
         # shortcut: threads run the chains, not the individuals; thread _fit_likelihood! for large data on many cores
-        lc = build_ll_cache(dm; fit_kwargs.ode_args, fit_kwargs.ode_kwargs, serialization = EnsembleSerial(), force_saveat = true)
+        lc = build_ll_cache(dm; ode_args, ode_kwargs, serialization = EnsembleSerial(), force_saveat = true)
         outcome = pb.gauss ? _MCMCOutcome(dm, lc, copy(θ), outcome_side, fe, lay.axes, 1) : nothing
         _FitDensity(pb, re_q, lc, ranges, groups, outcome, lay, at, Dict{Int, Any}())
     end
     M = _FitMap([1:p, ranges...], vcat(theta_q.mean, zeros(sum(nb))), [Matrix(theta_q.scale), (Matrix(1.0I, n, n) for n in nb)...], zeros(sum(nb), p))
+    return fs, M, names
+end
+
+# Number of chains at a time
+_fit_n_tasks(kw, serialization, n_chains) =
+    serialization isa EnsembleThreads && !(get(kw, :parallel, nothing) isa MCMCSerial) ? min(n_chains, Threads.nthreads()) : 1
+
+function _mcmc_from_fit(dm::DataModel, method::MCMC, args, fit_kwargs::NamedTuple, priors, re_meta, lay)
+    kw = method.turing_kwargs
+    infos = NoLimits._build_re_batch_infos(dm, fit_kwargs.constants_re)[2]
+    stop(why) = throw(ArgumentError("MCMC: sampler = :bayesvem cannot be used: $(why). Use the default sampler, MCMC()."))
+    why = _mcmc_from_fit_obstacle(dm, method, fit_kwargs, priors, re_meta, infos)
+    why === nothing || stop(why)
+    rng, θ0 = fit_kwargs.rng, fit_kwargs.theta_0_untransformed
+    shared = Base.structdiff(fit_kwargs, (penalty = 0, extra_objective = 0, store_data_model = 0, theta_0_untransformed = 0))
+    t0 = time()
+    fit = try
+        NoLimits.fit_model(dm, NoLimits.BayesVEM(); shared..., (θ0 === nothing ? (;) : (; theta_0_untransformed = θ0))...)
+    catch err
+        err isa InterruptException && rethrow()
+        stop("the BayesVEM fit to start from failed ($(NoLimits._brief_error_message(err)))")
+    end
+    t_fit = time() - t0
+    fs, M, names = _fit_densities(dm, fit, priors, re_meta, lay, _mcmc_n_chains(method); fit_kwargs.ode_args, fit_kwargs.ode_kwargs)
+    n_samples, n_adapt, n_chains = Int(get(kw, :n_samples, 1000)), Int(get(kw, :n_adapt, 300)), length(fs)
     rngs = [Random.Xoshiro(s) for s in rand(rng, UInt64, n_chains)]
-    nt = fit_kwargs.serialization isa EnsembleThreads ? min(n_chains, Threads.nthreads()) : 1
+    nt = _fit_n_tasks(kw, fit_kwargs.serialization, n_chains)
     U = map(1:n_chains) do c        # draws of the fit
         for _ in 1:100
-            u = randn(rngs[c], p + sum(nb))
+            u = randn(rngs[c], length(M.w))
             isfinite(fs[c](_fit_map(M, u))[1]) && return reshape(u, :, 1)
         end
         return nothing
     end
-    any(isnothing, U) && return fallback("the posterior density is not finite at any draw of the BayesVEM fit")
+    any(isnothing, U) && stop("the posterior density is not finite at any draw of the BayesVEM fit")
     n1 = n_adapt ÷ 3        # warm-up, draws for the map, warm-up in the new map
     if n1 > 0
         NoLimits._greedy_foreach(n_chains, nt) do c, _

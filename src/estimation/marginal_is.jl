@@ -200,8 +200,8 @@ function _marginal_refine!(c::_MarginalIS, tol; max_draws::Int = 32_000, max_mea
     return c
 end
 
-# Index of the best estimate of cs and the log-likelihoods for the ranking (value of the best one plus the paired
-# differences). More draws until no other estimate can be better than the best by more than gap (difference plus 3 standard
+# Index of the best estimate of cs, the log-likelihoods for the ranking (value of the best one plus the paired
+# differences) and the estimates that can still be better, because the limits on the draws were reached. More draws until no other estimate can be better than the best by more than gap (difference plus 3 standard
 # errors). own: approximate log-likelihoods. An estimate that is not far behind by them also gets draws until every batch
 # has about 10 effective ones, because draws that all miss the mass of a batch give a value far too low.
 # shortcut: at most max_draws draws per batch, max_mean on average; upgrade when large data sets need closer comparisons
@@ -235,7 +235,8 @@ function _marginal_race!(cs::AbstractVector, own; gap = 0.5, max_draws::Int = 40
         drawn = sum(len(i, k) for i in eachindex(cs), k in 1:nbatches)
         if isempty(want) || drawn >= max_mean * length(cs) * nbatches
             v = _marginal_value(cs[best])
-            return best, [i == best ? v : v + min(d[i], -1.0e-9) for i in eachindex(cs)]
+            open = [i for i in eachindex(cs) if i != best && d[i] + 3 * sqrt(sum(D[i][2]; init = 0.0)) > gap]
+            return best, [i == best ? v : v + min(d[i], -1.0e-9) for i in eachindex(cs)], open
         end
         _mis_more!([(cs[j], k, n) for ((j, k), n) in sort!(collect(want); by = first)], length(cs[1].caches))
         tried = Set(best)

@@ -697,7 +697,7 @@ end
 
     # a start value for the matrix, and all of its entries in the posterior draws of `plot_vpc`
     res = fit_model(
-        dmΣ, MCMC(; turing_kwargs = (n_samples = 3, n_adapt = 2, progress = false));
+        dmΣ, MCMC(; sampler = NUTS(0.75), turing_kwargs = (n_samples = 3, n_adapt = 2, progress = false));
         theta_0_untransformed = θΣ, constants = (; b = 0.3), rng = Xoshiro(1)
     )
     @test all(isfinite, Array(NoLimits.get_chain(res)))
@@ -711,6 +711,33 @@ end
 # Turing's model of a fit, without sampling
 struct _ModelOnly <: Turing.Inference.AbstractSampler end
 Turing.sample(::AbstractRNG, model::Turing.DynamicPPL.Model, ::_ModelOnly, ::Integer; kw...) = throw(model)
+function _turing_model(dm; kw...)
+    return try
+        fit_model(dm, MCMC(; sampler = _ModelOnly()); kw...)
+    catch err
+        err isa Turing.DynamicPPL.Model ? err : rethrow()
+    end
+end
+
+# The hand-written gradient of `sampler = :bayesvem` against central differences. A wrong one would only cost speed.
+function _check_fit_gradient(dm; kw...)
+    ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    P = ext._MCMCDensity(_turing_model(dm; kw...))
+    fit = fit_model(dm, NoLimits.BayesVEM(); rng = Xoshiro(1), kw...)
+    (f,), M, _ = ext._fit_densities(dm, fit, P.thetaf.priors, P.re_meta, P.lay, 1)
+    for s in 1:3
+        y = ext._fit_map(M, 0.5 .* randn(Xoshiro(s), length(M.w)))
+        v, g = f(y)
+        @test isfinite(v)
+        h = 1.0e-5
+        fd = map(eachindex(y)) do i
+            e = h .* (eachindex(y) .== i)
+            (f(y .+ e)[1] - f(y .- e)[1]) / 2h
+        end
+        @test g ≈ fd rtol = 1.0e-6
+    end
+    return f
+end
 
 @testset "Gradient of the whole MCMC density against ForwardDiff" begin
     model = @Model begin
@@ -740,14 +767,8 @@ Turing.sample(::AbstractRNG, model::Turing.DynamicPPL.Model, ::_ModelOnly, ::Int
     df = DataFrame(ID = repeat(1:4; inner = 3), SITE = repeat([:A, :B]; inner = 6), t = repeat(0.0:2.0, 4))
     df.w, df.v, df.y = 0.5 .* df.ID, ifelse.(df.SITE .== :A, -0.3, 0.6), sin.(1:12)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    turing = try
-        fit_model(
-            dm, MCMC(; sampler = _ModelOnly()); constants = (; σ = 0.4), constants_re = (; κ = (; A = 1.1)),
-            extra_objective = θ -> θ.a^2 * θ.ω
-        )
-    catch err
-        err isa Turing.DynamicPPL.Model ? err : rethrow()
-    end
+    fixed = (; constants = (; σ = 0.4), constants_re = (; κ = (; A = 1.1)))
+    turing = _turing_model(dm; fixed..., extra_objective = θ -> θ.a^2 * θ.ω)
     DP, ext = Turing.DynamicPPL, Base.get_extension(NoLimits, :NoLimitsTuringExt)
     density = DP.LogDensityFunction(turing, DP.getlogjoint_internal, DP.LinkAll())
     f(x) = DP.LogDensityProblems.logdensity(density, x)
@@ -760,9 +781,11 @@ Turing.sample(::AbstractRNG, model::Turing.DynamicPPL.Model, ::_ModelOnly, ::Int
         @test lp ≈ f(x) rtol = 1.0e-12
         @test g ≈ ForwardDiff.gradient(f, x) rtol = 1.0e-10
     end
+    # log-normal effects: the density of `:bayesvem` differentiates the likelihood in the standardized effects
+    @test _check_fit_gradient(dm; fixed...).outcome === nothing
 end
 
-@testset "MCMC() samples from a BayesVEM fit" begin
+@testset "sampler = :bayesvem" begin
     Random.seed!(1)
     Ω = [0.3 0.1; 0.1 0.2]
     b = rand(MvNormal([1.0, -0.5], Ω), 10)
@@ -786,13 +809,13 @@ end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     fit(method; kw...) = fit_model(dm, method; rng = Xoshiro(1), kw...)
-    res = fit(MCMC())
+    res = fit(MCMC(; sampler = :bayesvem))
     chain = NoLimits.get_chain(res)
     @test size(chain, 1) == 1000 && size(chain, 3) == 4
     @test get_converged(res) === true
     @test NoLimits.get_diagnostics(res).convergence.rhat < 1.05
     @test get_notes(res).time_fit > 0
-    @test mean(chain[:acceptance_rate]) > 0.8       # a wrong gradient would reject
+    @test _check_fit_gradient(dm).outcome !== nothing
 
     # same columns, log density and posterior as Turing's sampler
     turing = fit(MCMC(; sampler = NUTS(0.75), turing_kwargs = (n_samples = 1000, n_adapt = 500, n_chains = 2, progress = false)))
@@ -814,14 +837,34 @@ end
         @test 0.75 < std(x) / std(y) < 1.33
     end
 
-    # one chain cannot show failure
-    short(; kw...) = MCMC(; turing_kwargs = (; n_samples = 20, n_adapt = 9, kw...))
-    one = @test_logs (:info, r"one chain") match_mode = :any fit(short(; n_chains = 1))
-    @test ismissing(get_converged(one))
-    @test_logs (:warn, r"not reliable") match_mode = :any fit(short())
-    # options of Turing's samplers, and a prior that the log scale would cut off
-    @test !haskey(get_notes(fit(short(; discard_adapt = true))), :time_fit)
+    # the default: one chain of Turing's sampler, with a report
+    short(; sampler = nothing, kw...) = MCMC(; sampler, turing_kwargs = (; n_samples = 20, n_adapt = 9, kw...))
+    one = @test_logs (:warn, r"not reliable") match_mode = :any fit(short())
+    @test NoLimits.get_sampler(one) isa NUTS && !haskey(get_notes(one), :time_fit)
+    @test size(NoLimits.get_chain(one), 1) == 20 && size(NoLimits.get_chain(one), 3) == 1
+    @test get_converged(one) === false && NoLimits.get_diagnostics(one).convergence.ess < 400
+    # the halves of a chain that drifts disagree
     ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    noise = randn(Xoshiro(1), 1000)
+    report(x) = ext._mcmc_convergence(dm, MCMCChains.Chains(reshape(x, :, 1, 1), [:σ]), 0)
+    @test report(noise).converged && !report(noise .+ (1:1000) ./ 200).converged
+
+    # what this sampler cannot do is refused
+    @test_throws r"discard_adapt" fit(short(; sampler = :bayesvem, discard_adapt = true))
+    @test_throws r"extra_objective" fit(short(; sampler = :bayesvem); extra_objective = θ -> 0.0)
+    @test_throws r"with random effects" fit_model(fx_nore_prior_dm(), short(; sampler = :bayesvem))
+    @test_throws r"sampler must be" MCMC(; sampler = :nuts)
+    @test MCMC(; sampler = "bayesvem").sampler === :bayesvem
+    tasks(; kw...) = ext._fit_n_tasks((; kw...), EnsembleThreads(), 4)
+    @test tasks(; parallel = MCMCSerial()) == 1
+    @test tasks() == tasks(; parallel = MCMCThreads()) == min(4, Threads.nthreads())
+    # the refit of another fit follows the same rule
+    lap = fit_model(dm, NoLimits.Laplace())
+    uq(; kw...) = compute_uq(lap; method = :mcmc_refit, mcmc_turing_kwargs = (; n_samples = 20, n_adapt = 9), mcmc_draws = 10, kw...)
+    @test NoLimits.get_uq_diagnostics(uq()).refit_sampler === nothing
+    @test size(NoLimits.get_uq_draws(uq(; mcmc_sampler = :bayesvem)), 1) == 10
+
+    # a prior that the log scale would cut off
     spec(k) = NoLimits.TransformSpec(:a, k, (1, 1), nothing)
     @test ext._beyond_scale(spec(:log), Normal(), 1.0) && ext._beyond_scale(spec(:logit), LogNormal(), 0.5)
     @test !ext._beyond_scale(spec(:log), LogNormal(), 1.0) && !ext._beyond_scale(spec(:identity), Normal(), 1.0)
