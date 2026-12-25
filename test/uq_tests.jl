@@ -1029,7 +1029,7 @@ end
     dfw = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.2, 0.3, 0.1, 0.2], w = [1.0, 1.0, 2.0, 2.0])
     resw = NoLimits.build_fit_result(
         DataModel(_UQ_RE_MODEL, dfw; primary_id = :ID, time_col = :t, weights = :w), NoLimits.Laplace(), θ;
-        kind = :laplace, objective = 0.0
+        kind = :frequentist_re, objective = 0.0
     )
     @test_throws ArgumentError compute_uq(resw; vcov = :cr3)
     res_saem = NoLimits.build_fit_result(_UQ_RE_DM, NoLimits.SAEM(), θ; kind = :saem, objective = 0.0)
