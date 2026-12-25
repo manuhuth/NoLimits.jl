@@ -945,7 +945,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     iteration, and a matrix that is not positive definite is dropped.
   - `:curvature`: that curvature is also carried above 12 parameters, and from the 20th M-step on only.
   - `:step_limit`: a parameter that the data do not determine cannot run off. A move of more than 1 on the transformed scale
-    in one numeric M-step is taken back if the M-step objective (a log-likelihood) is less than 0.1 worse without it
+    (on the `:identity` scale of more than `max(1, |θ|)`, unless the parameter stands inside `exp`) in one numeric M-step is taken back if the M-step objective (a log-likelihood) is less than 0.1 worse without it
     and not worse than at the start of the M-step.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
@@ -3390,7 +3390,9 @@ function _saem_level_pairs(
     # mean of component k of a random effect as written in its distribution
     # shortcut: a mean given as one vector parameter, MvNormal(μ, Ω), is not paired; pairs need its components for that
     function entry(re, k)
-        m = getproperty(exprs, re).args[2]
+        args = getproperty(exprs, re).args
+        length(args) > 1 || return 0     # Normal()
+        m = args[2]
         k == 0 && return m
         Meta.isexpr(m, :call, 2) && m.args[1] === :zeros && return 0
         return Meta.isexpr(m, :vect) && k <= length(m.args) ? m.args[k] : nothing
@@ -4272,7 +4274,7 @@ function _em_at_limit(label, fe, θt, names)
     ks = findall(isinf, collect(θt[names]))
     isempty(ks) && return Symbol[]
     at_limit = _flat_names_for_free(fe, names)[ks]
-    @info "$label: $(join(at_limit, ", ")) ended at a limit of its scale (0 on the log scale). The convergence checks leave it out, and it has no standard error on the transformed scale."
+    @info "$label: $(join(at_limit, ", ")) ended at a limit of its scale (0 on the log scale). The convergence checks leave it out, and it has no standard error."
     return at_limit
 end
 
@@ -7154,33 +7156,48 @@ function _saem_mixture_update!(m::_SAEMMixture, dm::DataModel, batch_infos, b_ch
     return _saem_mixture_mstep(m, m.stat, dm, θu, transform, inv_transform)
 end
 
-# Weights, means and SDs of the mixture (in the parameters of the model) that maximize Q at the statistics
+# Weights, means and SDs of the mixture (in the parameters of the model) that maximize Q at the statistics within the
+# declared bounds. A coordinate that leaves its bounds is held there and the others are maximized again: an SD belongs
+# to the mean that is kept. Empty when this is not a maximum; the numeric M-step with bounds then does the update.
 function _saem_mixture_mstep(m::_SAEMMixture, stat, dm::DataModel, θu, transform, inv_transform)
     θt = transform(θu)
     axs = getaxes(θt)
-    ix = reduce(vcat, [collect(ComponentArrays.label2index(θt, String(s))) for s in m.names])
+    x = Float64.(collect(θt))
+    lower, upper = map(collect, get_bounds_transformed(get_fixed(get_model(dm))))
+    all_ix = reduce(vcat, [collect(ComponentArrays.label2index(θt, String(s))) for s in m.names])
+    ix = copy(all_ix)     # the coordinates of z
     function f(z)
-        x = Vector{eltype(z)}(collect(θt))
-        x[ix] .= z
-        q = _saem_mixture_Q(getproperty(_saem_mixture_dists(dm, inv_transform(ComponentArray(x, axs))), m.re), stat)
+        xz = Vector{eltype(z)}(x)
+        xz[ix] .= z
+        q = _saem_mixture_Q(getproperty(_saem_mixture_dists(dm, inv_transform(ComponentArray(xz, axs))), m.re), stat)
         return isfinite(q) ? -q : oftype(q, Inf)
     end
-    z0 = Float64.(collect(θt)[ix])
     Optim = OptimizationOptimJL.Optim
-    z = try
-        Optim.minimizer(
-            Optim.optimize(
-                f, (G, z) -> ForwardDiff.gradient!(G, f, z), (H, z) -> ForwardDiff.hessian!(H, f, z), z0,
-                Optim.Newton(linesearch = LineSearches.BackTracking()), Optim.Options(iterations = 30, g_abstol = 1.0e-9)
+    while !isempty(ix)
+        z = try
+            Optim.minimizer(
+                Optim.optimize(
+                    f, (G, z) -> ForwardDiff.gradient!(G, f, z), (H, z) -> ForwardDiff.hessian!(H, f, z), x[ix],
+                    Optim.Newton(linesearch = LineSearches.BackTracking()), Optim.Options(iterations = 30, g_abstol = 1.0e-9)
+                )
             )
-        )
-    catch err
-        err isa InterruptException && rethrow()
-        return NamedTuple()
+        catch err
+            err isa InterruptException && rethrow()
+            return NamedTuple()
+        end
+        all(isfinite, z) || return NamedTuple()
+        x[ix] .= z
+        out = filter(i -> !(lower[i] <= x[i] <= upper[i]), ix)
+        isempty(out) && break
+        x[out] .= clamp.(x[out], lower[out], upper[out])
+        setdiff!(ix, out)
     end
-    all(isfinite, z) || return NamedTuple()
-    x = Float64.(collect(θt))
-    x[ix] .= z
+    held = setdiff(all_ix, ix)
+    if !isempty(held)     # Q must not rise from a bound into the box
+        append!(empty!(ix), held)
+        g = ForwardDiff.gradient(f, x[ix])
+        all(k -> x[ix[k]] == lower[ix[k]] ? g[k] >= -1.0e-8 : g[k] <= 1.0e-8, eachindex(g)) || return NamedTuple()
+    end
     θn = inv_transform(ComponentArray(x, axs))
     return NamedTuple{Tuple(m.names)}(Tuple(getproperty(θn, s) for s in m.names))
 end
@@ -7224,13 +7241,19 @@ function _saem_mixture_start(
     dist(m, θ) = getproperty(_saem_mixture_dists(dm, θ), m.re)
     comps(m, θ) = (d = dist(m, θ); (Distributions.probs(d), map(Distributions.params, Distributions.components(d))))
     with(θ, new) = (θ = copy(θ); foreach(s -> setproperty!(θ, s, getfield(new, s)), keys(new)); θ)
-    θ1 = θ0
-    for m in mix
-        w, ps = comps(m, θ0)
+    # one normal distribution with the mean and variance of the mixture at θ
+    function merged(m, θ1, θ)
+        w, ps = comps(m, θ)
         μ = sum(w .* first.(ps))
         v = sum(w .* (last.(ps) .^ 2 .+ abs2.(first.(ps) .- μ)))
-        θ1 = with(θ1, _saem_mixture_mstep(m, repeat([1, μ, v + μ^2]; inner = length(w)) ./ length(w), dm, θ1, maps...))
+        return with(θ1, _saem_mixture_mstep(m, repeat([1, μ, v + μ^2]; inner = length(w)) ./ length(w), dm, θ1, maps...))
     end
+    equal(m, θ) = (ps = comps(m, θ)[2]; all(q -> all(isapprox.(q, first(ps); rtol = 1.0e-4, atol = 1.0e-8)), ps))
+    θ1 = θ0
+    for m in mix
+        θ1 = merged(m, θ1, θ0)
+    end
+    θs, single = θ1, filter(m -> equal(m, θ1), mix)
     fit = try
         _fit_model(
             dm, Laplace(); theta_0_untransformed = θ1, constants, constants_re, penalty, ode_args, ode_kwargs,
@@ -7241,6 +7264,10 @@ function _saem_mixture_start(
         return θ0
     end
     θ1 = get_params(fit; scale = :untransformed)
+    # with bounds the optimizer does not keep the symmetry, and the components can part, also with an SD of almost 0
+    for m in single
+        equal(m, θ1) || (θ1 = merged(m, with(θ1, NamedTuple(s => getproperty(θs, s) for s in m.names)), θ1))
+    end
     draws = sample_random_effect_draws(dm, θ1; n_samples = 200, constants_re, ode_args, ode_kwargs, serialization, rng)
     _, infos, _ = _build_re_batch_infos(dm, _normalize_constants_re(dm, constants_re))
     θn = θ1

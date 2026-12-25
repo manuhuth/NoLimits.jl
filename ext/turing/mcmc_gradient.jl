@@ -129,7 +129,7 @@ end
 
 function _level_dist(P, θv, zq, re, rep)
     θ = _symmetrize_psd_params(NoLimits._theta_with(θv, P.q, zq), P.thetaf.fe)
-    return getproperty(P.builder(θ, P.covs[rep], P.funs, P.helpers), re)
+    return NoLimits._trunc_finite(getproperty(P.builder(θ, P.covs[rep], P.funs, P.helpers), re))
 end
 
 _pullback(out, gf) = out[1] + dot(gf, view(out, 2:length(out)))
