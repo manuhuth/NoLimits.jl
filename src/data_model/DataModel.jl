@@ -1094,6 +1094,21 @@ function _probe_random_effects(model, const_cov::NamedTuple)
     return ComponentArray(NamedTuple(pairs))
 end
 
+# The state of a recursion replaces covariates by name. With any other name the formulas would
+# silently use the placeholder column.
+function _validate_recursion(model, const_cov::NamedTuple)
+    helpers = get_helper_funs(model)
+    _has_recursion(helpers) || return nothing
+    haskey(helpers, :recursion_start) || error("A recursion over the rows needs the helper `recursion_start` beside `recursion_update`.")
+    pre = calculate_prede(model, get_θ0_untransformed(model.fixed.fixed), _probe_random_effects(model, const_cov), const_cov)
+    cov = get_covariates(model)
+    allowed = setdiff(cov.varying, cov.dynamic, [:t])
+    bad = setdiff(keys(helpers.recursion_start(pre, const_cov)), allowed)
+    isempty(bad) ||
+        error("`recursion_start` returns the state(s) $(join(bad, ", ")), which @covariates does not declare as `Covariate()`. @formulas reads a state under the name of such a covariate: declare `$(first(bad)) = Covariate()` and add a column to the data, or use the name of a declared one ($(isempty(allowed) ? "none" : join(allowed, ", "))).")
+    return nothing
+end
+
 function _probe_varying_covariates(covariates, df, rows, obs_row::Int, time_col::Symbol)
     vary = _build_vary_cov(covariates, df, rows, [obs_row], time_col, true)
     dyn = _build_dyn_cov(covariates, df, rows, time_col)
@@ -1457,7 +1472,7 @@ function _formula_time_queries(model, state_names, signal_names, cov)
     out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
     name_set = Set{Symbol}(vcat(state_names, signal_names))
     isempty(name_set) && return out
-    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic, keys(get_helper_funs(model)))
     vc_syms = Set{Symbol}(cov.varying)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     for (y, exs, all_rows) in _outcome_exprs(get_formulas_ir(model.formulas.formulas))
@@ -1545,7 +1560,7 @@ function _param_time_calls(model)
     de === nothing && return out
     name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
     cov = get_covariates(model)
-    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic, keys(get_helper_funs(model)))
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     ir = get_formulas_ir(model.formulas.formulas)
     vc_syms = Set{Symbol}(cov.varying)
@@ -2072,7 +2087,9 @@ _has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszer
 # Non-DE models ignore event rows, so their RE levels come from observation rows only.
 _re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
 
-@once function _build_re_groups(model, df, rows)
+# called for every individual: compiled once with the package, as `_build_individual`
+function _build_re_groups(model, df, rows)
+    @nospecialize
     groups = get_re_groups(model.random.random)
     re_names = get_re_names(model.random.random)
     pairs = Pair{Symbol, Any}[]
@@ -2361,6 +2378,92 @@ function _check_re_correlation(dm::DataModel, what)
     )
 end
 
+# One individual with its observation rows, from the constants `q` of the loop in the constructor. Not specialized,
+# so that it is compiled once with the package and not for every model: the constructor itself is interpreted.
+function _build_individual(model, df, config, q, id, rows, bad_ids, bad_tmin, truncated_infusions)
+    @nospecialize
+    (; time_col, evid_col, obs_cols, t0) = config
+    (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, fdyn_q) = q
+    tvals = _get_col(df, time_col)[rows]
+    _validate_dynamic_covariates(cov, df, rows, tvals, id)
+    if evid_col === nothing
+        obs_rows = rows
+    else
+        evid = _get_col(df, evid_col)[rows]
+        obs_rows = rows[findall(==(0), evid)]
+    end
+    obs = _build_obs(df, rows, obs_rows, obs_cols, masked_obs)
+    vary = _build_vary_cov(cov, df, rows, obs_rows, time_col, include_t)
+    scored_outcomes === nothing ||
+        (vary = merge(vary, NamedTuple{(_SCORED_KEY,)}((_scored_rows(obs, scored_outcomes),))))
+    dyn = _build_dyn_cov(cov, df, rows, time_col)
+    series = IndividualSeries(obs, vary, dyn)
+    const_cov = _build_const_cov(cov, df, rows)
+    # Integration start defaults to `t0` (0.0) so the initial conditions are applied
+    # at t = 0 even when the first observation is later; `t0 = nothing` recovers the
+    # legacy behaviour of starting at the first data time. The lower bound is never
+    # raised above the data (extended down to `t0`, not truncated).
+    lo = minimum(tvals)
+    start = t0 === nothing ? lo : min(oftype(lo, t0), lo)
+    tmax = isempty(time_offsets) ? maximum(tvals) : maximum(tvals) + maximum(time_offsets)
+    # Formula times known now are checked per outcome on the observation rows where
+    # that outcome is observed (#512); on the others the formulas clamp them into the
+    # span. Only a time before the actual integration start is invalid; later times
+    # extend the span, so the solution is not extrapolated past its end (#533).
+    if !isempty(tqueries) && !isempty(obs_rows)
+        q_lo, q_hi, q_y = _formula_query_range(
+            tqueries, df, obs_rows, vary, dyn, _get_col(df, time_col)[obs_rows], const_cov
+        )
+        if q_lo < start
+            push!(bad_ids, id)
+            bad_tmin[id] = (q_lo, float(start), q_y)
+        end
+        tmax = max(tmax, q_hi)
+    end
+    tspan = isempty(time_offsets) && isempty(tqueries) ? (start, tmax) : (float(start), float(tmax))
+    # Flat state layout for CMT mapping (vector states occupy several elements);
+    # `nothing` when there are no events or the initial state cannot be probed.
+    layout = (evid_col === nothing || model.de.de === nothing) ? nothing :
+        _de_state_layout(model, const_cov)
+    callbacks = _build_callbacks(
+        model, df, rows, config, tspan[1], tspan[2], id,
+        truncated_infusions, layout
+    )
+    _has_ss(callbacks) && _de_reads_time(model.de.de) &&
+        error("SS = 1 needs a @DifferentialEquation that does not read t (also not in switches such as ifelse(t > tlag, ...) or through covariates w(t)).")
+    if !isempty(de_dyn) && tspan[1] < minimum(tvals) && off_min >= 0
+        error("The integration starts at t0 = $(tspan[1]) for individual $(id), before the first row at t = $(minimum(tvals)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation cannot be extrapolated before that row. Pass t0 = nothing to start at the first row, or add a covariate row at t = $(tspan[1]).")
+    end
+    if !isempty(de_dyn) && tspan[1] < minimum(tvals)
+        error("Formulas request times earlier than the dynamic covariate support for individual $(id): the integration span starts at t=$(tspan[1]) (smallest formula time offset $(off_min)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[1]), or change the formula offset (or t0) so that the integration starts at or after $(minimum(tvals)).")
+    end
+    if !isempty(de_dyn) && tspan[2] > maximum(tvals)
+        error("Formulas request times later than the dynamic covariate support for individual $(id): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
+    end
+    if !isempty(fdyn_q) && !isempty(obs_rows)
+        tobs_f = _get_col(df, time_col)[obs_rows]
+        for (y, names, offs, all_rows) in fdyn_q
+            ycol = _get_col(df, y)
+            ks = [k for k in eachindex(obs_rows) if all_rows || !ismissing(ycol[obs_rows[k]])]
+            isempty(ks) && continue
+            lo_f = minimum(tobs_f[ks]) + minimum(offs)
+            hi_f = maximum(tobs_f[ks]) + maximum(offs)
+            if lo_f < minimum(tvals) || hi_f > maximum(tvals)
+                error("Formulas request the dynamic covariate(s) $(join(names, ", ")) at shifted times outside their support for individual $(id): on the rows where outcome $(y) is observed the shifted calls reach [$(lo_f), $(hi_f)], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+            end
+        end
+    end
+    # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE
+    # right-hand side; the adaptive controller only respects it if told (#309).
+    tstops = isempty(de_dyn) ? Float64[] :
+        Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
+    knots = _dyn_knots(cov, df, rows, tvals, de_dyn)
+    re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
+    cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
+    saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
+    return Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops, knots), obs_rows
+end
+
 """
     DataModel(model, df; primary_id, time_col, evid_col, amt_col, rate_col, cmt_col,
               serialization) -> DataModel
@@ -2537,87 +2640,10 @@ DataModel(model, df; kwargs...)
     bad_ids = Any[]
     bad_tmin = Dict{Any, Tuple{Float64, Float64, Symbol}}()
     truncated_infusions = Tuple{Any, Any, Any}[]
+    q = (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, fdyn_q)
     for (i, rows) in enumerate(groups)
-        tvals = _get_col(df, time_col)[rows]
-        _validate_dynamic_covariates(cov, df, rows, tvals, keys_sorted[i])
-        if evid_col === nothing
-            obs_rows = rows
-        else
-            evid = _get_col(df, evid_col)[rows]
-            obs_rows = rows[findall(==(0), evid)]
-        end
-        obs_groups[i] = obs_rows
-        obs = _build_obs(df, rows, obs_rows, obs_cols, masked_obs)
-        vary = _build_vary_cov(cov, df, rows, obs_rows, time_col, include_t)
-        scored_outcomes === nothing ||
-            (vary = merge(vary, NamedTuple{(_SCORED_KEY,)}((_scored_rows(obs, scored_outcomes),))))
-        dyn = _build_dyn_cov(cov, df, rows, time_col)
-        series = IndividualSeries(obs, vary, dyn)
-        const_cov = _build_const_cov(cov, df, rows)
-        # Integration start defaults to `t0` (0.0) so the initial conditions are applied
-        # at t = 0 even when the first observation is later; `t0 = nothing` recovers the
-        # legacy behaviour of starting at the first data time. The lower bound is never
-        # raised above the data (extended down to `t0`, not truncated).
-        lo = minimum(tvals)
-        start = t0 === nothing ? lo : min(oftype(lo, t0), lo)
-        tmax = isempty(time_offsets) ? maximum(tvals) : maximum(tvals) + maximum(time_offsets)
-        # Formula times known now are checked per outcome on the observation rows where
-        # that outcome is observed (#512); on the others the formulas clamp them into the
-        # span. Only a time before the actual integration start is invalid; later times
-        # extend the span, so the solution is not extrapolated past its end (#533).
-        if !isempty(tqueries) && !isempty(obs_rows)
-            q_lo, q_hi, q_y = _formula_query_range(
-                tqueries, df, obs_rows, vary, dyn, _get_col(df, time_col)[obs_rows], const_cov
-            )
-            if q_lo < start
-                id_val = keys_sorted[i]
-                push!(bad_ids, id_val)
-                bad_tmin[id_val] = (q_lo, float(start), q_y)
-            end
-            tmax = max(tmax, q_hi)
-        end
-        tspan = isempty(time_offsets) && isempty(tqueries) ? (start, tmax) : (float(start), float(tmax))
-        # Flat state layout for CMT mapping (vector states occupy several elements);
-        # `nothing` when there are no events or the initial state cannot be probed.
-        layout = (evid_col === nothing || model.de.de === nothing) ? nothing :
-            _de_state_layout(model, const_cov)
-        callbacks = _build_callbacks(
-            model, df, rows, config, tspan[1], tspan[2], keys_sorted[i],
-            truncated_infusions, layout
-        )
-        _has_ss(callbacks) && _de_reads_time(model.de.de) &&
-            error("SS = 1 needs a @DifferentialEquation that does not read t (also not in switches such as ifelse(t > tlag, ...) or through covariates w(t)).")
-        if !isempty(de_dyn) && tspan[1] < minimum(tvals) && off_min >= 0
-            error("The integration starts at t0 = $(tspan[1]) for individual $(keys_sorted[i]), before the first row at t = $(minimum(tvals)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation cannot be extrapolated before that row. Pass t0 = nothing to start at the first row, or add a covariate row at t = $(tspan[1]).")
-        end
-        if !isempty(de_dyn) && tspan[1] < minimum(tvals)
-            error("Formulas request times earlier than the dynamic covariate support for individual $(keys_sorted[i]): the integration span starts at t=$(tspan[1]) (smallest formula time offset $(off_min)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[1]), or change the formula offset (or t0) so that the integration starts at or after $(minimum(tvals)).")
-        end
-        if !isempty(de_dyn) && tspan[2] > maximum(tvals)
-            error("Formulas request times later than the dynamic covariate support for individual $(keys_sorted[i]): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
-        end
-        if !isempty(fdyn_q) && !isempty(obs_rows)
-            tobs_f = _get_col(df, time_col)[obs_rows]
-            for (y, names, offs, all_rows) in fdyn_q
-                ycol = _get_col(df, y)
-                ks = [k for k in eachindex(obs_rows) if all_rows || !ismissing(ycol[obs_rows[k]])]
-                isempty(ks) && continue
-                lo_f = minimum(tobs_f[ks]) + minimum(offs)
-                hi_f = maximum(tobs_f[ks]) + maximum(offs)
-                if lo_f < minimum(tvals) || hi_f > maximum(tvals)
-                    error("Formulas request the dynamic covariate(s) $(join(names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): on the rows where outcome $(y) is observed the shifted calls reach [$(lo_f), $(hi_f)], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
-                end
-            end
-        end
-        # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE
-        # right-hand side; the adaptive controller only respects it if told (#309).
-        tstops = isempty(de_dyn) ? Float64[] :
-            Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
-        knots = _dyn_knots(cov, df, rows, tvals, de_dyn)
-        re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
-        cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
-        saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
-        individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops, knots)
+        individuals[i], obs_groups[i] =
+            _build_individual(model, df, config, q, keys_sorted[i], rows, bad_ids, bad_tmin, truncated_infusions)
     end
 
     if !isempty(truncated_infusions)
@@ -2640,6 +2666,7 @@ DataModel(model, df; kwargs...)
     # dispatches dynamically. `Union{T} === T`, so homogeneous data is unaffected.
     individuals = isempty(individuals) ? individuals :
         convert(Vector{Union{unique(map(typeof, individuals))...}}, individuals)
+    isempty(individuals) || _validate_recursion(model, get_const_cov(first(individuals)))
     pairing = re_correlation === nothing ? _build_pairing(individuals, model) :
         PairingInfo(ones(Int, length(individuals)), [collect(eachindex(individuals))])
     id_index = Dict{Any, Int}((keys_sorted[i] => i) for i in eachindex(keys_sorted))
@@ -2765,7 +2792,7 @@ function get_closed_form_plan(dm::DataModel)
                     "closed_form=:diagonal requires the whole ODE system to be diagonal, " *
                     "constant-coefficient linear with constant forcing, but this " *
                     "@DifferentialEquation is not. Use closed_form=:auto (also covers " *
-                    "whole two-state linear systems), :all, or :off."
+                    "most linear systems of up to eight states), :all, or :off."
                 )
         else
             error("closed_form must be :auto, :off, :all, or :diagonal; got $(repr(mode)).")

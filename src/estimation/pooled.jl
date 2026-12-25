@@ -208,6 +208,7 @@ function _pooled_plugin_strategies(
     strategies = Any[]
     for re in re_names
         dist = getproperty(dists, re)
+        _check_class_mean(re, dist, "Pooled", "Laplace, FOCEI, GHQuadrature, SAEM or MCEM")
         # Flows are checked before the generic mean probe: a flow's `mean` (added for
         # direct API use) re-samples fresh draws every call, which would break the
         # branch-stable, iteration-stable plug-in this loop is supposed to fix once.

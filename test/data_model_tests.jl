@@ -2409,3 +2409,9 @@ end
     sim(d) = simulate_data(d; rng = Random.Xoshiro(4))
     @test isequal(sim(mk(ok)), sim(mk(ok; likelihood_weights = :w)))
 end
+
+@testset "code that runs for every individual is not interpreted" begin
+    for f in (:_build_individual, :_build_re_groups)
+        @test parentmodule(only(methods(getfield(NoLimits, f)))) === NoLimits   # not the module of `@once`
+    end
+end

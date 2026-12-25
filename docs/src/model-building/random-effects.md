@@ -268,6 +268,7 @@ classes = round.(Int, get_random_effects(res).class.class_1)     # most probable
 ```
 
 - Read the class as `class < 1.5` with two classes, or as `round(Int, class)`. Do not use its value as a number.
+- The mean of the class numbers is no class. `predict` therefore stops with the default `re_mode = :population`; use `:marginal`, or `:ebe` for individuals of the fit. In the same way `fit_cv` needs `unseen_re_mode = :montecarlo` for new individuals, and `Pooled` does not accept a `LatentClass`.
 - Exchanging the classes gives the same likelihood. Start values that differ between the classes, and [Multistart](../estimation/multistart.md), help to reach the best solution.
 - Fits take longer than without a mixture, because each component has its own mode.
 - **Several levels in one batch**: a mixture can stand beside an effect that several levels share, such as a site effect. A `LatentClass` cannot for `Laplace`, `FOCEI` and `GHQuadrature`, which stop with an error; use `SAEM`.

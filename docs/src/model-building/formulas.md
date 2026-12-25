@@ -556,8 +556,9 @@ res = fit_model(dm, NoLimits.FOCEI())
 - `recursion_start(pre, cc)` returns the state of the first row, a `NamedTuple` of numbers or vectors.
 - `recursion_update(state, pre, cc, row_prev, y_prev, row)` returns the state of the next row. It must return the same names.
 - `pre` holds the `@preDifferentialEquation` variables. Parameters and random effects reach the recursion only through them. `cc` holds the constant covariates, `row_prev` and `row` the varying covariates of the two rows (including `t`), and `y_prev` the outcomes of the row before, which can be `missing`.
-- In `@formulas`, the entries of the state replace the varying covariates of the same names. Declare each one as `Covariate()` and add a column to the data. Its values are not used.
+- In `@formulas`, the entries of the state replace the varying covariates of the same names. Declare each one as `Covariate()` and add a column to the data. Its values are not used. A state without such a covariate is an error.
 - Only observation rows count, in the order of the data.
+- A state can be the time at which a differential equation is read, for example `x(last)`. In a model with a recursion, all times that contain a `Covariate()` other than `t` are checked at evaluation, like times that depend on parameters: they do not extend the integration window, and a time outside of it gives a likelihood of `-Inf`.
 - **Estimators**: all estimators accept a recursion.
 - `simulate_data` works and follows the simulated outcomes, and so do `compute_uq`, `get_marginal_likelihood` and `compute_shrinkage`. Tools that evaluate one row alone stop with an error: `predict`, `get_residuals`, `fit_cv`, and the plots of fits, residuals, observation distributions and visual predictive checks.
 

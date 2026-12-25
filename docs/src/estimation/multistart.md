@@ -62,7 +62,7 @@ ms = NoLimits.Multistart(;
 
 **Phase 1 - Screening.** All `n_draws_requested` candidates are evaluated cheaply by computing the observation log-likelihood with the random effects at their prior means (no random-effects optimization) using a pre-compiled ODE and covariate cache. Candidates are ranked by this screening log-likelihood and the top `n_draws_used` are selected via a partial sort - no full optimization is performed during this phase.
 
-**Phase 2 - Optimization.** The selected `n_draws_used` candidates are passed to the wrapped fitting method as independent starting points. Each run produces a full `FitResult`. The run with the best final objective is returned as the best result.
+**Phase 2 - Optimization.** The selected `n_draws_used` candidates are passed to the wrapped fitting method as independent starting points. Each run produces a full `FitResult`. The best run is returned: for `Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` the one with the highest marginal log-likelihood at its estimate, otherwise the one with the best final objective (see below).
 
 If `n_draws_requested == n_draws_used`, Phase 1 is skipped entirely - no screening cache is built and all candidates proceed directly to optimization.
 
