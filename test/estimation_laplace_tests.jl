@@ -598,13 +598,48 @@ end
     θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed)
     for method in (NoLimits.Laplace(), NoLimits.FOCEI())
         v, g = NoLimits.objective_and_gradient(method, dm, θ)
-        @test abs(v) ≈ abs(closed(collect(θ))) rtol = 1.0e-8
-        @test sign(v) .* collect(g) ≈ sign(closed(collect(θ))) .* ForwardDiff.gradient(closed, collect(θ)) rtol = 1.0e-6
+        @test v ≈ -closed(collect(θ)) rtol = 1.0e-8
+        @test collect(g) ≈ -ForwardDiff.gradient(closed, collect(θ)) rtol = 1.0e-6
     end
     @test_throws "does not support `re_correlation`" fit_model(dm, NoLimits.SAEM())
     @test_throws "does not support `re_correlation`" simulate_data(dm)
     @test_throws "not positive definite" build((; η = (levels, ones(7, 7))))
     @test_throws "occur in the data but not in" build((; η = (levels[2:end], K0[2:end, 2:end])))
+end
+
+# Given the classes a linear normal model is exact, so the marginal is a sum over them.
+@testset "LatentClass: the sum over the classes" begin
+    model = @Model begin
+        @fixedEffects begin
+            p = RealNumber(0.3; scale = :logit)
+            d = RealNumber(1.5)
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            cl = RandomEffect(LatentClass([1 - p, p]); column = :ID)
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal((cl < 1.5 ? 0.0 : d) + η, σ)
+        end
+    end
+    df = fx_re_df()
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed)
+    exact(v) = sum(groupby(df, :ID)) do g
+        n = nrow(g)
+        V = Symmetric(v[3]^2 * I + fill(v[4]^2, n, n))
+        log((1 - v[1]) * pdf(MvNormal(zeros(n), V), g.y) + v[1] * pdf(MvNormal(fill(v[2], n), V), g.y))
+    end
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        @test v ≈ exact(collect(θ)) rtol = 1.0e-3
+        @test collect(g) ≈ ForwardDiff.gradient(exact, collect(θ)) rtol = 1.0e-2
+    end
 end
 
 # #408: nested REs (ID + SITE) make each site a block-arrow batch; its structured path
@@ -1124,6 +1159,12 @@ end
         o, ot = (evaluate_objective(d, m; theta = θ, serialization = _SER) for d in (dm, dmt))
         @test o ≈ ot rtol = 1.0e-8
     end
+    # the warm starts draw log V and log k
+    margs = map((dm, dmt)) do d
+        info = only(NoLimits._build_re_chart_batch_infos(d, NamedTuple(); logs = true)[2])
+        NoLimits._laplace_prior_marginals(d, info, θ, build_ll_cache(d), nothing)
+    end
+    @test margs[1] == margs[2]
 
     # Every public function that reads or solves modes gives the same numbers for both forms: the
     # modes of the first one are modes of log V and log k. Without noise σ would go to 0 in the fits.
@@ -1139,8 +1180,7 @@ end
         sample_random_effects = (d, r, m) -> re(d, sample_random_effects(r; n_samples = 3, rng = Xoshiro(4))),
         compute_uq_hessian = (d, r, m) -> wald(r, :hessian),
         compute_uq_sandwich = (d, r, m) -> wald(r, :sandwich),
-        # not implemented for FOCEI
-        compute_uq_profile = (d, r, m) -> m isa NoLimits.FOCEI ? Float64[] : (u = NoLimits.get_uq_intervals(compute_uq(r; method = :profile); scale = :transformed, as_component = false); [u.lower; u.upper]),
+        compute_uq_profile = (d, r, m) -> (u = NoLimits.get_uq_intervals(compute_uq(r; method = :profile); scale = :transformed, as_component = false); [u.lower; u.upper]),
         compute_shrinkage = (d, r, m) -> [s.shrinkage for s in NoLimits.compute_shrinkage(r)],
         identifiability_report = (d, r, m) -> log(NoLimits.identifiability_report(r).condition_number),
         predict = (d, r, m) -> reduce(vcat, [NoLimits.predict(r, df; re_mode = k).prediction for k in (:ebe, :reestimate)]),
@@ -1156,7 +1196,9 @@ end
     for m in (NoLimits.Laplace(), NoLimits.FOCEI())
         fits = map(d -> fit_model(d, m; serialization = _SER, rng = Xoshiro(1)), (dm, dmt))
         @testset "$(name)" for (name, f) in Base.pairs(readers)
-            @test isapprox(f(dm, fits[1], m), f(dmt, fits[2], m); rtol = 1.0e-3, nans = true)
+            m isa NoLimits.FOCEI && name === :compute_uq_profile && continue   # not implemented
+            a, b = f(dm, fits[1], m), f(dmt, fits[2], m)
+            @test !isempty(a) && all(isfinite, a) && isapprox(a, b; rtol = 1.0e-3)
         end
     end
 end

@@ -4806,6 +4806,9 @@ function _commit_warm!(ebe_cache::_LaplaceCache)
     return nothing
 end
 
+# Log-normal effects are searched in log b.
+_chart_marginal(d, info) = info.chart === :log ? Normal(Distributions.params(d)...) : d
+
 # Prior marginal of every coordinate of a batch's b, or `nothing` when one has none.
 function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, cache::_LLCache, tctx)
     nb = get_n_b(batch_info)
@@ -4825,12 +4828,12 @@ function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, ca
             r = get_ranges(info)[li]
             if get_is_scalar(info)
                 dist isa Distributions.UnivariateDistribution || return nothing
-                out[first(r)] = dist
+                out[first(r)] = _chart_marginal(dist, info)
             else
                 for (j, k) in enumerate(r)
                     m = _laplace_marginal_mvnormal(dist, j)
                     m === nothing && return nothing
-                    out[k] = m
+                    out[k] = _chart_marginal(m, info)
                 end
             end
         end
