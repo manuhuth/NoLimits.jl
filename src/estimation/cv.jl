@@ -113,6 +113,7 @@ function _rebuild_dm(dm_ref::DataModel, df_sub::AbstractDataFrame)
         primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col,
         rate_col = cfg.rate_col, cmt_col = cfg.cmt_col, t0 = cfg.t0,
+        ss_col = cfg.ss_col, ii_col = cfg.ii_col, addl_col = cfg.addl_col,
         serialization = cfg.serialization, weights = cfg.weights_col,
         likelihood_weights = _lik_weights_col(dm_ref)
     )
@@ -204,6 +205,7 @@ function cross_validate(
         kind::Union{Symbol, AbstractString} = :id,
         rng::AbstractRNG = _default_rng()
     )
+    _check_re_correlation(dm, "cross_validate")
     kind = _as_symbol(kind)
     n_folds >= 2 || error("n_folds must be ≥ 2, got $n_folds")
     kind ∈ (:id, :observation) || error("kind must be :id or :observation, got $kind")
@@ -1145,6 +1147,7 @@ function fit_cv(
         weighted::Bool = true,
         kwargs...
     )
+    _check_re_correlation(cv_spec.dm, "fit_cv")
     _check_serialization(fold_serialization, "fold_serialization")
     constants_re = _normalize_constants_re(cv_spec.dm, _as_namedtuple(constants_re))
     ode_kwargs = _as_namedtuple(ode_kwargs)

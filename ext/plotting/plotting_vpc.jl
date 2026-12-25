@@ -128,6 +128,7 @@ function plot_vpc(
         kwargs_subplot = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    _check_re_correlation(dm, "plot_vpc")
     bandwidth === nothing || _check_positive(bandwidth, "bandwidth")
     obs_percentiles_method === nothing &&
         (obs_percentiles_method = bandwidth === nothing ? :quantile : :kernel)

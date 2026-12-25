@@ -142,7 +142,11 @@ function _nest_mass(p::_NestPiece, G, P, l = p[1], u = p[2])
     _, _, ρ, κ, off = p
     q, β = P + κ, G + ρ
     tiny = 1.0e-18 * (abs2(_scalar_value(β)) + (isinf(p[1]) || isinf(p[2]) ? 0.0 : inv(_scalar_value(p[2] - p[1]))^2))
-    _scalar_value(q) > tiny || (q = oftype(q, tiny))
+    if !(_scalar_value(q) > tiny)
+        # no slope bounds it either: the integral is infinite (the data contradict the piece)
+        ((isinf(l) && _scalar_value(β) <= 0) || (isinf(u) && _scalar_value(β) >= 0)) && return oftype(off + q + β, Inf)
+        q = oftype(q, tiny)
+    end
     s = sqrt(q)
     return off + (log(2π) - log(q)) / 2 +
         _edge_logint(isinf(l) ? l * one(s) : l * s, isinf(u) ? u * one(s) : u * s, β / s)
@@ -548,9 +552,10 @@ function _nest_surrogate(d)
     return Normal(m, sqrt(v))
 end
 
-# Location of the steepest kink of d, the origin of its pieces.
+# Location of the steepest kink of d, the origin of its pieces; its mean without a kink.
 function _nest_origin(d)
     ls = [_kink_laplace(p[2]) for p in _kink_parts(d) if _re_kink_splits(p[2])]
+    isempty(ls) && return _nest_surrogate(d).μ
     return Distributions.location(ls[argmin([_scalar_value(scale(l)) for l in ls])])
 end
 
@@ -585,6 +590,7 @@ function _nest_pieces(d::Truncated, o, ::Type{T}) where {T}
     return out
 end
 
+_nest_mix_possible(d) = all(p -> _nest_pieces(p[2], 0.0, Float64) !== nothing, _kink_parts(d))
 function _nest_mix_pieces(d, o, ::Type{T}) where {T}
     out = _NestPiece{T}[]
     for (lw, c) in _kink_parts(d)
@@ -657,8 +663,9 @@ function _nest_mix_covered(dm, dmc, info, θf, b, const_cache, cache, mix; ghq::
         mk = _ghq_mix_measure(dm, dmc, info, θf, const_cache, cache, b, mix)
         return mk !== nothing && _kink_rule_error(mk, dmc, info, θf, const_cache, cache) <= _KINK_RULE_TOL
     end
-    pl = _nest_mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix; hmode = _ExactHess())
-    return pl !== nothing && isfinite(_nest_mix_value(dm, dmc, info, θf, pl, const_cache, cache, mix; hmode = _ExactHess()))
+    hmode = _kink_has_fisher(dmc, info, θf, b, const_cache, cache) ? _FOCEIHess(true) : _ExactHess()
+    pl = _nest_mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix; hmode = hmode)
+    return pl !== nothing && isfinite(_nest_mix_value(dm, dmc, info, θf, pl, const_cache, cache, mix; hmode = hmode))
 end
 
 # The normal node z mapped to the density q(t) ∝ exp(G t - P t²/2) Σ_pieces exp(...): t and

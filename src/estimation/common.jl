@@ -2246,13 +2246,14 @@ function _compute_bstars(
         progress_desc::AbstractString = "Final EBE",
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
         active_batch_indices::Union{Nothing, AbstractVector{Int}} = nothing,
-        ebe_cache = nothing
+        ebe_cache = nothing, logs::Bool = false
     )
     ebe = _resolve_ebe_options(ebe, dm)
     rescue = _resolve_ebe_rescue_options(rescue, ebe.grad_tol, dm)
-    # Simplex REs are solved in the ALR chart; modes are returned on the natural layout.
+    # Simplex REs are solved in the ALR chart, with `logs` (Laplace and FOCEI) log-normal ones in
+    # log b; modes are returned on the natural layout.
     _, nat_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-    batch_infos = _chart_batch_infos(dm, nat_infos)
+    batch_infos = _chart_batch_infos(dm, nat_infos; logs)
     charted = batch_infos !== nat_infos
     charted && mcmc_candidates_by_batch !== nothing && (
         mcmc_candidates_by_batch = [
@@ -2593,7 +2594,14 @@ function _data_fingerprint(dm::DataModel)
         cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
         cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
     )
+    # appended only when set, so that fingerprints of saved fits stay the same
+    all(isnothing, (cfg.ss_col, cfg.ii_col, cfg.addl_col)) ||
+        (opts = (opts..., cfg.ss_col, cfg.ii_col, cfg.addl_col))
     h = hash(string(opts), hash(_model_signature(get_model(dm))))
+    corr = _re_corr(dm)
+    corr === nothing || for re in sort!(collect(keys(corr)))
+        h = _hash_elements(corr[re].K, _hash_elements(corr[re].levels, hash(re, h)))
+    end
     h = hash(propertynames(df), h)
     for c in eachcol(df)
         h = _hash_elements(c, h)
@@ -2653,6 +2661,11 @@ function _fit_is_foce(res::FitResult)
     return m isa _SavedFittingMethod && _fit_kw(res, :foce, false) === true
 end
 
+# A fit of the Laplace family (Laplace, FOCEI, a custom curvature), also after `load_fit`: its
+# modes of log-normal random effects are those in log b.
+_is_laplace_fit(res::FitResult) =
+    get_result(res) isa FrequentistREResult && !_is_vem_fit(res) && !_is_bayesvem_fit(res)
+
 # The fit's rng, copied so that recomputing neither depends on nor advances it. An rng
 # without `copy` (e.g. `RandomDevice`) has no state to protect and is used as is.
 function _fit_rng_copy(res::FitResult, rng)
@@ -2676,7 +2689,8 @@ function _laplace_type_modes(dm::DataModel, res::FitResult, θu, constants_re::N
     rescue = hasproperty(m, :ebe_rescue) && m.ebe_rescue isa EBERescueOptions ?
         m.ebe_rescue : nothing
     bstars, _ = _compute_bstars(
-        dm, θu, constants_re, ll_cache, ebe, _fit_rng_copy(res, rng); rescue = rescue
+        dm, θu, constants_re, ll_cache, ebe, _fit_rng_copy(res, rng); rescue = rescue,
+        logs = _is_laplace_fit(res)
     )
     return bstars
 end
@@ -2822,11 +2836,12 @@ end
 function _sample_laplace_bstars_raw(
         dm::DataModel, batch_infos, bstars, θu, const_cache,
         ll_cache_local;
-        n_samples::Int, rng::AbstractRNG, jitter::Real = 1.0e-8
+        n_samples::Int, rng::AbstractRNG, jitter::Real = 1.0e-8, logs::Bool = false
     )
     n_batches = length(batch_infos)
-    # Simplex REs: Gaussian approximation in the ALR chart, draws mapped back to the simplex.
-    cinfos = _chart_batch_infos(dm, batch_infos)
+    # Simplex REs: Gaussian approximation in the ALR chart, draws mapped back to the simplex;
+    # with `logs` (Laplace and FOCEI) the same for log-normal REs in log b.
+    cinfos = _chart_batch_infos(dm, batch_infos; logs)
     modes = [_chart_from_natural(cinfos[bi], bstars[bi]) for bi in 1:n_batches]
     chols = Vector{Any}(undef, n_batches)
     for (bi, info) in enumerate(cinfos)
@@ -2915,7 +2930,7 @@ function _sample_re_laplace_path(
     bstars_per_sample = _sample_laplace_bstars_raw(
         dm, batch_infos, bstars, θu, const_cache,
         ll_cache_local;
-        n_samples = n_samples, rng = rng, jitter = jitter
+        n_samples = n_samples, rng = rng, jitter = jitter, logs = _is_laplace_fit(res)
     )
     return _bstars_to_re_df(
         dm, batch_infos, bstars_per_sample,
@@ -3042,7 +3057,7 @@ function _sample_conditional_bstars(
         return _sample_laplace_bstars_raw(
             _sampling_dm(dm), batch_infos,
             _sampling_bstars(dm, res, bstars, θu, constants_re, ll_cache, rng),
-            θu, const_cache, lcl; n_samples = n_samples, rng = rng
+            θu, const_cache, lcl; n_samples = n_samples, rng = rng, logs = _is_laplace_fit(res)
         )
     elseif get_result(res) isa MCEMResult || get_result(res) isa SAEMResult
         method_sampler, method_tkwargs = if get_result(res) isa MCEMResult
@@ -3157,6 +3172,7 @@ function sample_random_effects(
         sampler = nothing,
         turing_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
+    _check_re_correlation(dm, "sample_random_effects")
     constants_re = _as_namedtuple(constants_re)
     turing_kwargs = _as_namedtuple(turing_kwargs)
     n_samples >= 1 || error("n_samples must be >= 1.")
@@ -3372,7 +3388,7 @@ function reestimate_ebes(
         θu, constants_re, _with_foce(ll_cache, _fit_is_foce(res)), ebe, rng;
         rescue = ebe_rescue, progress = progress,
         mcmc_candidates_by_batch = mcmc_candidates,
-        active_batch_indices = active_batch_indices
+        active_batch_indices = active_batch_indices, logs = _is_laplace_fit(res)
     )
     new_eb_modes = if individuals !== nothing
         existing = get_eb_modes(get_result(res))
@@ -3704,6 +3720,7 @@ function get_loglikelihood_quadrature(
         mc_integrator::Union{Nothing, MCIntegrator} = nothing,
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
+    _check_re_correlation(dm, "get_marginal_likelihood (get_loglikelihood_quadrature)")
     constants_re = _as_namedtuple(constants_re)
     jitter === nothing || Base.depwarn(
         "`jitter` is deprecated, has no effect and will be removed in the next breaking release.",
@@ -4129,6 +4146,7 @@ function _cdll_terms(
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         rng::AbstractRNG = _default_rng()
     )
+    _check_re_correlation(dm, "complete_data_loglikelihood")
     eta = _as_symbol(eta)   # every public complete_data_loglikelihood method lands here
     re = get_random(get_model(dm))
     re_names = get_re_names(re)
@@ -4681,6 +4699,7 @@ end
 # "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
 # `kwargs...`, so their keywords are checked against the extension implementations.
 function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+    method isa Union{Laplace, FOCEI, Pooled, PooledMap} || _check_re_correlation(dm, nameof(typeof(method)))
     m = _base_method(method)
     f = m isa GHQuadrature ? _fit_model_scalar :
         m isa MCMC ? _mcmc_fit_impl : m isa VI ? _vi_fit_impl : _fit_model
@@ -5060,7 +5079,10 @@ function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual, known)
             vrow = _vary_row(vary, dyn, tvals, k)
             for a in known
                 τ = _formula_time_value(a, vrow, get_const_cov(ind))
-                τ isa Real && t0 < τ <= t1 && push!(ts, Float64(τ))
+                τ isa Union{Real, AbstractVector{<:Real}} || continue
+                for s in τ
+                    t0 < s <= t1 && push!(ts, Float64(s))
+                end
             end
         end
     end
@@ -5119,7 +5141,8 @@ end
 
 # `eager`: the solve has infusions, whose rates callbacks mutate, so lazy (Vern)
 # interpolants would read the final rates (#479).
-function _ll_ode_solve_baked(cache::_LLCache, prob, reset! = nothing; eager::Bool = false)
+# `cache`: an `_LLCache`, or the solver settings alone (`_ss_solver`)
+function _ll_ode_solve_baked(cache, prob, reset! = nothing; eager::Bool = false)
     solve_kwargs = _ode_solve_kwargs(
         cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()
     )
@@ -5210,15 +5233,13 @@ function _not_forwarddiff_error(method, err)
         "backend) to $(name), or use a differentiable distribution." :
         "$(name) takes ForwardDiff derivatives of the likelihood in the random effects " *
         "or parameters whatever `adtype` is, so it cannot fit this model. Use a " *
-        "differentiable outcome (censored or truncated Normal, LogNormal and Exponential " *
-        "are), or a model without random effects fitted by MLE/MAP with AutoFiniteDiff."
+        "differentiable outcome, or a model without random effects fitted by MLE/MAP " *
+        "with AutoFiniteDiff."
     return ArgumentError(
         "$(name): the model's likelihood is not ForwardDiff-differentiable. Common " *
             "causes are an Rmath-backed distribution (NoncentralT, NoncentralF, " *
             "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an estimated " *
-            "parameter, a censored/truncated Gamma, Poisson, NegativeBinomial, Binomial, " *
-            "Beta or TDist outcome, whose cdf (incomplete gamma/beta function) has no " *
-            "dual-number rule, or a `Float64(...)` conversion of an estimated parameter " *
+            "parameter, or a `Float64(...)` conversion of an estimated parameter " *
             "in the model. $(advice) The original error was: $(_brief_error_message(err))"
     )
 end
@@ -5529,6 +5550,10 @@ end
 # fit can otherwise report `Inf` with no hint that most of its solves aborted.
 function _ll_drop_solve(retcode)
     if !Threads.atomic_cas!(_WARNED_SOLVE_DROP, false, true)
+        retcode === :no_steady_state && return @warn "No steady state for a person with SS = 1 " *
+            "(repeated doses do not settle, or an amount never changes, such as free plus bound " *
+            "receptor: write one of the states as the total minus the others); the log-likelihood " *
+            "is -Inf at this parameter/random-effect value. Warned once per fit."
         @warn "ODE solve failed (retcode $(retcode)); the log-likelihood is -Inf at this " *
             "parameter/random-effect value. If the fit behaves badly, " * (
             retcode == SciMLBase.ReturnCode.Unstable ?
@@ -5697,8 +5722,10 @@ end
         _de_check_events_layout(u0, events)
         _apply_initial_events!(u0, events)
         cb = get_callback(events)
-        infusion_rates = get_infusion_rates(events)
+        # empty without infusions: reads at parameter times need to know (`_RKSol`)
+        infusion_rates = _has_infusions(events) ? get_infusion_rates(events) : Float64[]
     end
+    cb = _de_add_switches(cb, compiled.funs)
     return compiled, u0, cb, infusion_rates
 end
 
@@ -5828,6 +5855,132 @@ _dual_expand_at(sol, P, idx, t) = _dual_expand(P, _de_state_at(sol, idx, t))
 _dual_expand_at(sol, P, idx::AbstractUnitRange, t) =
     map(y -> _dual_expand(P, y), _de_state_at(sol, idx, t))
 
+# Steady-state dose at the integration start. The state x before the dose solves x = F(x),
+# F = flow over one dosing interval after the dose: Newton in Float64 (repeated doses after a
+# step into negative states), then one chord step x <- x + (I - F'(x*))^-1 (F(x) - x) per dual
+# level, each adding one order of derivatives. A state that no equation reads and that only adds up
+# (slope 1 on itself) has no steady state and keeps its initial value. With an amount that never
+# changes (a total), I - F' is singular: no steady state is returned.
+struct _SSTag end
+_ss_depth(::Type) = 0
+_ss_depth(::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} = 1 + _ss_depth(V)
+
+function _ss_segment(cache, f!, x::Vector{S}, p, len) where {S}
+    prob = ODEProblem{true, SciMLBase.FullSpecialize}(
+        f!, x, (0.0, len), p; saveat = [len], save_everystep = false, dense = false, maxiters = 100_000
+    )
+    cmp = _ode_dual_compress(x, p)
+    if cmp !== nothing
+        xs, nu, lv, ms = cmp
+        w = _ll_solve_compressed(cache, prob, xs, nu, lv, ms, nothing)
+        w === nothing && return nothing
+        return S[_de_state_at(w, i, len) for i in eachindex(x)]
+    end
+    sol = _ll_ode_solve_baked(cache, prob, nothing)
+    SciMLBase.successful_retcode(sol) || return nothing
+    return sol.u[end]
+end
+
+# One interval after the dose; rates is zero for a bolus.
+function _ss_interval(cache, f!, x, p, ss, rates)
+    if ss.rate == 0.0
+        x = copy(x)
+        x[ss.cmt] += ss.amt
+        return _ss_segment(cache, f!, x, p, ss.ii)
+    end
+    dur = ss.amt / ss.rate
+    y = _ss_segment(cache, _with_infusion(f!, rates), x, p, dur)
+    (y === nothing || dur >= ss.ii) && return y
+    return _ss_segment(cache, f!, y, p, ss.ii - dur)
+end
+
+# (x*, kept states, lu(I - F'(x*))), or nothing without a steady state.
+function _ss_newton(cache, f!, x0::Vector{Float64}, p::Vector{Float64}, ss, rates; tol = 1.0e-8)
+    n = length(x0)
+    s0 = sum(abs, x0) + abs(ss.amt)
+    x = x0
+    k = 0
+    for _ in 1:30
+        for _ in 1:k
+            x = _ss_interval(cache, f!, x, p, ss, rates)
+            (x === nothing || !all(isfinite, x)) && return nothing
+        end
+        k = 0
+        xd = [ForwardDiff.Dual{_SSTag}(x[i], ntuple(j -> Float64(i == j), n)) for i in 1:n]
+        y = _ss_interval(cache, f!, xd, p, ss, rates)
+        y === nothing && return nothing
+        J = [ForwardDiff.partials(y[i], j) for i in 1:n, j in 1:n]
+        yv = ForwardDiff.value.(y)
+        keep = [j for j in 1:n if ss.read[j] || any(i -> abs(J[i, j] - (i == j)) > 1.0e-12, 1:n)]
+        # a dosed state that only accumulates has no steady state
+        (ss.cmt in keep && all(isfinite, J)) || return nothing
+        F = lu(I - J[keep, keep]; check = false)
+        issuccess(F) || return nothing
+        d = F \ (yv[keep] .- x[keep])
+        xn = copy(x)
+        xn[keep] .+= d
+        (all(isfinite, xn) && sum(abs, xn) < 1.0e6 * s0) || return nothing
+        if any(<(-1.0e-3 * maximum(abs, x)), xn) && all(>=(0), x)
+            x = copy(x)
+            x[keep] .= yv[keep]
+            k = 5
+            continue
+        end
+        x = xn
+        if maximum(abs, d) <= tol * max(maximum(abs, x), 1.0e-3 * s0)
+            # repeated doses reach x only if the spectral radius is below 1
+            maximum(abs, LinearAlgebra.eigvals(J[keep, keep])) < 1 - 1.0e-8 || return nothing
+            return x, keep, F
+        end
+    end
+    return nothing
+end
+
+# State at the integration start of a person with a steady-state dose: the steady state before
+# that dose plus the boluses at the start, which u0 already holds (_apply_initial_events!).
+# nothing without a steady state. Every numerical solve of a person goes through here.
+function _ss_start(cache, model, compiled, u0, events)
+    _nl_enzyme_reverse() &&
+        error("Steady-state doses (SS = 1) are not supported with Enzyme. Use ForwardDiff.")
+    ss = events.ss
+    T = eltype(u0)
+    layout, plen = _flat_layout(compiled.vars)
+    p = _flat_pack(compiled.vars, layout, plen, T)
+    f! = DERHSFlat(get_de_f!(get_de(model)), layout, compiled.funs, _de_states(compiled))
+    bolus = zeros(length(u0))
+    if get_init_bolus(events) !== nothing
+        for (i, v) in get_init_bolus(events)
+            bolus[i] += v
+        end
+    end
+    rates = zeros(length(u0))
+    rates[ss.cmt] = ss.rate
+    pre = u0 .- bolus
+    res = _ss_newton(cache, f!, Vector{Float64}(_primal.(pre)), Vector{Float64}(_primal.(p)), ss, rates)
+    res === nothing && return nothing
+    xs, keep, F = res
+    x = Vector{T}(pre)
+    x[keep] .= xs[keep]
+    M = inv(F)
+    for _ in 1:_ss_depth(T)
+        y = _ss_interval(cache, f!, x, p, ss, rates)
+        y === nothing && return nothing
+        x[keep] = x[keep] .+ M * (y[keep] .- x[keep])
+    end
+    return x .+ bolus
+end
+
+# For simulation and plots (Float64 solves, no cache), where a missing steady state is an error.
+function _ss_start_output(dm::DataModel, idx, compiled, u0, events, ode_args = (), ode_kwargs = NamedTuple())
+    model = get_model(dm)
+    solver_cfg = get_solver_config(model)
+    alg = _resolve_ode_alg(solver_cfg.alg, dm)
+    x = _ss_start((; solver_cfg, alg, ode_args, ode_kwargs), model, compiled, u0, events)
+    x === nothing &&
+        error("No steady state for individual number $(idx) (SS = 1): repeated doses do not settle at these parameter values.")
+    return x
+end
+
 # Returns `k(accessors)`, or `_ll_failed_value(k)` when the solve failed (`nothing` for
 # the default `k = identity`). `k` runs inside each solve branch, where the accessors are
 # concretely typed; the accessors returned to the caller are not (their type differs per
@@ -5855,7 +6008,7 @@ function _ll_solve_de(
     # (t0 doses already folded into u0). Analytic states over the saveat grid.
     plan = cache.closed_form_plan
     if isempty(crossings) && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
-            (_cf_is_whole(plan) || cb === nothing)
+            (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         saveat_use = _ll_saveat(cache, idx, ind)
         # Dense mode: an empty grid makes a whole closed form evaluate only the times
         # the formulas read, instead of materializing a plotting grid.
@@ -5886,6 +6039,11 @@ function _ll_solve_de(
     )
     p_flat = _flat_pack(compiled.vars, layout, plen, T)
     eager = infusion_rates !== nothing
+    if _has_ss(events)
+        x = _ss_start(cache, model, compiled, u0_T, events)
+        x === nothing && return _ll_failed(k, :no_steady_state)
+        u0_T = x
+    end
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
         # Bool, integer and tuple preDE values sit in the layout and can change with θ and η.
@@ -6868,6 +7026,49 @@ end
     return ex
 end
 
+# What one individual carries from row to row: `rec`, the state of a recursion over the rows, and
+# `ar`, the residuals of its `CAR1` outcomes. A recursion is a pair of helpers,
+# `recursion_start(pre, cc)` and `recursion_update(state, pre, cc, row_prev, y_prev, row)`; the
+# entries of its state (a NamedTuple) replace the covariates of the same names in `@formulas`.
+@inline _has_recursion(h::NamedTuple{K}) where {K} = :recursion_update in K
+@inline _rec_state(::Type{T}, s::NamedTuple) where {T} = map(x -> x isa Number ? convert(T, x) : map(T, x), s)
+@inline _row_y(obs_series::NamedTuple, i) = map(v -> @inbounds(v[i]), obs_series)
+@inline _rec_start(::Type{T}, ctx, const_cov) where {T} =
+    _rec_state(T, ctx.helpers.recursion_start(ctx.prede, const_cov))
+# The rule is inlined at the call: passing the state through a call costs more than the update.
+@inline function _rec_update(::Type{T}, rec, ctx, const_cov, row_prev, y_prev, row) where {T}
+    h = ctx.helpers.recursion_update
+    return _rec_state(T, @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row))
+end
+# `__rec` marks a row that has its state (`_rec_check`).
+@inline _rec_row(row, rec) = merge(row, rec, (; __rec = nothing))
+_rec_check(h, row) = _has_recursion(h) && !haskey(row, :__rec) &&
+    error("A model with a recursion over the rows (helper `recursion_update`) cannot be evaluated for one row alone. This function does not support it.")
+# One row alone, for probes of outcome types and formula times: the recursion is at its start.
+_rec_probe(m, θ, η, cc, row) = _has_recursion(get_helper_funs(m)) ?
+    _rec_row(row, _rec_start(Float64, (; prede = calculate_prede(m, θ, η, cc), helpers = get_helper_funs(m)), cc)) : row
+
+@inline function _rec_next(::Type{T}, rec, ctx, const_cov, obs_series, vrows, i) where {T}
+    i == 1 && return _rec_start(T, ctx, const_cov)
+    return _rec_update(T, rec, ctx, const_cov, vrows[i - 1], _row_y(obs_series, i - 1), vrows[i])
+end
+
+# Outcome distributions of row `i` given the rows before, and the state for the next row
+# (`st = nothing` in the first row). Types decide both branches: a model without a state
+# compiles to the plain `obs_f` call.
+@inline function _row_obs(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F}
+    if _has_recursion(ctx.helpers)
+        rec = _rec_next(T, st === nothing ? nothing : st.rec, ctx, const_cov, obs_series, vrows, i)
+        obs = @inline obs_f(ctx, sol_acc, const_cov, _rec_row(vrows[i], rec))
+    else
+        rec = nothing
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+    end
+    _row_has_car1(obs, obs_series) || return obs, (; rec, ar = nothing)
+    ar = st === nothing || st.ar === nothing ? _car1_state(length(obs_series), T) : st.ar
+    return _car1_row(obs, obs_series, i, ar), (; rec, ar)
+end
+
 # Row loop of `_loglikelihood_individual` behind a function barrier: every
 # argument arrives concretely typed, so the formulas RGF call, the observation
 # field accesses, and the logpdf evaluations all dispatch statically.
@@ -6883,14 +7084,15 @@ function _ll_rows_obs(
         vrows::Vector{V}, obs_cols, ::Type{T}, rb = nothing
     ) where {F, C, SA, CC, OS, V, T}
     ll = zero(T)
+    st = nothing
     for i in eachindex(vrows)
-        obs = obs_f(_row_ctx(ctx, rb, i), sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, _row_ctx(ctx, rb, i), sol_acc, const_cov, obs_series, vrows, i)
         if _row_has_hmm_dist(obs, obs_series)
             ll_hmm = _ll_rows_hmm(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i, T)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
-        ll = _accum_obs_cols(ll, obs, obs_series, i)
+        ll = @inline _accum_obs_cols(ll, obs, obs_series, i)
         isfinite(ll) || return T(-Inf)
     end
     return ll
@@ -6948,6 +7150,7 @@ function _ll_rows_obs_rowwise(
         row_map::Matrix{Int}, ::Type{T}
     ) where {F, SA, CC, OS, V, AX, T}
     ll = zero(T)
+    st = nothing
     # One buffer for all rows: a row's η is consumed before the next one is gathered.
     buf = Vector{eltype(η_ind)}(undef, size(row_map, 1))
     for i in eachindex(vrows)
@@ -6957,13 +7160,13 @@ function _ll_rows_obs_rowwise(
             fixed_effects = θ, random_effects = η_row, prede = pre,
             helpers = cache.helpers, model_funs = cache.model_funs,
         )
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         if _row_has_hmm_dist(obs, obs_series)
             ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
-        ll = _accum_obs_cols(ll, obs, obs_series, i)
+        ll = @inline _accum_obs_cols(ll, obs, obs_series, i)
         isfinite(ll) || return T(-Inf)
     end
     return ll
@@ -7285,6 +7488,7 @@ function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
+    _rec_check(ctx.helpers, first(vrows))
     # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
     if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
@@ -7398,6 +7602,7 @@ function _resid_stats_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LL
                 calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
                 calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
         else
+            _has_recursion(ctx.helpers) && return (resid_ss, resid_n, false)
             model.formulas.obs(ctx, sol_acc, const_cov, vary)
         end
         for col in obs_cols
@@ -7549,7 +7754,7 @@ end
 # At a censoring bound the mass is a cdf, left to Distributions.
 function _container_logpdf(d::Distributions.Censored, y::Real)
     inside = (d.lower === nothing || y > d.lower) && (d.upper === nothing || y < d.upper)
-    return inside ? _component_logpdf(d.uncensored, y) : nothing
+    return inside ? _component_logpdf(d.uncensored, y) : _censored_mass(d.uncensored, d.lower, d.upper, y)
 end
 _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
@@ -7626,6 +7831,8 @@ function _logpdf_ad(d::Truncated, x::Real)
     d0 = d.untruncated
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return _outcome_logpdf(d0, x)
+    # plain numbers keep logcdf, which is finite below 1e-308 as well
+    d0 isa _OwnCdf && !(d.logtp isa AbstractFloat) && return _outcome_logpdf(d0, x) - d.logtp
     lo_inf && return _outcome_logpdf(d0, x) - logcdf(d0, d.upper)
     hi_inf && d0 isa ContinuousUnivariateDistribution && return _outcome_logpdf(d0, x) - logccdf(d0, d.lower)
     return _outcome_logpdf(d0, x) - d.logtp
@@ -7878,7 +8085,8 @@ function _build_fit_saveat_cache(dm::DataModel, force_saveat::Bool)
     time_offsets, requires_dense = get_formulas_time_offsets(
         get_formulas(get_model(dm)), state_names, signal_names
     )
-    requires_dense && return nothing
+    requires_dense && _has_param_time_queries(get_model(dm)) && return nothing
+    known = requires_dense ? _ll_known_time_args(dm) : Any[]
     out = Vector{Any}(undef, length(get_individuals(dm)))
     for i in eachindex(get_individuals(dm))
         ind = get_individuals(dm)[i]
@@ -7894,6 +8102,14 @@ function _build_fit_saveat_cache(dm::DataModel, force_saveat::Bool)
                     end
                 end
                 tvals = expanded
+            end
+            if !isempty(known)
+                tobs = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
+                vary, dyn = get_vary(get_series(ind)), get_dyn(get_series(ind))
+                for k in eachindex(tobs), a in known
+                    τ = _formula_time_value(a, _vary_row(vary, dyn, tobs, k), get_const_cov(ind))
+                    tvals = vcat(tvals, clamp.(Float64.(τ), get_tspan(ind)...))
+                end
             end
             if get_evid_col(dm) !== nothing
                 evid = _get_col(get_df(dm), get_evid_col(dm))[rows]
@@ -8331,6 +8547,7 @@ function _shrinkage_residuals(res::FitResult, dm, constants_re)
     dm_use = dm !== nothing ? dm : get_data_model(res)
     dm_use === nothing &&
         error("This fit result does not store a DataModel; pass dm=... explicitly.")
+    _check_re_correlation(dm_use, "compute_shrinkage")
 
     θ = get_params(res; scale = :untransformed)
     constants_re = _res_constants_re(res, constants_re)

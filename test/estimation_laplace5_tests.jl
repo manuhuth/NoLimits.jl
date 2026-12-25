@@ -56,6 +56,41 @@ using SciMLBase
     end
 end
 
+@testset "importance draws of a simplex effect next to a log-normal one" begin
+    model = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.3)
+            s = RealNumber(0.6; scale = :log)
+            la = RealNumber(0.2)
+            sa = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            p = RandomEffect(MvLogitNormal([m], Diagonal([s^2])); column = :ID)
+            a = RandomEffect(LogNormal(la, sa); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a * p[1] + 0.3 * t * p[2], σ)
+        end
+    end
+    df = DataFrame(ID = [1, 1, 1], t = [0.0, 1.0, 2.0], y = [0.7, 0.5, 0.9])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    s = only(NoLimits.sample_random_effect_draws(dm, θ; method = :importance, n_samples = 20_000, rng = Xoshiro(1)))
+    @test sum(s.draws[1:2, :]; dims = 1) ≈ ones(1, 20_000)
+    # reference: draws from the random-effect distribution
+    rng = Xoshiro(2)
+    lik = map(1:200_000) do _
+        z, a = 0.3 + 0.6 * randn(rng), exp(0.2 + 0.4 * randn(rng))
+        p = 1 / (1 + exp(-z))
+        prod(pdf.(Normal.(a * p .+ 0.3 .* df.t .* (1 - p), 0.3), df.y))
+    end
+    @test sum(exp, s.log_weights) / 20_000 ≈ sum(lik) / 200_000 rtol = 0.03
+end
+
 # Issue #509: a simplex RE (`MvLogitNormal`, `Dirichlet`) on d + 1 components is integrated
 # in its d additive-log-ratio coordinates. Reference: a Laplace approximation written out in
 # the 1-D logit chart (d = 1), prior density including the change of variables.

@@ -603,7 +603,7 @@ function _louis_curvature(
             ks = findall(>(_LOUIS_CHECK_RTOL), mc.se_mc_rel)
             isempty(ks) && return note
             D = _louis_directions(mc.V, ks)
-            _, infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
+            _, infos, const_cache = _build_re_chart_batch_infos(dm, constants_re; logs = true)
             ll_cache = _build_ll_cache_uq(dm, ode_args, _louis_ode_kwargs(dm, ode_kwargs), serialization)
             ebe_cache = _init_laplace_eval_cache(length(infos), Float64)
             lap = Laplace()

@@ -225,6 +225,8 @@ _de_end_time(sol) = nothing
 # rows are not scored. Output paths solve up to the later times instead (#567).
 @inline _de_query_clamped(acc, t) = acc(t)
 @inline _de_query_clamped(acc::DEStateAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+# A covariate cell with several times (quadrature nodes of a row): one value per time.
+_de_query_clamped(acc::DEStateAccessor, t::AbstractVector) = map(s -> acc(_de_clamp_time(acc.sol, s)), t)
 @inline function _de_clamp_time(sol, t)
     t0 = _de_start_time(sol)
     t0 !== nothing && _primal(t) < t0 && return oftype(t, _primal(t0))
@@ -249,7 +251,32 @@ const _SCORED_KEY = Symbol("#scored")
 # value and first derivatives.
 @inline _de_param_read(acc, t) = acc(t)
 @inline _de_param_read(acc::DEStateAccessor{<:SciMLBase.AbstractODESolution}, t) =
-    _nl_enzyme_reverse() ? _de_state_at(_TaylorSol(acc.sol), acc.idx, t) : acc(t)
+    _nl_enzyme_reverse() ? _de_state_at(_TaylorSol(acc.sol), acc.idx, t) :
+    t isa ForwardDiff.Dual ? _de_state_at(_RKSol(acc.sol), acc.idx, t) : acc(t)
+
+# ForwardDiff read of a parameter time: the state at the primal time plus one classical
+# Runge-Kutta step of length `δ = t - primal(t)`. `δ` is zero and carries the partials, so
+# the value is that of the interpolant, and the time derivatives of orders 1 to 4 come from
+# the right-hand side instead of the less accurate derivatives of the interpolant.
+struct _RKSol{S}
+    sol::S
+end
+function _de_state_at(w::_RKSol, idx, t)
+    sol = w.sol
+    f! = sol.prob.f.f
+    # shortcut: infusion rates are mutated during the solve, so those models keep the
+    # interpolant; look the rates up at `t` for a real version
+    if !(f! isa DERHSFlat)
+        isempty(f!.infusion_rates) || return _de_state_at(sol, idx, t)
+        f! = f!.f!
+    end
+    _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
+    tp = _primal(t)
+    δ = t - tp
+    y = _de_rk4(f!, collect(_de_state_at(sol, 1:length(first(sol.u)), tp)), sol.prob.p, tp, δ)
+    return y[idx]
+end
 
 struct _TaylorSol{S}
     sol::S
@@ -765,9 +792,11 @@ end
 
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
 @inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+_de_query_clamped(acc::DESignalAccessor, t::AbstractVector) = map(s -> acc(_de_clamp_time(acc.sol, s)), t)
 # Enzyme reverse read of a parameter time: the signal reads its states from `_TaylorSol`
 @inline _de_param_read(acc::DESignalAccessor{<:SciMLBase.AbstractODESolution}, t) =
-    _nl_enzyme_reverse() ? acc.f(_TaylorSol(acc.sol), acc.pc, t) : acc(t)
+    _nl_enzyme_reverse() ? acc.f(_TaylorSol(acc.sol), acc.pc, t) :
+    t isa ForwardDiff.Dual ? acc.f(_RKSol(acc.sol), acc.pc, t) : acc(t)
 
 # Accessor that records the times a formula requests (the latest in a Ref, or all in a
 # Vector) and answers with the clamped value. Used to size the span of plotting, prediction
@@ -1404,6 +1433,164 @@ function _de_hoist_invariants(rhs_exprs, signal_exprs, var_syms::Set{Symbol}, fu
     return rhs2, sig2, table, kept
 end
 
+# ---------------------------------------------------------------------------
+# Comparisons of `t` with a parameter expression become switches:
+# the expression is a solve var `__de_tau_k`, the condition reads the side of switch k from
+# `funs.__de_switch__`. A callback stops at the switching time, moves the state by the dual
+# part δ of that time with the RHS before the switch and by -δ with the RHS after it, and
+# flips the side. One classical RK4 step is exact as long as δ^5 = 0 (four dual levels).
+# ---------------------------------------------------------------------------
+struct _DESwitchState
+    side::Vector{Int8}      # -1: no callback in this solve (compare values), 0: before, 1: after
+    tau::Vector{Float64}
+end
+_de_new_switch(n::Int) = _DESwitchState(fill(Int8(-1), n), fill(NaN, n))
+
+@inline function _de_switch_on(s::_DESwitchState, k::Int, t, tau)
+    side = @inbounds s.side[k]
+    return side < 0 ? _primal(t) > _primal(tau) : side == 1
+end
+
+_de_tau_name(k::Int) = Symbol("__de_tau_", k)
+_de_side_name(k::Int) = Symbol("__de_side_", k)
+
+const _DE_LATER, _DE_EARLIER = (:>, :>=, :≥), (:<, :<=, :≤)
+_de_is_comparison(ex) = ex.head === :call && length(ex.args) == 3 && ex.args[1] in (_DE_LATER..., _DE_EARLIER...)
+
+function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
+    ex isa Expr || return ex
+    if ex.head === :comparison && :t in ex.args   # T1 < t < T2
+        c = ex.args
+        ex = foldl((l, r) -> Expr(:&&, l, r), [Expr(:call, c[i + 1], c[i], c[i + 2]) for i in 1:2:(length(c) - 2)])
+    end
+    if _de_is_comparison(ex)
+        op, a, b = ex.args
+        inv(e) = !(e isa Number) && _de_is_invariant(e, var_syms, fun_syms)
+        tau, later = a === :t && inv(b) ? (b, op in _DE_LATER) :
+            b === :t && inv(a) ? (a, op in _DE_EARLIER) : (nothing, false)
+        if tau !== nothing
+            k = findfirst(==(tau), table)
+            k === nothing && (push!(table, tau); k = length(table))
+            return later ? _de_side_name(k) : Expr(:call, :!, _de_side_name(k))
+        end
+    end
+    return Expr(ex.head, (_de_extract_switches!(a, var_syms, fun_syms, table) for a in ex.args)...)
+end
+
+# Whether an equation line compares `t` with something (such models stay numerical).
+function _de_compares_time(ex)
+    ex isa Expr || return false
+    (ex.head === :comparison || _de_is_comparison(ex)) && :t in ex.args && return true
+    return any(_de_compares_time, ex.args)
+end
+
+@inline _de_switch_vars(f, p::AbstractVector) = _vars_from_flat(p, _flat_rhs_layout(f))
+@inline _de_switch_vars(f, p) = p.vars
+
+struct _DESwitchCondition
+    s::_DESwitchState
+end
+@inline function (c::_DESwitchCondition)(u, t, integrator)
+    @inbounds for k in eachindex(c.s.side)
+        c.s.side[k] == 0 && t >= c.s.tau[k] && return true
+    end
+    return false
+end
+
+struct _DESwitchInit
+    s::_DESwitchState
+end
+function (c::_DESwitchInit)(cb, u, t, integrator)
+    vars = _de_switch_vars(integrator.f.f, integrator.p)
+    tend = integrator.sol.prob.tspan[2]
+    for k in eachindex(c.s.side)
+        tau = Float64(_primal(getproperty(vars, _de_tau_name(k))))
+        c.s.tau[k] = tau
+        c.s.side[k] = tau <= t ? 1 : 0
+        t < tau < tend && SciMLBase.add_tstop!(integrator, tau)
+    end
+    return nothing
+end
+
+struct _DESwitchAffect
+    s::_DESwitchState
+end
+function (a::_DESwitchAffect)(integrator)
+    s = a.s
+    t = integrator.t
+    vars = _de_switch_vars(integrator.f.f, integrator.p)
+    for k in sortperm(s.tau)
+        s.side[k] == 0 && t >= s.tau[k] || continue
+        if eltype(integrator.u) <: ForwardDiff.Dual
+            d = getproperty(vars, _de_tau_name(k)) - t
+            u1 = _de_rk4(integrator.f, integrator.u, integrator.p, t, d)
+            s.side[k] = 1
+            integrator.u .= _de_rk4(integrator.f, u1, integrator.p, t + d, -d)
+        else
+            s.side[k] = 1
+        end
+    end
+    SciMLBase.u_modified!(integrator, true)
+    return nothing
+end
+
+function _de_rk4(f, u, p, t, h)
+    k1 = similar(u); k2 = similar(u); k3 = similar(u); k4 = similar(u)
+    f(k1, u, p, t)
+    f(k2, u .+ (h / 2) .* k1, p, t + h / 2)
+    f(k3, u .+ (h / 2) .* k2, p, t + h / 2)
+    f(k4, u .+ h .* k3, p, t + h)
+    return u .+ (h / 6) .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+end
+
+_de_switch_callback(s::_DESwitchState) = SciMLBase.DiscreteCallback(
+    _DESwitchCondition(s), _DESwitchAffect(s);
+    # both sides are saved, like at a dose: the state has another derivative after the switch
+    initialize = _DESwitchInit(s), finalize = _DESwitchDone(s), save_positions = (true, true)
+)
+# After the solve the sides are compared by value again: reads at parameter times call the
+# right-hand side (`_RKSol`), also before the last switch.
+struct _DESwitchDone
+    s::_DESwitchState
+end
+(c::_DESwitchDone)(cb, u, t, integrator) = (fill!(c.s.side, Int8(-1)); nothing)
+@inline function _de_add_switches(cb, funs)
+    hasproperty(funs, :__de_switch__) || return cb
+    _nl_within_enzyme(nothing) &&
+        error("Enzyme does not see the derivative of the switching times in @DifferentialEquation (`t > T1`). Use the default adtype, ForwardDiff.")
+    return _de_join_callbacks(_de_switch_callback(funs.__de_switch__), cb)
+end
+_de_join_callbacks(s, ::Nothing) = s
+_de_join_callbacks(s, cb) = SciMLBase.CallbackSet(s, cb)
+
+# Powers, roots and logs of an expression with a state: the solver steps slightly below zero where
+# the true state is positive, so a base <= 0 counts as zero (log: smallest positive value).
+@inline _de_below_zero(x) = _primal(x) <= 0
+
+@inline function _de_pow(x, y)
+    _de_below_zero(x) || return x^y
+    yp = _primal(y)
+    if isinteger(yp) && yp > 0
+        z = x^Int(yp)                        # polynomial in x, no log(x)
+        return z + zero(y)
+    end
+    r = one(x)^y
+    return yp > 0 ? zero(r) : zero(x)^yp + zero(r)
+end
+@inline _de_sqrt(x) = _de_below_zero(x) ? zero(sqrt(one(x))) : sqrt(x)
+@inline _de_log(x) = _de_below_zero(x) ? zero(log(one(x))) + log(floatmin(Float64)) : log(x)
+
+function _de_guard_powers(ex, names::Set{Symbol})
+    ex isa Expr || return ex
+    a = Any[_de_guard_powers(x, names) for x in ex.args]
+    if ex.head === :call && length(a) >= 2 && any(s -> _de_mentions(ex.args[2], s), names)
+        length(a) == 3 && a[1] === :^ && !(a[3] isa Integer) && return Expr(:call, _de_pow, a[2], a[3])
+        length(a) == 2 && a[1] === :sqrt && return Expr(:call, _de_sqrt, a[2])
+        length(a) == 2 && a[1] === :log && return Expr(:call, _de_log, a[2])
+    end
+    return Expr(ex.head, a...)
+end
+
 _de_is_module(mod::Module, s::Symbol) =
     any(m -> isdefined(m, s) && getfield(m, s) isa Module, (Base, @__MODULE__, mod))
 
@@ -1802,10 +1989,22 @@ macro DifferentialEquation(block, declared = ())
     fun_syms = Set([s for s in call_syms if !(s in signal_set)])
     state_map = Dict{Symbol, Int}((state_names[i] => i) for i in eachindex(state_names))
     state_set = Set(state_names)
+    switches = Any[]
+    rhs_rewritten = [_de_extract_switches!(ex, var_syms_no_states, fun_syms, switches) for ex in rhs_rewritten]
+    signal_rewritten = [_de_extract_switches!(ex, var_syms_no_states, fun_syms, switches) for ex in signal_rewritten]
     # Parameter-only subexpressions are computed once per solve (`_de_hoist_invariants`).
     rhs_rewritten, signal_rewritten, hoisted, kept_vars = _de_hoist_invariants(
         rhs_rewritten, signal_rewritten, var_syms_no_states, fun_syms
     )
+    if !isempty(switches)
+        isempty(hoisted) && (
+            kept_vars = Symbol[
+                v for v in collect(var_syms_no_states)
+                    if any(ex -> _de_mentions(ex, v), vcat(rhs_rewritten, signal_rewritten))
+            ]
+        )
+        hoisted = vcat(hoisted, Pair{Symbol, Any}[_de_tau_name(k) => tau for (k, tau) in enumerate(switches)])
+    end
     rewrite_syms = isempty(hoisted) ? var_syms_no_states :
         union(var_syms_no_states, Set(first.(hoisted)))
     rhs_fast = [
@@ -1816,6 +2015,10 @@ macro DifferentialEquation(block, declared = ())
         _de_view_state_slices(_de_rewrite_all(ex, state_map, rewrite_syms, fun_syms), state_set)
             for ex in signal_rewritten
     ]
+
+    guarded = union(state_set, signal_set)
+    rhs_fast = [_de_guard_powers(ex, guarded) for ex in rhs_fast]
+    signal_fast = [_de_guard_powers(ex, guarded) for ex in signal_fast]
 
     compile_vars = [
         quote
@@ -1862,6 +2065,9 @@ macro DifferentialEquation(block, declared = ())
         :call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(collect(fun_syms))...)),
         Expr(:tuple, compile_funs...)
     )
+    isempty(switches) || (
+        funs_nt = :(merge($funs_nt, NamedTuple{(:__de_switch__,)}(($(_de_new_switch)($(length(switches))),))))
+    )
     # Solve-time vars: the referenced original vars, then the hoisted invariants
     # (evaluated from the original vars; no statement when nothing is hoisted).
     hoist_stmts = isempty(hoisted) ? Any[] : Any[
@@ -1900,6 +2106,15 @@ macro DifferentialEquation(block, declared = ())
     # `__de_layout__` is the state layout of the compiled context (`nothing` when all
     # states are scalar, which reduces every bind/write below to `u[i]` / `du[i] = ...`).
     layout_bind = :(__de_layout__ = _de_states(p))
+    side_binds = [
+        :($(_de_side_name(k)) = $(_de_switch_on)(funs.__de_switch__, $k, t, $(Expr(:., :vars, QuoteNode(_de_tau_name(k))))))
+            for k in eachindex(switches)
+    ]
+    # signals read after the solve compare values
+    side_sol_binds = [
+        :($(_de_side_name(k)) = $(_primal)(t) > $(_primal)($(Expr(:., :vars, QuoteNode(_de_tau_name(k))))))
+            for k in eachindex(switches)
+    ]
     state_binds = [
         :($(state_names[i]) = _de_state_get(__de_u__, __de_layout__, $(Val(state_names[i])), $i))
             for i in eachindex(state_names)
@@ -1926,6 +2141,7 @@ macro DifferentialEquation(block, declared = ())
             funs = p.funs
             $(layout_bind)
             $(state_binds...)
+            $(side_binds...)
             $(signal_assigns...)
             $(du_assigns...)
             return nothing
@@ -1938,6 +2154,7 @@ macro DifferentialEquation(block, declared = ())
             funs = p.funs
             $(layout_bind)
             $(state_binds...)
+            $(side_binds...)
             $(signal_assigns...)
             return $f_expr
         end
@@ -1957,6 +2174,7 @@ macro DifferentialEquation(block, declared = ())
                     vars = pc.vars
                     funs = pc.funs
                     $(state_sol_binds...)
+                    $(side_sol_binds...)
                     $(signal_assigns[1:i]...)
                     return $(signal_names[i])
             end

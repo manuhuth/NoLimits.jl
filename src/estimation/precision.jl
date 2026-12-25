@@ -214,7 +214,8 @@ function _float32_data_model(dm::DataModel)
     dm32 = DataModel(
         model32, df; primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col, rate_col = cfg.rate_col,
-        cmt_col = cfg.cmt_col, t0 = cfg.t0, serialization = cfg.serialization
+        cmt_col = cfg.cmt_col, t0 = cfg.t0, serialization = cfg.serialization,
+        ss_col = cfg.ss_col, ii_col = cfg.ii_col, addl_col = cfg.addl_col
     )
     df32 = DataFrame(get_df(dm32); copycols = false)
     df32[!, cfg.time_col] = Float32.(df32[!, cfg.time_col])

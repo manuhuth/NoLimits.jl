@@ -72,7 +72,7 @@ function _edge_foreach_coord(f::F, dm::DataModel, info::REBatchInfo, dists) wher
     re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
     for (ri, re) in enumerate(re_names)
         rinfo = get_re_info(info)[ri]
-        get_is_scalar(rinfo) || continue
+        (get_is_scalar(rinfo) && !_is_chart(rinfo)) || continue   # log b has no edge
         map = get_re_map(rinfo)
         for (li, level_id) in enumerate(get_levels(map))
             idx = map.level_to_index[level_id]

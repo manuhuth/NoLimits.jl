@@ -299,7 +299,9 @@ forms of `complete_data_loglikelihood` and `re_logprior` return the densities in
 `complete_data_loglikelihood_gradient` and `complete_data_loglikelihood_hessian` return the
 derivatives of `log p(y, u | θ)` with respect to `u` (`d` entries or rows per simplex level
 instead of `d + 1`); `empirical_bayes_covariance` returns the inverse of the negative Hessian
-in `u`, so `tr(Σ * H) = -d` holds as for other random effects; and the `:importance` proposal
+in `u`, so `tr(Σ * H) = -d` holds as for normal random effects (for `LogNormal` and `MvLogNormal`
+effects `Σ` refers to `log(η)` and `H` to `η`; `η_j H_jk η_k`, plus `η_j g_j` on the diagonal with the
+gradient `g`, is the Hessian in `log(η)`); and the `:importance` proposal
 of `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex. The
 per-individual and population forms of `complete_data_loglikelihood` and `re_logprior` take
 `η` and return the density with respect to `η_1, ..., η_d`.

@@ -26,6 +26,7 @@ The key constructor arguments are:
 - `serialization` (default `EnsembleSerial()`): stored with the DataModel and used as the default ensemble of [`simulate_data_model`](@ref); DataModels rebuilt by cross-validation and prediction carry it over. It does not control estimation: `loglikelihood`, `fit_model` and the other evaluation functions take their own `serialization` keyword, which defaults to `EnsembleThreads()`. Pass `serialization = EnsembleSerial()` to those calls for single-threaded evaluation.
 - `weights` (default `nothing`): a column of per-individual batch weights, see [Batch Weights](#Batch-Weights).
 - `likelihood_weights` (default `nothing`): a column of per-individual conditional-likelihood weights that may differ within a batch, see [Conditional-Likelihood Weights](#Conditional-Likelihood-Weights).
+- `re_correlation` (default `nothing`): known correlation (or relationship) matrix between the levels of scalar `Normal` random effects, `re_correlation = (; a = (levels, K))`, for related animals, genotypes or locations. The effects `a` of the levels have the joint covariance `σ_a^2 K`, with row `k` of `K` belonging to `levels[k]`. `Laplace`, `FOCEI` and `Pooled` accept it, with Wald (finite-difference Hessian) and profile uncertainty; methods and tools that need independent levels raise an error.
 
 The examples below always pass these explicitly, but if you omit them the defaults above apply (so a dataset whose time column is named `TIME` and whose event columns are named `AMT`/`RATE`/`CMT` needs no overrides).
 
@@ -124,7 +125,7 @@ For models where external inputs (e.g., doses, stimuli, or resets) modify the OD
 
 - `EVID = 0`: observation row (the default for ordinary measurement rows; the likelihood and the validation of varying covariates operate on these, see the validation rules below).
 - `EVID = 1`: input event (instantaneous bolus if `RATE = 0`, or constant-rate infusion if `RATE ≠ 0`). An infusion lasts `AMT / RATE`, so `RATE` must have the sign of `AMT`: a negative `RATE` with a negative `AMT` is a constant-rate removal. `RATE ≠ 0` with `AMT = 0` is rejected.
-- `EVID = 2`: reset event (sets the specified compartment to the `AMT` value). This differs from NONMEM, where `EVID = 2` is an "other-type" record without a state change and resets are `EVID = 3`/`4`; recode such rows before use. `EVID = 3`, `EVID = 4` and NONMEM's modelled rate or duration (`RATE = -1`/`-2`) are not supported. The NONMEM columns `ADDL`, `II` and `SS` are not used (a warning says so when event rows contain such doses): write every dose as a row of its own.
+- `EVID = 2`: reset event (sets the specified compartment to the `AMT` value). This differs from NONMEM, where `EVID = 2` is an "other-type" record without a state change and resets are `EVID = 3`/`4`; recode such rows before use. `EVID = 3`, `EVID = 4` and NONMEM's modelled rate or duration (`RATE = -1`/`-2`) are not supported. The NONMEM columns `ADDL`, `II` and `SS` are read with `addl_col`, `ii_col` and `ss_col`; event rows that use them without these keywords stop with an error.
 
 ```julia
 using NoLimits

@@ -38,6 +38,10 @@ struct _SavedDataModelConfig
     t0::Union{Nothing, Float64}
     weights_col::Union{Nothing, Symbol}
     likelihood_weights_col::Union{Nothing, Symbol}
+    ss_col::Union{Nothing, Symbol}
+    ii_col::Union{Nothing, Symbol}
+    addl_col::Union{Nothing, Symbol}
+    re_correlation::Any          # the keyword of the DataModel, or nothing
 end
 
 # JLD2 reads every saved config through this (`JLD2.Upgrade` typemap in NoLimitsJLD2Ext), so
@@ -46,7 +50,8 @@ function Base.convert(::Type{_SavedDataModelConfig}, nt::NamedTuple)
     return _SavedDataModelConfig(
         nt.primary_id, nt.time_col, nt.evid_col, nt.amt_col, nt.rate_col, nt.cmt_col,
         nt.serialization_kind, nt.t0, get(nt, :weights_col, nothing),
-        get(nt, :likelihood_weights_col, nothing)
+        get(nt, :likelihood_weights_col, nothing), get(nt, :ss_col, nothing),
+        get(nt, :ii_col, nothing), get(nt, :addl_col, nothing), get(nt, :re_correlation, nothing)
     )
 end
 
@@ -238,7 +243,12 @@ function _build_saved_config(dm::DataModel)
         _ensemble_to_symbol(cfg.serialization),
         cfg.t0 === nothing ? nothing : float(cfg.t0),
         cfg.weights_col,
-        _lik_weights_col(dm)
+        _lik_weights_col(dm),
+        cfg.ss_col,
+        cfg.ii_col,
+        cfg.addl_col,
+        _re_corr(dm) === nothing ? nothing :
+            NamedTuple(re => (c.levels, c.K) for (re, c) in _re_corr(dm))
     )
 end
 
@@ -494,10 +504,14 @@ function _reconstruct_data_model(df, config::_SavedDataModelConfig, model)
         amt_col = config.amt_col,
         rate_col = config.rate_col,
         cmt_col = config.cmt_col,
+        ss_col = config.ss_col,
+        ii_col = config.ii_col,
+        addl_col = config.addl_col,
         t0 = config.t0,
         serialization = _symbol_to_serialization(config.serialization_kind),
         weights = config.weights_col,
-        likelihood_weights = config.likelihood_weights_col
+        likelihood_weights = config.likelihood_weights_col,
+        re_correlation = config.re_correlation
     )
 end
 

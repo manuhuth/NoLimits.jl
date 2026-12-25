@@ -258,6 +258,16 @@ function compute_uq(
             throw(_weighted_uq_error("vcov = :hessian"))
     end
 
+    if dm_w !== nothing && _re_corr(dm_w) !== nothing
+        # one batch only, so there is no sandwich estimate
+        backend in (:wald, :profile) ||
+            _check_re_correlation(dm_w, "compute_uq with method = :$(backend)")
+        backend == :wald && (vcov == :sandwich || (vcov == :auto && weighted)) &&
+            _check_re_correlation(dm_w, "compute_uq with vcov = :sandwich")
+        re_approx_method isa GHQuadrature &&
+            _check_re_correlation(dm_w, "compute_uq with re_approx_method = GHQuadrature")
+    end
+
     if backend == :wald
         vcov == :auto && (vcov = weighted ? :sandwich : :hessian)
         vcov in (:hessian, :sandwich) ||

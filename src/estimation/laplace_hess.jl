@@ -161,10 +161,10 @@ end
 
 _hess_re_names(dm::DataModel) = get_re_names(get_laplace_cache(get_re_group_info(dm)))
 
-# Per random effect: is it Gaussian, and so replaced by η?
+# Per random effect: is it Gaussian (log-normal ones on their log scale), and so replaced by η?
 function _gauss_res(dm::DataModel)
     types = get_re_types(get_random(get_model(dm)))
-    return [getproperty(types, re) in (:Normal, :MvNormal) for re in _hess_re_names(dm)]
+    return [getproperty(types, re) in (:Normal, :MvNormal, _LOG_RE_TYPES...) for re in _hess_re_names(dm)]
 end
 
 # (random effect, positions in b) of the levels whose prior is counted with this individual, as
@@ -239,6 +239,8 @@ function _gauss_priors(dm::DataModel, is, θ::ComponentArray, cache, dirs)
 end
 _gauss_mL(d::Normal) = [d.μ, d.σ]
 _gauss_mL(d::MvNormal) = vcat(d.μ, vec(_cov_factor(d.Σ)))
+_gauss_mL(d::LogNormal) = [d.μ, d.σ]
+_gauss_mL(d::Distributions.MvLogNormal) = _gauss_mL(d.normal)
 _cov_factor(Σ::Distributions.PDMats.PDMat) = Matrix(Σ.chol.L)
 _cov_factor(Σ) = Matrix(cholesky(Matrix(Σ)).L)
 _sub_curvature(T, pos, cols) = [isempty(t) ? t : t[cols, cols] for t in T[pos]]
@@ -586,6 +588,7 @@ function _laplace_outer_hess(
         extra::E, θ_of::F, x::Vector{Float64}, dm::DataModel, batch_infos, const_cache, ll_cache,
         ebe_cache::_LaplaceCache; serialization, hmode
     ) where {F, E}
+    _re_corr(dm) === nothing || return nothing, "correlated levels of a random effect (`re_correlation`)"
     try
         θ = ebe_cache.hess_state.θ
         D, T = _theta_derivs(θ_of, x)

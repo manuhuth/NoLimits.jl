@@ -912,11 +912,26 @@ end
 # Every term is computed like a batch with that random-effect distribution, with its own mode,
 # so a kink is split and the modes of the mixture density do not share one expansion.
 
-# (log weight, distribution) of the components of a univariate distribution.
+# (log weight, distribution) of the components of a univariate distribution. A component of weight
+# 0 stays, with this weight: the derivative in the weight needs its term (`_kink_lse`).
+const _KINK_NO_WEIGHT = 1.0e-300
+_kink_weighs(lw) = _laplace_value(lw) > log(_KINK_NO_WEIGHT) / 2
 _kink_parts(d) = Any[(0.0, d)]
 _kink_parts(d::MixtureModel) = Any[
-    (log(w) + lw, c) for (w, m) in zip(probs(d), components(d)) if _laplace_value(w) > 0 for (lw, c) in _kink_parts(m)
+    (log(_laplace_value(w) > 0 ? w : w + _KINK_NO_WEIGHT) + lw, c)
+        for (w, m) in zip(probs(d), components(d)) for (lw, c) in _kink_parts(m)
 ]
+# log Σ w_k exp(v_k), where a component of weight 0 adds only the derivative in its weight.
+function _kink_lse(lw, v)
+    on = map(_kink_weighs, lw)
+    V = _edge_lse(lw[on] .+ v[on])
+    for k in eachindex(v)
+        (on[k] || !isfinite(v[k])) && continue
+        e = exp(lw[k] + v[k] - V)
+        isfinite(e) && (V += e - _laplace_value(e))
+    end
+    return V
+end
 _kink_parts(d::Distributions.AffineDistribution) =
     Any[(lw, _kink_affine(c, d.μ, d.σ)) for (lw, c) in _kink_parts(d.ρ)]
 function _kink_parts(d::Truncated)
@@ -942,10 +957,10 @@ function _kink_affine(d::Truncated, μ, σ)
     return truncated(_kink_affine(d.untruncated, μ, σ), l, u)
 end
 
-# d has a Laplace component that only `_kink_parts` separates.
+# d is a mixture, or has a Laplace component that only `_kink_parts` separates.
 _kink_composite(::Any) = false
 _kink_composite(d::Union{MixtureModel, Distributions.AffineDistribution, Truncated}) =
-    !_re_kink_splits(d) && any(p -> _re_kink_splits(p[2]), _kink_parts(d))
+    !_re_kink_splits(d) && (ps = _kink_parts(d); length(ps) > 1 || any(p -> _re_kink_splits(p[2]), ps))
 
 const _KINK_MAX_PARTS = 64
 
@@ -962,13 +977,18 @@ function _kink_mixture_parts(dm::DataModel, info::REBatchInfo, θ::ComponentArra
     tctx === nothing && return nothing
     out = Tuple{Int, Symbol, Int}[]
     for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
-        get_is_scalar(get_re_info(info)[ri]) || continue
         ds = [getproperty(d, re) for d in tctx.dists[ri]]
         any(_kink_composite, ds) || continue
+        # several levels: only scalar mixtures whose components all have pieces (`_nest_mix_term`)
+        length(ds) == 1 || (get_is_scalar(get_re_info(info)[ri]) && all(_nest_mix_possible, ds)) || continue
         push!(out, (ri, re, length(ds) == 1 ? length(_kink_parts(only(ds))) : 0))
     end
     isempty(out) && return nothing
     prod(m -> max(m[3], 1), out) > _KINK_MAX_PARTS && (out = [(ri, re, 0) for (ri, re, _) in out])
+    for (ri, re, n) in out   # a leaf expands the likelihood in the class code, which only jumps
+        n == 0 && any(d -> _is_latent_class(getproperty(d, re)), tctx.dists[ri]) &&
+            error("Laplace, FOCEI and GHQuadrature need the classes `$(re)` of one level at a time: here several levels of a LatentClass share another random effect (such as a site effect), or there are more than $(_KINK_MAX_PARTS) combinations of classes. Use SAEM, or remove the shared random effect.")
+    end
     return out
 end
 _kink_leaves(mix) = any(m -> m[3] == 0, mix)
@@ -1015,12 +1035,32 @@ function _kink_part_dm(dm::DataModel, mix, part)
     )
 end
 
-# Eval cache with the mode of one component, solved from the better of the prior center and b.
-function _kink_part_mode(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache, cache, b)
+# The class (`LatentClass`) of this component in the start b0: the likelihood jumps between the
+# classes, and a solve that starts in another one stops at the jump.
+function _kink_class_start!(b0, dm::DataModel, info::REBatchInfo, θ, cache)
+    dists = _batch_re_dists(dm, info, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
+    for (rinfo, ds, re) in zip(get_re_info(info), dists, get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        for (r, d) in zip(get_ranges(rinfo), ds)
+            dk = getproperty(d, re)
+            _is_class_code(dk) && (b0[r] .= mean(dk))
+        end
+    end
+    return b0
+end
+
+# Eval cache with the mode of one component, solved from the best of the prior center, the mode
+# b of the mixture and `kept`, the mode of this component at the last gradient. b is often in the
+# basin of another component, from where the solve can end in a lower mode.
+function _kink_part_mode(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache, cache, b, kept = nothing)
     ebe = _init_laplace_eval_cache(1, Float64)
     ebe.edge = true
-    (b === nothing || length(b) != get_n_b(info)) ||
-        _laplace_store_bstar!(ebe, 1, Float64[_laplace_value(x) for x in b])
+    b0 = b === nothing || length(b) != get_n_b(info) ? nothing : Float64[_laplace_value(x) for x in b]
+    b0 === nothing || _kink_class_start!(b0, dm, info, _laplace_floatize(θ), cache)
+    if kept !== nothing
+        logf(x) = _laplace_logf_batch(dm, info, _laplace_floatize(θ), x, const_cache, cache)
+        (b0 === nothing || !(logf(kept) <= logf(b0))) && (b0 = kept)
+    end
+    b0 === nothing || _laplace_store_bstar!(ebe, 1, b0)
     _laplace_compute_bstar_batch!(
         ebe, 1, dm, info, _laplace_floatize(θ), const_cache, cache; edge = true,
         _ghq_inner_kwargs(GHQuadrature(), dm)...
@@ -1031,13 +1071,13 @@ end
 # f(dm of the component, its eval cache, its constants cache) for every combination of
 # components. A level fixed by `constants_re` is only checked for its support (#480), which is
 # that of the mixture: `_kink_const_ok` does this, and the components skip it (no owner).
-function _kink_foreach_part(f::F, dm, info, θ, const_cache, cache, b, mix) where {F}
+function _kink_foreach_part(f::F, dm, info, θ, const_cache, cache, b, mix; kept = nothing) where {F}
     cc = REConstantsCache(
         const_cache.is_const, const_cache.scalar_vals, const_cache.vector_vals, map(zero, const_cache.owner)
     )
-    return map(_kink_combos(mix)) do part
+    return map(enumerate(_kink_combos(mix))) do (k, part)
         dmc = _kink_part_dm(dm, mix, part)
-        f(dmc, _kink_part_mode(dmc, info, θ, cc, cache, b), cc)
+        f(dmc, _kink_part_mode(dmc, info, θ, cc, cache, b, kept === nothing ? nothing : kept[k]), cc)
     end
 end
 _kink_const_ok(dm, info, θ, const_cache, cache) = isfinite(
@@ -1055,13 +1095,36 @@ _kink_value_partials(v, g, θ) = v
 _kink_value_partials(v::ForwardDiff.Dual, g, θ::ComponentArray{<:ForwardDiff.Dual}) =
     isfinite(v) ? ForwardDiff.value(v) + dot(g, θ .- ForwardDiff.value.(θ)) : v
 
+# Where a component contradicts the data of a person, its exact curvature can be almost singular
+# and its Laplace term far too large. x: the term with the exact curvature, `fisher(grad)`: with
+# the expected curvature at the same mode. x may lie above it by half of `_KINK_MAX_CORRECTION`;
+# beyond that the difference is bounded smoothly. A lower x stays: there the expected curvature
+# can be the singular one (densities that are not log-concave).
+const _KINK_MAX_CORRECTION = 0.5
+function _kink_bounded(x, fisher)
+    c, a = _KINK_MAX_CORRECTION, _KINK_MAX_CORRECTION / 2
+    f = fisher(false)
+    (!isfinite(f.v) || (isfinite(x.v) && x.v - f.v <= a)) && return x
+    x.g === nothing || (f = fisher(true))
+    isfinite(x.v) || return (v = f.v + c, g = f.g)
+    t = tanh((x.v - f.v - a) / (c - a))
+    s = 1 - t^2   # weight of the gradient of x; that gradient grows without bound next to a singular curvature
+    return (v = f.v + a + (c - a) * t, g = x.g === nothing ? nothing : s < 1.0e-12 ? f.g : f.g .+ s .* (x.g .- f.g))
+end
+function _kink_has_fisher(dm, info, θ, b, const_cache, cache)
+    θ_re = _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm)))
+    dists = _focei_obs_dists_or_nothing(dm, info, θ_re, b, const_cache, cache)
+    return dists !== nothing && all(_focei_is_supported, dists)
+end
+
 # The Laplace or FOCEI term of the batch, as `_laplace_obj_term` (`grad`: `_laplace_grad_term`).
 # A component without a valid expansion makes the batch infeasible. The value is returned in
 # `logf`, so `logdet` cancels the constant the callers add. `nothing`: the levels of a mixture
-# cannot be separated (`_nest_mix_term`).
+# cannot be separated (`_nest_mix_term`). `part_modes[bi]`: the modes of the components, kept
+# from one gradient to the next.
 function _kink_mixture_term(
-        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache, mix;
-        hessian, hmode, grad::Bool
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache, mix,
+        part_modes = Any[nothing], bi::Int = 1; hessian, hmode, grad::Bool
     )
     hess = _kink_hess_options(hessian)
     c0 = get_n_b(info) * log(2π) / 2
@@ -1069,30 +1132,44 @@ function _kink_mixture_term(
     bad = (logf = -infT, logdet = infT)
     grad && (bad = merge(bad, (; grad = ComponentArray(zeros(length(θ)), getaxes(θ)))))
     _kink_const_ok(dm, info, θ, const_cache, cache) || return bad
-    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix) do dmc, ebe, cc
+    modes = Vector{Float64}[]
+    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix; kept = part_modes[bi]) do dmc, ebe, cc
         bc = ebe.bstar_cache.b_star[1]
-        r = _kink_leaves(mix) ? _nest_mix_term(dm, dmc, info, θ, bc, cc, cache, mix; hmode = hmode, grad = grad) :
-            grad ? _laplace_grad_term(
-                dmc, info, θ, bc, cc, cache, ebe, 1, nothing;
-                hessian = hess, rng = _default_rng(), hmode = hmode, use_cache = false
-            ) : _laplace_obj_term(
-                dmc, info, θ, bc, cc, cache, ebe, 1, nothing, nothing;
-                hessian = hess, hmode = hmode, use_cache = false
-            )
-        r === nothing && return nothing
-        v = r.logf + c0 - r.logdet / 2
-        grad ? (v = _kink_value_partials(v, r.grad, θ), g = collect(r.grad)) : (v = v, g = nothing)
+        push!(modes, copy(bc))
+        function term(h, grad)
+            r = _kink_leaves(mix) ? _nest_mix_term(dm, dmc, info, θ, bc, cc, cache, mix; hmode = h, grad = grad) :
+                grad ? _laplace_grad_term(
+                    dmc, info, θ, bc, cc, cache, ebe, 1, nothing;
+                    hessian = hess, rng = _default_rng(), hmode = h, use_cache = false
+                ) : _laplace_obj_term(
+                    dmc, info, θ, bc, cc, cache, ebe, 1, nothing, nothing;
+                    hessian = hess, hmode = h, use_cache = false
+                )
+            r === nothing && return nothing
+            v = r.logf + c0 - r.logdet / 2
+            return grad ? (v = _kink_value_partials(v, r.grad, θ), g = collect(r.grad)) : (v = v, g = nothing)
+        end
+        (hmode isa _ExactHess && _kink_has_fisher(dmc, info, θ, bc, cc, cache)) || return term(hmode, grad)
+        # Several levels: with the exact curvature a component that the data of one level contradict
+        # can have no integral.
+        _kink_leaves(mix) && return term(_FOCEIHess(true), grad)
+        return _kink_bounded(term(hmode, grad), g -> term(_FOCEIHess(true), g))
     end
     any(isnothing, rs) && return nothing
-    all(r -> isfinite(r.v), rs) || return bad
-    v = _kink_logweights(dm, info, θ, cache, mix) .+ [r.v for r in rs]
-    V = _edge_lse(v)
+    lws = _kink_logweights(dm, info, θ, cache, mix)
+    on = map(_kink_weighs, lws)
+    all(k -> isfinite(rs[k].v) || !on[k], eachindex(rs)) || return bad
+    grad && (part_modes[bi] = modes)
+    v = lws .+ [r.v for r in rs]
+    V = _kink_lse(lws, [r.v for r in rs])
     out = (logf = V - c0, logdet = zero(infT))
     grad || return out
     lw(t) = _kink_logweights(dm, info, t, cache, mix)
     cfg = ForwardDiff.JacobianConfig(lw, θ, ForwardDiff.Chunk(θ), _nl_tag(_TagLogfTheta(), θ))
     J = ForwardDiff.jacobian(lw, θ, cfg, Val(false))
     p = exp.(v .- V)
-    g = transpose(J) * p .+ sum(p[k] .* rs[k].g for k in eachindex(p))
+    g = sum(eachindex(p)) do k
+        on[k] ? p[k] .* (J[k, :] .+ rs[k].g) : all(iszero, J[k, :]) ? zero(J[k, :]) : p[k] .* J[k, :]
+    end
     return merge(out, (; grad = ComponentArray(g, getaxes(θ))))
 end

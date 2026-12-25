@@ -385,6 +385,8 @@ function _same_data_model_for_fits(dm1::DataModel, dm2::DataModel)
     cfg1.amt_col == cfg2.amt_col || return false
     cfg1.rate_col == cfg2.rate_col || return false
     cfg1.cmt_col == cfg2.cmt_col || return false
+    (cfg1.ss_col, cfg1.ii_col, cfg1.addl_col) == (cfg2.ss_col, cfg2.ii_col, cfg2.addl_col) ||
+        return false
     cfg1.obs_cols == cfg2.obs_cols || return false
     cfg1.serialization == cfg2.serialization || return false
     cfg1.saveat_mode == cfg2.saveat_mode || return false

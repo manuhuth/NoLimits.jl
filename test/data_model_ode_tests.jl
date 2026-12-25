@@ -290,6 +290,12 @@ end
     )
     ll_ev(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s + v[2])), v[3]), y) for (s, y) in zip((1.0, 2.0), (3.2, 2.0)))
     v_ev = [0.5, 0.5, 0.2]
+    df_over = DataFrame(
+        ID = 1, t = [1.0, 2.0, 5.0], EVID = [1, 0, 0], AMT = [4.0, 0.0, 0.0], RATE = [2.0, 0.0, 0.0],
+        CMT = 1, y = [missing, 3.4, 2.5]
+    )
+    x_inf(k, s) = 5.0 * exp(-k * s) + 2.0 / k * (exp(-k * max(s - 3.0, 0.0)) - exp(-k * max(s - 1.0, 0.0)))
+    ll_inf(v) = sum(logpdf(Normal(x_inf(v[1], s - v[2]), v[3]), y) for (s, y) in ((2.0, 3.4), (5.0, 2.5)))
     for cf in (:off, :auto)
         m = set_solver_config(
             lag_model; saveat_mode = :auto, closed_form = cf,
@@ -302,6 +308,11 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        @test ForwardDiff.hessian(f, v0) ≈ ForwardDiff.hessian(ll_an, v0) rtol = 1.0e-6
+        # a read during an infusion (2 per hour from t = 1 to 3) that is over at the end of the solve
+        dm_i = DataModel(m, df_over; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT)
+        f_i = v -> NoLimits.loglikelihood(dm_i, ComponentArray(v, getaxes(θl)), ComponentArray())
+        @test ForwardDiff.gradient(f_i, v0) ≈ ForwardDiff.gradient(ll_inf, v0) rtol = 1.0e-5
         # Rows where `y` is missing are not scored (#567): there a parameter time outside
         # the span is clamped (t = 0, 0.2 before the start; t = 6 after the end with a lead),
         # as a known time is (#512). On an observed row it still scores -Inf.

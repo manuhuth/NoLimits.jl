@@ -104,7 +104,7 @@ function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
         ref[] = -Inf
         vrow = _vary_row(vary, dyn, vary.t, k)
         try
-            calculate_formulas_obs(model, θ, η, const_cov, vrow, racc)
+            calculate_formulas_obs(model, θ, η, const_cov, _rec_probe(model, θ, η, const_cov, vrow), racc)
         catch err
             _is_numeric_error(err) || rethrow()
         end
@@ -158,9 +158,12 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     end
     # crossing values come from a dense trajectory, as in plotting
     has_cross = !isempty(get_formulas_crossings(get_formulas(model)))
+    if _has_ss(events)
+        u0 = _ss_start_output(dm, idx, compiled, u0, events)
+    end
     plan = get_closed_form_plan(dm)
     if !has_cross && is_cf_eligible(plan) && states === nothing &&
-            (_cf_is_whole(plan) || cb === nothing)
+            (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)
         sol = _cf_dispatch_solve(
@@ -240,13 +243,27 @@ function _simulate_obs_rows!(
         end
         return nothing
     end
+    # The state from row to row follows the simulated outcomes `y_sim`, not the observed ones.
+    helpers = get_helper_funs(model)
+    rec = nothing
+    ar = _car1_state(length(obs_cols), Float64)
+    y_sim = Dict{Symbol, Any}()
+    vary_prev = nothing
     for (i, row) in enumerate(obs_rows)
         vary = _varying_at(dm, ind, i, row)
         η_row = _row_random_effects_at(dm, idx, i, η, rowwise_re; obs_only = true)
+        if _has_recursion(helpers)
+            ctx = (; prede = calculate_prede(model, θ, η_row isa NamedTuple ? ComponentArray(η_row) : η_row, const_cov), helpers)
+            rec = i == 1 ? _rec_start(Float64, ctx, const_cov) :
+                _rec_update(Float64, rec, ctx, const_cov, vary_prev, (; (c => get(y_sim, c, missing) for c in obs_cols)...), vary)
+            vary_prev = vary
+            empty!(y_sim)
+            vary = _rec_row(vary, rec)
+        end
         obs = sol_accessors === nothing ?
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        for col in obs_cols
+        for (j, col) in enumerate(obs_cols)
             dist = getproperty(obs, col)
             if !noise
                 # Propagate the hidden-state probabilities instead of a sampled path, so
@@ -279,13 +296,20 @@ function _simulate_obs_rows!(
                     on_missing(col, i, row)
                     continue
                 end
-                val = _rand_outcome(rng, dist)
+                if dist isa CAR1
+                    p = _car1_predict(dist, ar, j)
+                    val = rand(rng, _car1_given(dist, p))
+                    _car1_push!(ar, dist, p, val, j)
+                else
+                    val = _rand_outcome(rng, dist)
+                end
             end
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
             val = _cell_shape(val, check_df[row, col])
             !replace_missings && (val = _keep_missing_components(val, check_df[row, col]))
+            rec === nothing || (y_sim[col] = val)
             store(col, i, row, val)
         end
     end
@@ -637,6 +661,7 @@ function simulate_data(
         random_effects = nothing,
         noise::Bool = true
     )
+    _check_re_correlation(dm, "simulate_data")
     _check_serialization(serialization)
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
@@ -724,6 +749,9 @@ function simulate_data_model(
         amt_col = cfg.amt_col,
         rate_col = cfg.rate_col,
         cmt_col = cfg.cmt_col,
+        ss_col = cfg.ss_col,
+        ii_col = cfg.ii_col,
+        addl_col = cfg.addl_col,
         t0 = cfg.t0,
         serialization = serialization,
         weights = cfg.weights_col,

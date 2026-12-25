@@ -894,7 +894,7 @@ function _compute_uq_wald_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
     xhat_active = xhat_full[active_idx]
 
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use; logs = !(approx_method isa GHQuadrature))
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))
@@ -1070,7 +1070,8 @@ function _compute_uq_wald_re(
     elseif approx_method isa GHQuadrature
         :forwarddiff
     else
-        kinked ? :fd_gradient : :ad_gradient
+        # the exact Hessian has no term for `re_correlation`
+        kinked || _re_corr(dm) !== nothing ? :fd_gradient : :ad_gradient
     end
     H_active, backend_used = _hessian_from_objective(
         obj_active, xhat_active;

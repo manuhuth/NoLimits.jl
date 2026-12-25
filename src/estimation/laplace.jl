@@ -389,11 +389,14 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     power::Vector{Any}
     # what the last gradient call with `keep_hess` left for the Hessian (`_laplace_outer_hess`)
     hess_state::Any
+    # per batch: the modes of its mixture components at the last gradient (`_kink_mixture_term`)
+    part_modes::Vector{Any}
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
-            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], nothing
+            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], nothing,
+            Any[nothing for _ in bstar_cache.b_star]
         )
     end
 end
@@ -608,6 +611,13 @@ function _logpdf_alr(d, u)
     x = _alr_inverse(u)
     return _logpdf_ad(d, x) + sum(log, x)
 end
+
+# Log chart: log b is Normal(μ, σ) or MvNormal(μ, Σ), and the density of log b is p(b) b.
+_logpdf_alr(d::LogNormal, u::Real) = _logpdf_ad(Normal(d.μ, d.σ; check_args = false), u)
+_logpdf_alr(d::LogNormal, u::AbstractVector) = _logpdf_alr(d, only(u))
+_logpdf_alr(d::Distributions.MvLogNormal, u::AbstractVector) = _logpdf_ad(d.normal, u)
+_alr_center(d::LogNormal) = d.μ
+_alr_center(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
 
 _alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 _alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
@@ -834,7 +844,7 @@ function _laplace_sample_b0s_impl(
                             error("Expected scalar random effect for $(re), got vector of length $(length(v)).")
                         v = v[1]
                     end
-                    b0s[i][first(r)] = convert(T, v)
+                    b0s[i][first(r)] = convert(T, info.chart === :log ? log(v) : v)
                 end
             else
                 draws = (
@@ -847,9 +857,10 @@ function _laplace_sample_b0s_impl(
                     ) ?
                     _laplace_lhs_draws_mvnormal(dist, n, rng, dim) : nothing
                 draws === nothing && (
-                    draws = _is_chart(info) ? [_alr_forward(rand(rng, dist)) for _ in 1:n] :
+                    draws = info.chart === :alr ? [_alr_forward(rand(rng, dist)) for _ in 1:n] :
                         [rand(rng, dist) for _ in 1:n]
                 )
+                info.chart === :log && (draws = [log.(v) for v in draws])
                 for i in 1:n
                     v = draws[i]
                     if v isa Number
@@ -1196,9 +1207,10 @@ const _build_theta_ctx = build_batch_theta_context
     )
 end
 
-@inline function _re_all_gaussian(dm::DataModel)
-    types = get_re_types(get_random(get_model(dm)))
-    return all(s -> s === :Normal || s === :MvNormal, values(types))
+# Every random effect has a Gaussian prior in the coordinates of the batch.
+@inline function _re_all_gaussian(dm::DataModel, info::REBatchInfo)
+    types = values(get_re_types(get_random(get_model(dm))))
+    return all(ri -> types[ri] in (:Normal, :MvNormal) || get_re_info(info)[ri].chart === :log, eachindex(types))
 end
 
 # Attach the (b-constant, Gaussian-RE) prior Hessian to a context. Computed at
@@ -1214,7 +1226,7 @@ function _ctx_with_prior_hess(
         cache::_LLCache,
         b
     )
-    _re_all_gaussian(dm) || return tctx
+    _re_all_gaussian(dm, batch_info) || return tctx
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
     Λ = _prior_neg_hess(lp, b, cfg)
@@ -1369,7 +1381,9 @@ function _re_free_prior_sum(
             idx = get_re_map(info).level_to_index[level_id]
             idx == 0 && continue
             r = get_ranges(info)[idx]
-            lp = get_is_scalar(info) ?
+            lp = info.chart === :log ?
+                _re_chart_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
+                get_is_scalar(info) ?
                 _re_prior_lp(dists, re, b[first(r)], has_anneal, anneal_sds, T_ll) :
                 _is_chart(info) ?
                 _rare(_re_chart_prior_lp)(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
@@ -1401,6 +1415,9 @@ function _laplace_logf_batch_impl(
         anneal_sds = anneal_sds, tctx = tctx
     )
     !isfinite(ll) && return T_ll(-Inf)
+    # not in the single-individual parts of a block-arrow batch, which adds the term once itself
+    _re_corr(dm) === nothing || length(get_inds(batch_info)) == 1 ||
+        (ll += _corr_value(_corr_terms(dm, batch_info, θ_re, cache), b))
     # constant-RE prior term (`const_prior = false`: VEM adds it with its θ-only terms)
     if const_prior
         const_ll = _const_re_prior_logf(
@@ -2149,7 +2166,7 @@ function _laplace_compute_bstar_batch_st!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, st, pool, tctx, power, rng, multistart.k
     )::Bool && return nothing
     # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
-    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    ctxs = st === nothing ? nothing : _ba_sub_ctxs(st, dm, θ_val, tctx, ll_cache)
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
@@ -2165,6 +2182,14 @@ function _laplace_compute_bstar_batch_st!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, grad_tol
     )::Bool && return nothing
     b0_default = _laplace_default_b0(dm, info, θ_val, const_cache, ll_cache; tctx = tctx)
+    if _re_corr(dm) !== nothing &&
+            (cache.warm !== nothing ? length(cache.warm[bi]) != nb : !cache.bstar_cache.has_bstar[bi])
+        b_own = _corr_own_start(
+            st, dm, θ_val, const_cache, ll_cache, b0_default, tctx;
+            optimizer = optimizer, optim_kwargs = optim_kwargs, adtype = adtype
+        )
+        logf(b_own) > logf(b0_default) && (b0_default = b_own)
+    end
     b_start = b0_default
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
     f_start = NaN   # log f(b_start), NaN = not evaluated yet
@@ -4132,7 +4157,8 @@ function _laplace_grad_term(
     # mixtures with a kinked component (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : Base.invokelatest(
-            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode, grad = true
+            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix, ebe_cache.part_modes, bi;
+            hessian = hessian, hmode, grad = true
         )
     r === nothing || return _restate_grad(r, θ)
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
@@ -4152,8 +4178,10 @@ function _laplace_grad_term(
     st = _ba_get(ebe_cache, bi, info)
     # a mode at a kink: active-set derivative (laplace_kink.jl)
     kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
+    corr = _re_corr(dm) !== nothing
+    corr && kink !== nothing && _corr_unsupported()
     # crossed designs keep the dense batch for reverse mode and for the network split
-    dense = st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
+    dense = !corr && st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
         outer_ad !== nothing || (
             xsplit !== nothing && _tab_has_rf(xtab, θ, get_inds(info)) &&
                 _XSPLIT_RATIO * length(_xpack_batch(xtab, get_inds(info))) < length(xsplit.w)
@@ -4167,6 +4195,7 @@ function _laplace_grad_term(
         )
         res === nothing || return _restate_grad(res, θ)
     end
+    corr && _corr_unsupported()
     grad_batch(oa, full = false) = _laplace_grad_batch(
         dm, info, θ, b, const_cache, cache, ebe_cache.ad_cache, bi;
         jitter = hessian.jitter,
@@ -4221,6 +4250,15 @@ _rev_key(dm, ad, full) = (typeof(dm), typeof(ad), full)
 _rev_failed(dm, ad, full) = lock(() -> _rev_key(dm, ad, full) in _REV_FAILED, _REV_FAILED_LOCK)
 _rev_failed!(dm, ad, full) = lock(() -> push!(_REV_FAILED, _rev_key(dm, ad, full)), _REV_FAILED_LOCK)
 
+# Only the block-arrow gradient has the correlation term of `re_correlation` in every curvature.
+_corr_unsupported() = throw(
+    ArgumentError(
+        "`re_correlation` is not supported for outcomes with a kink (Distributions.Laplace), for a " *
+            "numeric type other than Float64, and with the options use_trace_logdet_grad = false or " *
+            "use_hutchinson = true of Laplace."
+    )
+)
+
 _is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 
 # One batch term (log f, logdet(-H)) of the objective; logf = -Inf or logdet = Inf flags an
@@ -4240,7 +4278,8 @@ function _laplace_obj_term(
     )
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : Base.invokelatest(
-            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode, grad = false
+            _kink_mixture_term, dm, info, θ, b, const_cache, cache, mix, ebe_cache.part_modes, bi;
+            hessian = hessian, hmode, grad = false
         )
     r === nothing || return _restate_obj(r, eltype(θ))
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
@@ -4260,6 +4299,7 @@ function _laplace_obj_term(
     if st !== nothing && eltype(θ) === Float64
         return _restate_obj(Base.invokelatest(_ba_objective_batch, st, dm, θ, b, const_cache, cache, pool, hmode), eltype(θ))
     end
+    _re_corr(dm) === nothing || _corr_unsupported()
     tctx = _objective_theta_ctx(
         dm, info, θ, const_cache, cache, b, hmode; tctx = _safe_theta_ctx(dm, info, θ, cache; tab = xtab)
     )
@@ -4732,7 +4772,7 @@ function _laplace_accepted_multistart_batch_st!(
     margs === nothing && return 0.0
     sd = [Distributions.std(m) for m in margs]
     # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
-    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    ctxs = st === nothing ? nothing : _ba_sub_ctxs(st, dm, θ_val, tctx, ll_cache)
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
@@ -4961,6 +5001,8 @@ function _prior_precision(dm::DataModel, info::REBatchInfo, θu, b, const_cache,
     for (sub, m) in (st === nothing ? ((info, eachindex(b)),) : zip(st.subs, st.maps))
         P[m, m] .-= _fd(ForwardDiff.hessian, x -> _re_prior_logf_batch(dm, sub, θu, x, const_cache, llc), b[m])
     end
+    corr = st === nothing ? nothing : _ba_corr(st, dm, θu, llc)
+    corr === nothing || (P[st.shared, st.shared] .-= corr.H)
     return P
 end
 
@@ -5055,7 +5097,7 @@ function _fit_laplace_family(
     inner_opts = _resolve_inner_options(method.inner, dm)
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
-    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re; logs = true)
     ll_cache = _with_foce(
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -5631,7 +5673,7 @@ function _fit_laplace_family(
     raw = hasproperty(sol, :original) ? sol.original : sol
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).
-    # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    # EB modes are stored on the natural scale (simplex and log-normal REs are solved in a chart).
     eb_modes = ebe_cache.bstar_cache.b_star
     any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
         eb_modes = [

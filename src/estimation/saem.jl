@@ -5261,6 +5261,7 @@ function _saem_outcome_stats_rows(
     else
         nothing
     end
+    rec = nothing   # state of a recursion over the rows; a `CAR1` outcome has no statistic
     for i in eachindex(vrows)
         ctx = if row_map === nothing
             ctx0
@@ -5272,7 +5273,12 @@ function _saem_outcome_stats_rows(
                 helpers = cache.helpers, model_funs = cache.model_funs,
             )
         end
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        vrow = vrows[i]
+        if _has_recursion(ctx.helpers)
+            rec = _rec_next(T, rec, ctx, const_cov, obs_series, vrows, i)
+            vrow = _rec_row(vrow, rec)
+        end
+        obs = obs_f(ctx, sol_acc, const_cov, vrow)
         res = map(
             (st, d, y) -> _saem_outcome_stat_push(st, d, y[1][i], rng, T, y[2]),
             acc, NamedTuple{K}(obs), ys
@@ -6553,6 +6559,7 @@ function _saem_glm_supported(
         ll_cache::_LLCache
     )
     model = get_model(dm)
+    _has_recursion(ll_cache.helpers) && return false
 
     allowed = Union{Normal, Bernoulli, Poisson, Exponential}
     for (bi, info) in enumerate(batch_infos)

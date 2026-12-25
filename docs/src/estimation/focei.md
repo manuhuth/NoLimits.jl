@@ -47,8 +47,8 @@ The `interaction` flag controls whether the dependence of dispersion-type parame
   and the EB mode, the conditional log-likelihood term of the marginal approximation and the
   curvature (the rows of ``J_{ij}`` for dispersion parameters are zero) are all taken from it.
   The objective therefore cannot improve by inflating the dispersion at the prior mean. The
-  prior mean is the mean of each random-effect distribution (for `LogNormal(μ, σ)` it is
-  `exp(μ + σ²/2)`); FOCE raises an `ArgumentError` when it is not finite, for example for a
+  prior mean is the mean of each random-effect distribution (for `LogNormal(μ, σ)`, which is
+  expanded on the log scale, it is `exp(μ)`); FOCE raises an `ArgumentError` when it is not finite, for example for a
   `Cauchy` random effect. Families without a dispersion parameter (`Poisson`, `Bernoulli`,
   `Binomial`, `Geometric`, `Exponential`, `Gamma`, `Beta`) give the same result under FOCE
   and FOCEI. A residual model whose dispersion depends on the random effects (for example a

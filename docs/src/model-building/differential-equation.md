@@ -33,10 +33,10 @@ The following constraints are enforced at parse time:
 - Derived signals must always be referenced as function calls (`s(t)` or `s(\xi)`), never as bare symbols (`s`).
 - Unresolved symbols or functions in DE expressions raise an error during compilation.
 
-A parameter that moves a switch, such as `T1` in `ifelse(t > T1, 1.0, 0.0)`, gives a warning.
-Automatic differentiation returns 0 for the derivative of a comparison, so the gradient is wrong
-when the right-hand side jumps there. Write a lag time as a shifted time in `@formulas`
-(`x(max(t - T1, 0.0))`) or use a smooth switch.
+A parameter can move a switch, such as `T1` in `ifelse(t > T1, 1.0, 0.0)`: the solver stops at
+`T1`, and the derivatives with respect to it are exact. This needs the comparison of `t` with the
+parameter in the equation itself. In a helper function or in another form, such as `t - T1 > 0`, the
+derivative is 0, and the model gives a warning. Enzyme is not supported with such a switch.
 
 ## Symbol and Function Resolution
 

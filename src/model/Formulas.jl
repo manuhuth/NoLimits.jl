@@ -398,6 +398,8 @@ function _prob_ctor_rewrite(ex::Expr, ref)
     a = ex.args
     if ex.head == :call && a[1] === :^ && length(a) == 3 && !(a[3] isa Number)
         return Expr(:call, ref(:_pow), a[2], a[3])   # a literal exponent keeps `literal_pow`
+    elseif ex.head == :call && a[1] in (:truncated, :(Distributions.truncated))
+        return Expr(:call, ref(:_outcome_truncated), a[2:end]...)
     elseif ex.head == :call && _is_prob_ctor(a[1]) && !_has_kw(a)
         return Expr(:call, ref(:_outcome_dist), a...)
     elseif ex.head == :. && length(a) == 2 && _is_prob_ctor(a[1]) && a[2] isa Expr &&

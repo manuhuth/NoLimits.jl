@@ -1067,6 +1067,9 @@ function predict(
         )
         return _prediction_frame(df.id, df.time, df.observable, df.y, df.fitted)
     end
+    for d in (dm_old, dm_new)   # new levels would need their conditional distribution given K
+        d === nothing || _check_re_correlation(d, "predict with re_mode = :$(re_mode)")
+    end
     _validate_predict_re_mode(res, dm_new, re_mode)
     if re_mode == :marginal
         return _predict_marginal(
@@ -1126,6 +1129,7 @@ function predict(res::FitResult, newdata; kwargs...)
         primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col,
         rate_col = cfg.rate_col, cmt_col = cfg.cmt_col, t0 = cfg.t0,
+        ss_col = cfg.ss_col, ii_col = cfg.ii_col, addl_col = cfg.addl_col,
         serialization = cfg.serialization
     )
     dm_new = _has_observations(df, cfg) ? build() : with_logger(build, NullLogger())

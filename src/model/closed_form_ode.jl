@@ -168,6 +168,7 @@ function _detect_closed_form_impl(model)
     # Element-wise derivatives `D(x[k]) ~ ...` declare a vector-valued state: closed
     # forms are scalar-per-state, so such systems stay numerical.
     _de_has_elementwise_lines(de) && return _NO_CLOSED_FORM
+    any(_de_compares_time, get_de_lines(de)) && return _NO_CLOSED_FORM
     return _cf_plan(states, get_de_lines(de), get_de_signals(de))
 end
 

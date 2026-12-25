@@ -217,7 +217,7 @@ function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::
     ex isa Symbol && return push!(smooth, ex)
     ex isa Expr || return smooth
     f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
-    if ex.head === :comparison || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
+    if ex.head === :comparison || f === :sign || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
         # not in a chain: `0 < t / λ < 1` also compares with 1
         f !== nothing && any(a -> a isa Number && iszero(a), ex.args) && (ex = Expr(:call, map(_de_time_factor, ex.args)...))
         syms = _nl_collect_free_syms!(Set{Symbol}(), ex)
@@ -244,9 +244,14 @@ function _warn_switch_parameters(de, prede, helpers_block, params)
         isdisjoint(_nl_collect_free_syms!(Set{Symbol}(), ln.args[2]), params) || push!(params, ln.args[1])
     end
     smooth, switch = Set{Symbol}(), Set{Symbol}()
-    foreach(ln -> _de_split_syms!(smooth, switch, ln.args[end], helpers), get_de_lines(de))
+    # `t > T1` written in the equations has a derivative (`_de_extract_switches!`)
+    meta = get_de_meta(de)
+    vars, funs, taus = Set(meta.var_syms), Set(meta.fun_syms), Any[]
+    lines = [_de_extract_switches!(ln.args[end], vars, funs, taus) for ln in get_de_lines(de)]
+    foreach(tau -> _nl_collect_free_syms!(smooth, tau), taus)
+    foreach(ex -> _de_split_syms!(smooth, switch, ex, helpers), lines)
     names = sort!([s for s in get_de_meta(de).var_syms if s in params && (s in switch || !(s in smooth))])
-    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. Write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
+    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. The derivative is right when the condition is written as `t > $(names[1])` (or <, >=, <=) in the equation itself, not in a helper. Otherwise write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
     return nothing
 end
 
@@ -847,6 +852,7 @@ function calculate_formulas_all(
         error("Formulas require DE accessors ($(m.formulas.required_states), $(m.formulas.required_signals)). Pass sol_accessors from get_de_accessors_builder.")
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
+    _rec_check(helpers, varying_covariates)
     pre = calculate_prede(m, θ, η, const_covariates_i)
     ctx = (;
         fixed_effects = θ, random_effects = η, prede = pre,
@@ -876,6 +882,7 @@ function calculate_formulas_obs(
         error("Formulas require DE accessors ($(m.formulas.required_states), $(m.formulas.required_signals)). Pass sol_accessors from get_de_accessors_builder.")
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
+    _rec_check(helpers, varying_covariates)
     pre = calculate_prede(m, θ, η, const_covariates_i)
     ctx = (;
         fixed_effects = θ, random_effects = η, prede = pre,

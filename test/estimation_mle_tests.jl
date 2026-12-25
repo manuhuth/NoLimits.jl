@@ -1035,7 +1035,7 @@ end
     @test err isa ArgumentError
     @test occursin("not ForwardDiff-differentiable", err.msg)
     @test occursin("AutoFiniteDiff", err.msg)
-    @test occursin("censored/truncated", err.msg)
+    @test occursin("Rmath-backed", err.msg)
     # the same Dual MethodError from a threaded likelihood arrives wrapped (#484)
     obj_threaded(z, p) = fetch(Threads.@spawn Float64(z[1]))
     @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(

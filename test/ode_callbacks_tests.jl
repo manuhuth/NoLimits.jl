@@ -4,6 +4,7 @@ using DataFrames
 using ComponentArrays
 using OrdinaryDiffEq
 using Distributions
+using ForwardDiff
 
 @testset "ODE callbacks: bolus, infusion, reset" begin
     model = @Model begin
@@ -126,18 +127,19 @@ using Distributions
         @test_logs (:warn, r"evid_col is not set") match_mode = :any DataModel(
             model, df_evt; primary_id = :ID, time_col = :t
         )
-        # Doses coded in ADDL or SS are not given, which is warned about; SS = 99 is no code.
-        for (c, v, ii, none, warned) in (
-                (:ADDL, 2, 24, 0, true), (:ss, 1, 24, 0, true), (:SS, 99, 24, 0, false),
-                (:ADDL, "2", "24", ".", true), (:SS, "1", "24", ".", true),
+        # Doses coded in ADDL or SS need the keywords; SS = 99 is no code.
+        for (c, v, ii, none) in (
+                (:ADDL, 2, 24, 0), (:ss, 1, 24, 0), (:SS, 99, 24, 0),
+                (:ADDL, "2", "24", "."), (:SS, "1", "24", "."),
             )
             df_c = copy(df_evt)
             df_c.II = [none, ii, none]
             df_c[!, c] = [none, v, none]
-            logs, _ = Test.collect_test_logs() do
+            if v == 99
                 @test _ll(df_c; use_events = true) == ll_evt
+            else
+                @test_throws "no keyword names these columns" _ll(df_c; use_events = true)
             end
-            @test any(l -> occursin("ADDL, SS and II are not supported", l.message), logs) == warned
         end
         # Non-numeric AMT/RATE on event rows (e.g. "." read as text) name the column.
         df_str = copy(df_evt)
@@ -731,6 +733,91 @@ end
         out[i] = NoLimits.loglikelihood(dm, θ, ComponentArray())
     end
     @test all(==(ref), out)
+
+    # ADDL and SS against written-out doses: a dose every 2 time units, observations after
+    tight = set_solver_config(model; kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    obs(t0) = (t = t0 .+ [0.5, 1.0, 1.9], EVID = 0, AMT = 0.0, II = 0.0, ADDL = 0, SS = 0, y = [2.0, 1.5, 1.0])
+    dose(t; addl = 0, ss = 0, ii = 2.0) = (t = t, EVID = 1, AMT = 2.0, II = ii, ADDL = addl, SS = ss, y = missing)
+    table(parts...) = reduce(vcat, [DataFrame(; p...) for p in parts])
+    build(df; rate = 0.0, kw...) = DataModel(
+        tight, insertcols(df, :ID => 1, :CMT => 1, :RATE => rate .* (df.EVID .== 1));
+        primary_id = :ID, time_col = :t, evid_col = :EVID, kw...
+    )
+    cols = (; ss_col = :SS, ii_col = :II, addl_col = :ADDL)
+    ll(dm) = NoLimits.loglikelihood(dm, θ, ComponentArray())
+    for rate in (0.0, 4.0)
+        written(n) = build(table((dose(2.0 * k) for k in 0:(n - 1))..., obs(2.0 * (n - 1))); rate)
+        @test ll(build(table(dose(0.0; addl = 4), obs(8.0)); rate, cols...)) == ll(written(5))
+        @test ll(build(table(dose(0.0; ss = 1), obs(0.0)); rate, cols...)) ≈ ll(written(200)) atol = 1.0e-6
+    end
+
+    ss = table(dose(0.0; ss = 1), obs(0.0))
+    @test_throws "ss_col = :SS" build(ss)
+    @test_throws "SS = 2.0" build(table(dose(0.0; ss = 2), obs(0.0)); cols...)
+    @test_throws "Column SS must contain numeric values" build(DataFrames.transform(ss, :SS => ByRow(string) => :SS); cols...)
+    @test_throws "needs II > 0" build(table(dose(0.0; ss = 1, ii = 0.0), obs(0.0)); cols...)
+    @test_throws "first event row" build(table(dose(0.0), dose(2.0; ss = 1), obs(2.0)); cols...)
+    @test_throws "longer than II" build(ss; rate = 0.5, cols...)
+
+    # no steady state: the sum `auc` acts back once it is large
+    feedback = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            k = RealNumber(0.3)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1 + max(0.0, auc - 1.0e4)
+            D(auc) ~ x1
+        end
+        @initialDE begin
+            x1 = 0.0
+            auc = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), 1.0)
+        end
+    end
+    dm = DataModel(feedback, insertcols(ss, :ID => 1, :CMT => 1, :RATE => 0.0); primary_id = :ID, time_col = :t, evid_col = :EVID, cols...)
+    @test ll(dm) == -Inf
+end
+
+@testset "Switching times in the equations have derivatives" begin
+    model = @Model begin
+        @fixedEffects begin
+            T1 = RealNumber(1.2)
+            T2 = RealNumber(2.7)
+            k = RealNumber(0.3)
+            τ = RealNumber(0.4)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x) ~ ifelse(t > T1, 5.0, 0.0) + 2.0 * (T1 < t < T2) + 4.0 * (t ≥ T2) - k * x
+        end
+        @initialDE begin
+            x = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x(t) + x(t - τ), 1.0)
+        end
+    end
+    ts, ys = [1.0, 2.0, 5.0], [1.2, 5.0, 25.0]
+    dm = DataModel(
+        set_solver_config(model; kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)), DataFrame(ID = 1, t = ts, y = ys);
+        primary_id = :ID, time_col = :t
+    )
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    input(v, a, t) = t > a ? (1 - exp(-v[3] * (t - a))) / v[3] : zero(v[3])   # 1 per time unit from a on
+    x(v, t) = exp(-v[3] * t) + 7 * input(v, v[1], t) + 2 * input(v, v[2], t)
+    exact(v) = sum(logpdf(Normal(x(v, t) + x(v, t - v[4]), 1.0), y) for (t, y) in zip(ts, ys))
+    f(v) = NoLimits.loglikelihood(dm, ComponentArray(v, getaxes(θ)), ComponentArray())
+    v0 = collect(θ)
+    @test f(v0) ≈ exact(v0) rtol = 1.0e-7
+    @test ForwardDiff.gradient(f, v0) ≈ ForwardDiff.gradient(exact, v0) rtol = 1.0e-6
+    @test ForwardDiff.hessian(f, v0) ≈ ForwardDiff.hessian(exact, v0) rtol = 1.0e-5
 end
 
 @testset "ODE step budget grows with the number of doses" begin

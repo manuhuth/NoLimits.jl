@@ -789,17 +789,18 @@ _multistart_has_edges(dm::DataModel, θ, infos, cache) = _edge_possible(dm) && a
 end
 
 # EB modes of the Laplace objective at a SAEM/MCEM/VEM estimate, solved from the stored modes
-# `bstars`. Those ignore `likelihood_weights` (#434) and are not held on support edges (#550).
+# `bstars`. Those ignore `likelihood_weights` (#434), are not held on support edges (#550), and
+# for log-normal effects they are the modes in b, not in log b.
 function _multistart_laplace_modes(dm::DataModel, θ, bstars, infos, constants_re, ll_cache)
     ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ))
     ebe_cache.edge = _edge_possible(dm)
-    cinfos = _chart_batch_infos(dm, infos)
+    cinfos = _chart_batch_infos(dm, infos; logs = true)
     for bi in eachindex(infos)
         _laplace_store_bstar!(ebe_cache, bi, _chart_from_natural(cinfos[bi], bstars[bi]))
     end
     return first(
         _compute_bstars(
-            dm, θ, constants_re, ll_cache, EBEOptions(), _default_rng(); ebe_cache = ebe_cache
+            dm, θ, constants_re, ll_cache, EBEOptions(), _default_rng(); ebe_cache = ebe_cache, logs = true
         )
     )
 end
@@ -812,7 +813,8 @@ function _multistart_laplace_ll(dm::DataModel, res::FitResult)
         bstars, infos, θu, cc, ll_cache, constants_re = _resolve_bstars_for_re(dm, res, NamedTuple())
         θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
         cache = _dev_ll_cache(dm, ll_cache)
-        if get_likelihood_weights(dm) !== nothing || _multistart_has_edges(dm, θ_re, infos, cache)
+        if get_likelihood_weights(dm) !== nothing || _has_log_chart(dm) ||
+                _multistart_has_edges(dm, θ_re, infos, cache)
             bstars = _multistart_laplace_modes(dm, θ_re, bstars, infos, constants_re, ll_cache)
         end
         _dev_laplace_kink_warn("Multistart (ranking by the Laplace marginal)", dm, infos, θ_re, bstars, cc, cache)
