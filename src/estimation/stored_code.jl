@@ -102,7 +102,7 @@ end
 
 Store the compiled code of `fit_model(dm, method; kwargs...)` on disk. Later sessions with the
 same packages load it as soon as they build the same model with [`@Model`](@ref), so that the first fit
-does not have to compile. Load the packages of your script before you call this function. Returns
+does not have to compile. Needs Julia 1.11 or newer. Load the packages of your script before you call this function. Returns
 the folder with the code.
 
 Storing runs the fit once in a new Julia process and takes one to several minutes. A

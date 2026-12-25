@@ -4450,7 +4450,7 @@ Fit a model to data using the specified estimation method.
   the natural-scale parameters, expressing extra log-likelihood contributions as a
   *cost* — added to the negative log-likelihood (and, for gradient-based methods,
   differentiated via ForwardDiff). A no-op when `nothing` (default), so existing fits
-  are unaffected. Honored by every estimator except `BayesVEM`: the optimization methods (`MLE`, `MAP`,
+  are unaffected. Honored by every estimator except `BayesVEM` and `MCMC(sampler = :bayesvem)`: the optimization methods (`MLE`, `MAP`,
   `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled`, `PooledMap`) add it to
   the objective, and `MCMC`/`VI` add it to the Turing target via `@addlogprob!` as
   `-extra_objective` (i.e. a log-likelihood contribution on the natural scale). Under

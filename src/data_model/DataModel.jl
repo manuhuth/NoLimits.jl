@@ -2410,8 +2410,8 @@ observation counts, and saveat-mode resolution.
 - `re_correlation = nothing`: known correlation (or relationship) matrix between the levels of
   random effects, `(; a = (levels, K))` with one entry per correlated effect: the levels of
   `a` have the covariance `σ_a^2 K`, row `k` of the symmetric positive definite `K` belonging to
-  `levels[k]`. `levels` may contain levels without data. For scalar `Normal` effects, with `Laplace`, `FOCEI` and
-  `Pooled`; everything that needs independent levels raises an error. All individuals form one
+  `levels[k]`. `levels` may contain levels without data. For scalar `Normal` effects, with `Laplace`, `FOCEI`,
+  `Pooled` and `PooledMap`; everything that needs independent levels raises an error. All individuals form one
   batch. Unless the effect follows `K` exactly, add a second, independent effect on the same column.
 - `likelihood_weights::Union{Nothing, Symbol} = nothing`: column of per-individual
   conditional-likelihood weights `v_i`. The objective becomes

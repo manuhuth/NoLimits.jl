@@ -20,7 +20,7 @@ not use the stored code.
 
 ## Short way: `store_compiled`
 
-After the first fit of a model that you will use again, call
+`store_compiled` needs Julia 1.11 or newer. After the first fit of a model that you will use again, call
 
 ```julia
 store_compiled(dm, NoLimits.Laplace())

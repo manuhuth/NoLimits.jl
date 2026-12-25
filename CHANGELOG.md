@@ -61,7 +61,7 @@
   - `laplace_finish = true` (`SAEM`, `MCEM`; off by default): a final `Laplace` fit from the estimate,
     kept if the sampled likelihood is not lower;
   - a move of more than 1 on the transformed scale in one numeric M-step is taken back when the
-    objective of that step is then less than 0.1 worse (`:step_limit` in `refinements`), so that
+    objective of that step is then less than 0.1 worse, and not worse than at its start (`:step_limit` in `refinements`), so that
     parameters that the data do not determine rarely run off;
   - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
     prevents convergence, unless the likelihood rises away from the limit;
@@ -84,7 +84,8 @@
   rate.
 - `MCMC` starts the fixed effects at the values declared in `@fixedEffects` instead of at random
   values, and `get_converged` is `true` or `false` from the split R-hat (at most 1.05) and the
-  effective sample size (at least 400), also for one chain, with a warning (#753).
+  effective sample size (at least 400), with a warning when a limit is missed. For one chain a message
+  says that this cannot show whether the whole posterior was reached (#753).
 - New sampler `MCMC(; sampler = :bayesvem)` for models with random effects, also
   `compute_uq(res; method = :mcmc_refit, mcmc_sampler = :bayesvem)`: four NUTS chains from a
   `BayesVEM` fit, with time per gradient that grows linearly with the number of individuals. The
@@ -101,8 +102,8 @@
     networks without a penalty can end at another optimum.
 - Shorter first fit (#753): in test runs 46 instead of 68 s on average over 18 model and method
   combinations, with later fits up to a few percent slower. Installation takes 1.5 to 3.5 minutes
-  longer and more memory. Functions that run once are interpreted, so Julia's profiler and coverage
-  do not see them.
+  longer and more memory. On Julia 1.12 or newer, functions that run once are interpreted, so
+  Julia's profiler and coverage do not see them.
 - New `store_compiled(dm, method)` (Julia 1.11 or newer): stores the compiled code of a model for
   later sessions (#753).
 - Symbolics is no longer a dependency, so NoLimits loads faster; closed forms are detected without it.
@@ -190,7 +191,7 @@
 - `Multistart` ranks `Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` runs by the marginal
   log-likelihood at their estimates, computed by importance sampling with the same random seeds for
   all runs, instead of by the objective or, for `SAEM` and `MCEM`, by the Laplace approximation.
-  Models with a simplex-valued random effect keep the old ranking.
+  Models with a simplex-valued random effect or with `re_correlation` keep the old ranking.
   With 4 starts, the run with the best `Laplace` or `FOCEI` objective was more than 1
   log-likelihood unit worse than the best run in 173 of 845 test rankings on six benchmark models; with
   the new ranking this happens in one. It takes 2 % of the time of the fits, and nothing when all runs
