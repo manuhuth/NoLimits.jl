@@ -163,6 +163,11 @@ transit compartments to the same data. The table lists the final objective of ea
    3 │     8    47.9198
 ```
 
+The length of a chain can also be a real number that is estimated together with the other
+parameters. For a delayed dose this needs no chain and no numerical solver:
+[Delays and Growth Curves Without a Numerical Solver](closed-form-delays-growth.md) shows
+the formula and its limits.
+
 ## Part 2: A Latent Neural ODE
 
 ### Data
@@ -292,6 +297,8 @@ plot_fits(res_nn; ncols = 4, shared_x_axis = true, shared_y_axis = true)
 - [Vector-Valued States](../model-building/differential-equation.md#Vector-Valued-States) -
   the rules for vector states and element-wise derivatives.
 - [Data Model Construction](../data-model-construction.md) - event tables and `CMT`.
+- [Delays and Growth Curves Without a Numerical Solver](closed-form-delays-growth.md) - a
+  transit chain of real-number length as a formula.
 - [Neural Differential Equations (SAEM)](mixed-effects-nn-saem.md) - networks inside a
   compartmental ODE.
 - [All tutorials](index.md) - the full list, tagged by outcome, model, and estimator.

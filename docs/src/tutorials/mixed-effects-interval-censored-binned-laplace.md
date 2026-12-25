@@ -430,6 +430,6 @@ All four 95% intervals cover the simulation truth.
 
 ## Where to go next
 
-- [Copula Random Effects (Laplace)](mixed-effects-copula-random-effects-laplace.md) - the next tutorial.
+- [Event Times and Joint Models](mixed-effects-event-times.md) - the next tutorial.
 - [All tutorials](index.md) - the full list, tagged by outcome, model, and estimator.
 - [Troubleshooting](../troubleshooting.md) - when a fit fails or does not converge.
