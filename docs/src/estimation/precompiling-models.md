@@ -142,7 +142,7 @@ Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 
 | | First fit in a fresh session | Pkgimage size |
 | --- | --- | --- |
-| Without workload | 11 s | - |
+| Without workload | more than 10 s | - |
 | With workload | < 0.5 s | 15 MB |
 
 These times hold for a session in which CSV.jl is not loaded. The next section explains why this
