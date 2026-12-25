@@ -776,8 +776,6 @@ function _mix_psd(M::AbstractMatrix)
     end
     return V * ((A + S) / 2) * V'
 end
-_dual_order(::Type) = 0
-_dual_order(::Type{ForwardDiff.Dual{T, V, N}}) where {T, V, N} = 1 + _dual_order(V)
 
 # Per person and combination (c, h, Q) and the places of its shared effects in δ, or `nothing`.
 function _mix_quadratics(dm, dmc, info, θ::ComponentArray, pl, const_cache, cache, mix; hmode)
