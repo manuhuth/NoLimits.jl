@@ -1486,12 +1486,20 @@ end
     H, g = [2.0 0.3; 0.3 1.0], [1.0, -2.0]
     p, decrease, pd = NoLimits._trust_region_step(H, g, 100.0)
     @test pd && p ≈ -(H \ g) && decrease ≈ dot(g, H \ g) / 2
-    for A in (H, [1.0 0.0; 0.0 -0.5])      # on the boundary; the second is not convex
+    # on the boundary; the others are not convex, with (almost) no gradient along the negative curvature
+    N = [-1.0 0.0; 0.0 1.0]
+    for (A, g, Δ) in (
+            (H, g, 0.5), ([1.0 0.0; 0.0 -0.5], g, 0.5), (N, [1.0e-10, 0.0], 1.0), (N, [0.0, 0.0], 1.0),
+            (N, [0.0, 1.0], 1.0), (N, [-1.0e-20, 0.5], 2.0),
+        )
         q(x) = dot(g, x) + dot(x, A * x) / 2
-        p, decrease, _ = NoLimits._trust_region_step(A, g, 0.5)
-        @test norm(p) ≈ 0.5 && decrease ≈ -q(p)
-        @test all(a -> q(p) <= q(0.5 .* [cos(a), sin(a)]) + 1.0e-8, range(0, 2π; length = 200))
+        p, decrease, _ = NoLimits._trust_region_step(A, g, Δ)
+        @test norm(p) ≈ Δ && decrease ≈ -q(p)
+        @test all(a -> q(p) <= q(Δ .* [cos(a), sin(a)]) + 1.0e-8, range(0, 2π; length = 200))
     end
+    @test NoLimits._trust_region_step(N, [1.0e-10, 0.0], 1.0)[2] ≈ 0.5
+    # negative curvature within the noise of the Hessian is no direction: the log of an SD at 0
+    @test NoLimits._trust_region_step([-1.0e-6 0.0; 0.0 1.0], [0.0, 0.5], 1.0)[1] ≈ [0.0, -0.5]
     # minimum at log.(c), from a start where LBFGS needs more than 5 iterations
     c = [1.0, 20.0, 300.0]
     f(x) = sum(exp.(x) .- c .* x)
@@ -1504,6 +1512,16 @@ end
     @test SciMLBase.successful_retcode(sol) && calls[] > 3     # three for the Hessian, then the steps
     @test sol.u ≈ log.(c) atol = 1.0e-2
     @test sol.objective ≈ f(log.(c)) atol = 1.0e-4
+    # started next to a saddle at 0 in its first coordinate, it does not end there
+    fs(x) = x[1]^4 / 4 - x[1]^2 / 2 + sum(exp.(x[2:3]) .- c[2:3] .* x[2:3])
+    gs(x) = [x[1]^3 - x[1]; exp.(x[2:3]) .- c[2:3]]
+    u0 = [1.0e-10, 0.0, 0.0]
+    probs = OptimizationProblem(OptimizationFunction((x, _) -> fs(x), Optimization.AutoForwardDiff()), u0)
+    sol = NoLimits._newton_end_solve(
+        (cb, u) -> solve(SciMLBase.remake(probs; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+        (G, x) -> (G .= gs(x); fs(x)), u0, 200
+    )
+    @test abs(sol.u[1]) ≈ 1 atol = 1.0e-2
     # accept! gets the steps that were taken, not the points of the Hessian or rejected steps
     steps = Tuple{Vector{Float64}, Float64}[]
     sol = NoLimits._newton_end_solve(
