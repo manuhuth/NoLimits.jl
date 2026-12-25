@@ -551,8 +551,9 @@
   - Mixtures of random effects: fits, `get_random_effects` and the functions after a fit use the most
     probable component of each level, and the sampled marginal log-likelihood (`Multistart`, `fit_cv`,
     `get_marginal_likelihood`) no longer misses components. `Laplace` and `FOCEI` expand every
-    component on its own when the levels share another effect (sites, crossed items). Mixtures that
-    cannot be integrated by component give a warning, and the fit is marked as not converged.
+    component on its own when the levels share another effect (sites, crossed items), and all modes of
+    the shared effects count. Mixtures that cannot be integrated by component, or whose value depends
+    on the expansion point, give a warning, and the fit is marked as not converged.
   - `predict` with `re_mode = :population`, `complete_data_loglikelihood(eta = :mean)`, `Pooled` and
     `fit_cv` with `unseen_re_mode = :mean` stop for a `LatentClass` instead of using the mean of the
     class numbers. `VEM` and `BayesVEM` warn about it.
