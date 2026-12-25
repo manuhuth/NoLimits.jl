@@ -712,7 +712,8 @@ end
             σ = RealNumber(0.5, scale = :log)
             Ω = RealLiePSDMatrix(
                 Matrix{Float64}(I, 3, 3); blocks = [1, 1, 2],
-                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3, calculate_se = true
+                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3, calculate_se = true,
+                prior = InverseWishart(6.0, Matrix{Float64}(I, 3, 3))
             )
         end
         @randomEffects begin
@@ -732,6 +733,11 @@ end
     y = 1.0 .+ 0.2 .* tt .+ 0.3 .* randn(rng, length(ids))
     df = DataFrame(ID = ids, t = tt, y = y)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+
+    # the sampler that starts from a BayesVEM fit would mix up the eigenvalues of a block
+    @test_throws r"Ω is a covariance matrix with blocks" fit_model(
+        dm, NoLimits.MCMC(; sampler = :bayesvem); constants = (; a = 1.0, σ = 0.5)
+    )
 
     res = fit_model(dm, NoLimits.Laplace())
     @test NoLimits.get_converged(res)

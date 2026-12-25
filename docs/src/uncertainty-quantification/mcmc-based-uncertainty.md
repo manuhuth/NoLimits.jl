@@ -112,7 +112,7 @@ The MCMC refit can be configured in two ways. Either pass a fully configured met
 
 Or configure the sampler through individual keyword arguments:
 
-- `mcmc_sampler` - the sampling algorithm (`nothing`, the default, is the default sampler of `MCMC()`, see [MCMC](../estimation/mcmc.md)).
+- `mcmc_sampler` - the sampling algorithm (`nothing`, the default, resolves to Turing's `NUTS(0.75)`; `:bayesvem` runs four chains from a BayesVEM fit, see [MCMC](../estimation/mcmc.md)).
 - `mcmc_turing_kwargs` - keyword arguments forwarded to Turing's sampling call.
 - `mcmc_adtype` - automatic differentiation backend for the sampler.
 - `mcmc_fit_kwargs` - additional keyword arguments for the underlying `fit_model` call.
