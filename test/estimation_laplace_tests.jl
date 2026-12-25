@@ -640,6 +640,13 @@ end
         @test v ≈ exact(collect(θ)) rtol = 1.0e-3
         @test collect(g) ≈ ForwardDiff.gradient(exact, collect(θ)) rtol = 1.0e-2
     end
+    _, infos, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    cache = build_ll_cache(dm)
+    @test_logs (:warn, r"LatentClass") NoLimits._vem_warn_classes(dm, infos, θ, cache, "VEM")
+    dm_n = fx_re_dm()
+    _, infos_n, _ = NoLimits._build_re_batch_infos(dm_n, NamedTuple())
+    θ_n = get_θ0_untransformed(NoLimits.get_model(dm_n).fixed.fixed)
+    @test_logs NoLimits._vem_warn_classes(dm_n, infos_n, θ_n, build_ll_cache(dm_n), "VEM")
 end
 
 # #408: nested REs (ID + SITE) make each site a block-arrow batch; its structured path

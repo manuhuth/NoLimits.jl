@@ -272,7 +272,7 @@ classes = round.(Int, get_random_effects(res).class.class_1)     # most probable
 - Fits take longer than without a mixture, because each component has its own mode.
 - **Several levels in one batch**: a mixture can stand beside an effect that several levels share, such as a site effect. A `LatentClass` cannot for `Laplace`, `FOCEI` and `GHQuadrature`, which stop with an error; use `SAEM`.
 - Models with `re_correlation` do not accept mixtures.
-- **Estimators**: use `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM` or `MCEM`. `VEM` and `BayesVEM` run, but their normal approximation cannot change the class of an individual: they can end at a wrong solution and still report convergence. The gradient-based samplers of `MCMC` rarely move an individual between the classes, so compare several chains.
+- **Estimators**: use `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM` or `MCEM`. `VEM` and `BayesVEM` run, but their normal approximation cannot change the class of an individual: they can end at a wrong solution and still report convergence, so they give a warning. The gradient-based samplers of `MCMC` rarely move an individual between the classes, so compare several chains.
 
 ## Metadata and Builder Accessors
 

@@ -1277,6 +1277,16 @@ end
 
 # The variational parameters are unbounded, so optimizers that need a finite box on every
 # coordinate cannot run the joint problem.
+# A normal q cannot move a level to another class, so the fit can converge at a wrong solution.
+function _vem_warn_classes(dm::DataModel, batch_infos, θ, cache, label)
+    i = findfirst(info -> get_n_b(info) > 0, batch_infos)
+    i === nothing && return nothing
+    dists = _batch_re_dists(dm, batch_infos[i], _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
+    any(ds -> any(d -> any(_is_latent_class, values(d)), ds), dists) &&
+        @warn "$(label): a `LatentClass` random effect can end at a wrong solution that is reported as converged, because the normal approximation cannot change the class of a level. Use Laplace, FOCEI, GHQuadrature, SAEM or MCEM."
+    return nothing
+end
+
 function _vem_check_optimizer(opt)
     (
         nameof(parentmodule(typeof(opt))) === :OptimizationBBO ||
@@ -1379,6 +1389,7 @@ function _fit_model(
     # start repair shared with SAEM/MCEM: no finite log-joint for any initial RE draw
     θ0_r = _em_repair_start(dm, batch_infos, θ0_u, const_cache, ll_cache, rng, re_names, "VEM")
     θ0_u = θ0_r
+    _vem_warn_classes(dm, batch_infos, θ0_u, ll_cache, "VEM")
     θ_const_u = deepcopy(θ0_u)
     _apply_constants!(θ_const_u, constants)
     θ_const_t = transform(θ_const_u)

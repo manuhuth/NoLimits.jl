@@ -1317,6 +1317,7 @@ function _fit_model(
     caches = ll_caches isa Vector ? ll_caches : [ll_caches]
     θ0_u = theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed
     θ0_u = _em_repair_start(dm, batch_infos, θ0_u, const_cache, caches[1], rng, re_names, "BayesVEM")
+    _vem_warn_classes(dm, batch_infos, θ0_u, caches[1], "BayesVEM")
     θ_const_u = deepcopy(θ0_u)
     _apply_constants!(θ_const_u, constants)
     θ_const_t = transform(θ_const_u)
