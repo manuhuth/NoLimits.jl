@@ -737,6 +737,50 @@ end
     @test D(λ -> f(λ, Inf), 1.5) ≈ D(λ -> f(λ, nothing), 1.5)
 end
 
+@testset "a recursion whose state goes into a network" begin
+    model = @Model begin
+        @helpers begin
+            recursion_start(pre, cc) = (tol = 0.0,)
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tol = 0.5 * s.tol + 0.1 * y_prev.y,)
+        end
+        @fixedEffects begin
+            a = RealNumber(3.0)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.4; scale = :log)
+            ζ = FFNNParameters((2, 1, 1); function_name = :NN1, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            tol = Covariate()   # replaced by the state of the recursion
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + NN1([tol, t / 10], ζ)[1], σ)
+        end
+    end
+    t = [0.5, 2.0, 7.0, 16.0]
+    ys = [[4.1, 3.2, 4.4, 2.9], [2.7, 3.9, 3.1, 3.6], [3.3, 3.0, 4.8, 4.0]]
+    dm = DataModel(model, DataFrame(ID = repeat(1:3; inner = 4), t = repeat(t, 3), tol = 0.0, y = reduce(vcat, ys)); primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    θ.ζ = [2.0, -1.0, -0.5, 2.0, 0.3]
+    function exact(θ)
+        z = θ.ζ
+        return sum(ys) do y
+            s = accumulate((s, v) -> 0.5 * s + 0.1 * v, [0.0; y[1:3]])
+            μ = θ.a .+ z[4] .* tanh.(z[1] .* s .+ z[2] .* t ./ 10 .+ z[3]) .+ z[5]
+            logpdf(MvNormal(μ, Symmetric(θ.σ^2 * I + fill(θ.ω^2, 4, 4))), y)
+        end
+    end
+    g = ForwardDiff.gradient(exact, θ)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, gm = NoLimits.objective_and_gradient(m, dm, θ)
+        @test v ≈ exact(θ) rtol = 1.0e-10
+        @test gm ≈ g rtol = 1.0e-7
+    end
+end
+
 @testset "outcomes that depend on the rows before (CAR1, recursion)" begin
     model = @Model begin
         @helpers begin

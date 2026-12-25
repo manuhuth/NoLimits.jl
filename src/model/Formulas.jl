@@ -1045,7 +1045,8 @@ function _formulas_build_formulas_expr(
     bind_names[(end - length(implicit_var) + 1):end] .= implicit_var
 
     rowbatch_expr = nothing
-    if hoist
+    # the state of a recursion replaces covariates row by row: nothing is known in advance
+    if hoist && !(:recursion_update in helper_names)
         not_free = Set{Symbol}(
             vcat(
                 re_names, prede_names, state_names, signal_names, dynamic_cov_names,
