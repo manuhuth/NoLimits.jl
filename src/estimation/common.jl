@@ -1240,9 +1240,9 @@ end
 #
 # Values are matched to the declared bounds by name: a ComponentArray in another order is a
 # valid start. `check_bounds = false` (methods with `ignore_model_bounds = true`) skips only
-# the declared-bound check.
+# the declared-bound check, `constant` names parameters without it: their start is not used.
 function _validate_theta_override(
-        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true
+        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true, constant = ()
     )
     θ === nothing && return nothing
     fe = get_fixed(get_model(dm))
@@ -1266,12 +1266,13 @@ function _validate_theta_override(
     lo_all, hi_all = get_bounds_untransformed(fe)
     if check_bounds && length(present) == length(known)
         for n in present
+            n in constant && continue
             xs = _vals(getproperty(θ, n))
             lo = _vals(getproperty(lo_all, n))
             hi = _vals(getproperty(hi_all, n))
             (length(lo) == length(xs) && length(hi) == length(xs)) || continue
             for i in eachindex(xs)
-                lo[i] <= xs[i] <= hi[i] ||
+                _in_bounds(xs[i], lo[i], hi[i]) ||
                     error("Value $(_label(n, i, length(xs))) in $(option) is $(xs[i]), outside its declared bounds [$(lo[i]), $(hi[i])].")
             end
         end
@@ -1304,7 +1305,10 @@ function _validate_theta_override(
     return nothing
 end
 
-function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
+# Up to rounding: an estimate at a bound can lie beyond it, as in exp(log(0.1)) > 0.1, or after a Float32 phase.
+_in_bounds(x, lo, hi; atol = 0) = lo <= x <= hi || any(b -> isapprox(x, b; atol, rtol = 1.0e-6), (lo, hi))
+
+function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true, constant = ())
     # Every estimator needs a complete start, including parameters fixed by constants (#465).
     if θ0 !== nothing
         for n in get_names(get_fixed(get_model(dm)))
@@ -1312,7 +1316,7 @@ function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
         end
     end
     return _validate_theta_override(
-        dm, θ0, "theta_0_untransformed"; check_bounds = check_bounds
+        dm, θ0, "theta_0_untransformed"; check_bounds, constant
     )
 end
 
@@ -1720,8 +1724,8 @@ end
     # which is ±Inf for a half-infinite box.
     if use_bounds
         v = collect(θ0_init)
-        outside = findall(i -> !(lb[i] <= v[i] <= ub[i]), eachindex(v))
-        on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
+        outside = findall(i -> !_in_bounds(v[i], lb[i], ub[i]; atol = 1.0e-6), eachindex(v))
+        on_bound = findall(i -> v[i] <= lb[i] || v[i] >= ub[i], eachindex(v))
         isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
         if !isempty(outside)
             coord_names = try
@@ -4571,6 +4575,7 @@ Fit a model to data using the specified estimation method.
         error("Cannot fit: every observation of $(join(string.(get_obs_cols(dm)), ", ")) is missing (or excluded by the EVID column). At least one observed value is required.")
     kwargs = _normalize_fit_options(NamedTuple(kwargs))
     fit_options_pooled_init = _as_namedtuple(fit_options_pooled_init)
+    _validate_fit_overrides(dm, kwargs)
     if haskey(kwargs, :theta_0_untransformed)
         kwargs = merge(
             kwargs,
@@ -4579,10 +4584,10 @@ Fit a model to data using the specified estimation method.
         bm = _base_method(method)
         _validate_theta_0(
             dm, kwargs.theta_0_untransformed;
-            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds)
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
+            constant = keys(get(kwargs, :constants, NamedTuple()))
         )
     end
-    _validate_fit_overrides(dm, kwargs)
     kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
