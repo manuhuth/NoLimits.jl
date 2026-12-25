@@ -1297,10 +1297,13 @@ function _onepass_logdet_derivatives(
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
         shared_means = nothing, prior_cols::Bool = true, ysplit = nothing
     )
-    r = _focei_grad_negH_batch(
-        dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
-    )
-    (r === nothing || r[1] === nothing) && return nothing
+    # laplace_netode.jl checks the derivatives themselves (NaN) instead of a pass at (θ, b)
+    if !(ysplit isa NamedTuple && ysplit.ctx isa _NSYCtx)
+        r = _focei_grad_negH_batch(
+            dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
+        )
+        (r === nothing || r[1] === nothing) && return nothing
+    end
     nv = _ntri(length(b))
     # FOCE: H depends on θ through the prior mean too (dispersion at m(θ)), so no fixed
     # effect is prior-only and all of θ is differentiated through F (#423).

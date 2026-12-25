@@ -61,6 +61,10 @@ fully optimized.
 - `ebe_maxiters::Int = 30`: maximum iterations of each inner optimization (one per
   individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
+With `penalty = (; ζ = :auto)` the penalty differs between the runs, and they are ranked by the
+approximate evidence (see [`fit_model`](@ref)). Runs of a network without a penalty give a warning:
+the lowest objective is often the run that overfits most.
+
 Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, which is
 negated for the ranking, and BayesVEM runs are ranked by their bound. Laplace, FOCEI, SAEM, MCEM
 and VEM runs are ranked by the marginal log-likelihood at each run's estimate minus `penalty` and
@@ -757,7 +761,7 @@ function _multistart_marginal_scores(dm::DataModel, results, own, serialization)
     cands, kept = Any[], Int[]
     for i in ids
         c, err = try
-            _marginal_is(dm, results[i]; ll_cache = caches), nothing
+            _marginal_is(dm, results[i]; ll_cache = caches, volume = _auto_log_volume(results[i])), nothing
         catch err
             err isa InterruptException && rethrow()
             nothing, err
@@ -832,6 +836,7 @@ function _multistart_laplace_ll(dm::DataModel, res::FitResult)
         total -= _penalty_value(θu, _fit_kw(res, :penalty, NamedTuple()))
         extra = _fit_kw(res, :extra_objective, nothing)
         extra === nothing || (total -= extra(θu))
+        total -= _auto_log_volume(res)
         (Float64(total), nothing)
     catch err
         err isa InterruptException && rethrow()
@@ -849,7 +854,7 @@ function _multistart_score(res::FitResult)
         err isa InterruptException && rethrow()
         NaN
     end
-    return isfinite(obj) ? _multistart_sign(get_method(res)) * obj : Inf
+    return isfinite(obj) ? _multistart_sign(get_method(res)) * obj + _auto_log_volume(res) : Inf
 end
 
 """
@@ -923,7 +928,14 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     ode_kwargs_inner = get(kw_nt, :ode_kwargs, NamedTuple())
     serialization = get(kw_nt, :serialization, EnsembleThreads())
 
-    _validate_fit_overrides(dm, kw_nt)
+    isempty(_auto_penalty_names(get(kw_nt, :penalty, NamedTuple()), :cv)) ||
+        throw(ArgumentError("Multistart: with penalty = :cv every run would choose its own penalty. Fit once with :cv and pass NoLimits.get_fit_kwargs(res).penalty."))
+    auto = _auto_penalty_names(get(kw_nt, :penalty, NamedTuple()))
+    _check_auto_penalty(dm, auto)
+    _validate_fit_overrides(
+        dm, isempty(auto) ? kw_nt : merge(kw_nt, (; penalty = Base.structdiff(kw_nt.penalty, NamedTuple{auto})))
+    )
+    _warn_unpenalized_ranking(dm, method, kw_nt)
     _check_serialization(serialization)
     # Checked before any start runs, not as "All N multistart runs failed" (#465).
     _check_fit_kwargs(

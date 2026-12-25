@@ -1103,8 +1103,10 @@ function _validate_constants_penalty(fe::FixedEffects, constants::NamedTuple, pe
     for name in keys(penalty)
         name in fixed_set || error("Unknown penalty parameter $(name).")
         w = getfield(penalty, name)
-        (w isa Real && isfinite(w) && w >= 0) ||
-            error("penalty.$(name) must be a finite, non-negative number (the penalty is quadratic regularization); got $(repr(w)).")
+        (w isa Union{Real, AbstractVector{<:Real}} && all(x -> isfinite(x) && x >= 0, w)) ||
+            error("penalty.$(name) must be a finite, non-negative number, or a vector of them with one for each element (the penalty is quadratic regularization); got $(repr(w)).")
+        w isa Real || size(w) == size(getproperty(get_θ0_untransformed(fe), name)) ||
+            error("penalty.$(name) has $(length(w)) weights, which is not the size of $(name).")
     end
     if !isempty(keys(constants))
         _validate_constant_shapes(fe, constants)
@@ -2605,6 +2607,9 @@ function _data_fingerprint(dm::DataModel)
     h = hash(propertynames(df), h)
     for c in eachcol(df)
         h = _hash_elements(c, h)
+    end
+    for f in values(get_model_funs(get_model(dm)))     # the source does not show `scale_inputs`
+        f isa _ScaledInputs && (h = hash(round.([f.center; f.scale]; sigdigits = 8), h))
     end
     return h
 end
@@ -4418,7 +4423,17 @@ Fit a model to data using the specified estimation method.
 - `constants::NamedTuple = NamedTuple()`: fix named parameters at given values on the
   natural scale. Fixed parameters are removed from the optimizer state.
 - `penalty::NamedTuple = NamedTuple()`: add per-parameter quadratic penalties on the
-  natural scale (not available for `MCMC` and `BayesVEM`).
+  natural scale (not available for `MCMC` and `BayesVEM`), a number or a vector with one weight for each
+  element. For the weights `ζ` of a network, soft tree or spline, `penalty = (; ζ = :auto)` estimates the
+  strength from the data: fits at a fixed penalty `λ/2 Σ ζ²` alternate with `λ = (edf + 1) / (Σ ζ² + 1)`,
+  where `edf` is the effective number of weights. Each layer of an `FFNNParameters` network, and the splits
+  and the leaves of a soft tree, have their own `λ`. `get_notes(res).auto_penalty` holds `lambda`, `edf`,
+  the number of fits and the term that turns the objective into the approximate evidence. `Laplace` and
+  `FOCEI` return the best of these fits, which stop at `reltol = 1e-6` unless `optim_kwargs` sets another
+  one. `SAEM`, `MCEM`, `VEM` and `GHQuadrature` start from the best Laplace fit and use its penalty.
+  `penalty = (; ζ = :cv)` multiplies this `λ` by 0.1, 10 or 100 if this predicts left-out individuals better
+  by more than one standard error (5 folds). It takes about 25 fits, but holds where the random effects are
+  too simple; `get_notes(res).cv_penalty` has the factor and the scores.
 - `extra_objective = nothing`: optional user-supplied term `θu -> Real`, a function of
   the natural-scale parameters, expressing extra log-likelihood contributions as a
   *cost* — added to the negative log-likelihood (and, for gradient-based methods,
@@ -4526,6 +4541,12 @@ Fit a model to data using the specified estimation method.
         float32_polish::Bool = true,
         kwargs...
     )
+    for (how, f) in ((:cv, _fit_cv_penalty), (:auto, _fit_auto_penalty))
+        isempty(_auto_penalty_names(get(kwargs, :penalty, nothing), how)) || return Base.invokelatest(
+            f, dm, method, args...; store_data_model, pooled_init, fit_options_pooled_init,
+            _ad_hint, precision, float32_polish, kwargs...
+        )
+    end
     if precision !== Float64
         (pooled_init === false && isempty(fit_options_pooled_init)) ||
             throw(ArgumentError("precision = Float32 does not support pooled_init."))
@@ -6112,6 +6133,13 @@ function _ll_solve_de(
         end
         cache.ptime_stops && _nl_enzyme_reverse() &&
             (prob = _ll_ptime_prob(dm, idx, θ, η_ind, cache, prob, u0_T, p_flat, events, compiled, eager))
+        # outer gradient of a model with networks in the right-hand side (laplace_netode.jl)
+        ns = T <: ForwardDiff.Dual ? get(cache.focei_memo, :netsens_ctx, nothing) : nothing
+        if ns !== nothing && (ns::_NSCtx).mode !== :off
+            w = _ns_hook(ns::_NSCtx, cache, idx, prob, layout, u0_T, p_flat, events)
+            return w === nothing ? _ll_failed_value(k) :
+                _ll_accessors_then(k, get_de_accessors_builder(get_de(model)), w, compiled)
+        end
         return _ll_solve_template(
             cache, prob, layout, u0_T, p_flat, events,
             get_de_accessors_builder(get_de(model)), compiled, k, eager
@@ -6618,6 +6646,8 @@ function _xstack_eval(fs, ws, xs, owner, groups, flags)
     for (g, fl) in zip(groups, flags), blk in Iterators.partition(g, _XSTACK_BLOCK)
         o = owner[first(blk)]
         y = _model_fun_batch(fs[o], xs[blk], ws[o], fl && length(blk) > 1)
+        calls = get(task_local_storage(), :nl_xcalls, nothing)
+        calls === nothing || push!(calls, (; f = fs[o], xs = xs[blk], w = ws[o], ys = y))
         out = _xstore!(out, blk, y, length(xs))
     end
     return out
@@ -6665,12 +6695,17 @@ end
 # Chain-rule split of the Laplace gradient (#406). With y_k the table values of batch k
 # (`_xpack_batch`), L(θ) = Σ_k L_k(θ, y_k(θ)) gives
 #   dL/dθ = Σ_k ∂L_k/∂θ|_y + Σ_k J_{y_k}(θ)ᵀ ∂L_k/∂y_k.
-# The batch passes differentiate in y_k instead of the network weights (`_xsplit_w`), the
+# The batch passes differentiate in y_k instead of the network weights (`_xsplit_table`), the
 # second sum is one gradient of the stacked table (`_xsplit_vjp!`).
 # Kill switch of the split, for tests comparing it against the unsplit gradient.
 const _XSPLIT = Ref(true)
-# split only for at least this many weights per table value of a batch
+# split only for at least this many weights per table value of a batch. Dense networks
+# (`_dense_layers`): at 4 FOCEI gradients are 1.2 to 1.4 times faster, less than the first fit
+# loses by compiling the split
 const _XSPLIT_RATIO = 10
+# networks in `@randomEffects` take part from this many weights on (Laplace and FOCEI fits of
+# 200 iterations: equal at 369, 1.7 times faster at 1,249)
+const _XSPLIT_RE_MIN = 300
 # reverse-mode split only for at least this many free parameters: measured with 10 and 100
 # individuals, 4 parameters gave no reliable gain, from 18 on the gradient was as fast or up to
 # 2.5 times faster
@@ -6719,34 +6754,88 @@ function _xunpack(x::AbstractVector, y, i::Int)
     return o, j
 end
 
-_xbatch_rf(tab, inds) = [tab.rf[tab.pos[i]] for i in inds]
+_xbatch_vals(tab, inds) = [(; rf = tab.rf[tab.pos[i]], re = tab.re === nothing ? nothing : tab.re[tab.pos[i]]) for i in inds]
 function _xpack_batch(tab, inds)
-    rfs = _xbatch_rf(tab, inds)
-    out = Vector{tab.T}(undef, _xlen(rfs))
-    _xpack!(out, 0, rfs)
+    vals = _xbatch_vals(tab, inds)
+    out = Vector{tab.T}(undef, _xlen(vals))
+    _xpack!(out, 0, vals)
     return out
 end
-# The table of `inds` with values `y` (eltype of `y`), `@randomEffects` sites recomputed.
+# The table of `inds` with values `y` (eltype of `y`); without `tab.re` the `@randomEffects`
+# sites are recomputed.
 function _xunpack_tab(tab, inds, y)
-    rfs, _ = _xunpack(_xbatch_rf(tab, inds), y, 0)
+    vals, _ = _xunpack(_xbatch_vals(tab, inds), y, 0)
     pos = zeros(Int, length(tab.pos))
     pos[inds] .= eachindex(inds)
-    return (; T = eltype(y), pos, rf = rfs, re = nothing)
+    return (;
+        T = eltype(y), pos, rf = [v.rf for v in vals],
+        re = tab.re === nothing ? nothing : [v.re for v in vals],
+    )
 end
 
-# Positions in θ of network weights read only through table sites: in `@formulas` only as
-# the weight argument of sites (`wcover`), not in `@randomEffects`, and no DE blocks.
-function _xsplit_w(dm::DataModel, θ::ComponentArray)
-    model = get_model(dm)
-    rb = model.formulas.rowbatch
-    (rb === nothing || isempty(rb.wcover)) && return Int[]
-    de = model.de
-    (de.de === nothing && de.prede === nothing && de.initial === nothing) || return Int[]
-    re_syms = Set{Symbol}()
-    for (_, s) in Base.pairs(get_re_syms(get_random(model)))
-        union!(re_syms, s)
+# Every model function is a dense network with a pullback written by hand (`_dense_vjp`).
+_dense_only(m::Model) = all(f -> _dense_layers(f) !== nothing, values(get_model_funs(m)))
+
+# `f()` and the network calls `(; f, xs, w, ys)` of the table builds in it (`_xstack_eval`).
+function _xrecord(f)
+    calls = Any[]
+    return task_local_storage(f, :nl_xcalls, calls), calls
+end
+# Recorded calls of a table build at θ with the positions `r` of their weights; `nothing` unless
+# all are dense networks whose inputs do not depend on θ (`other`: the calls at `_xother(θ)`).
+function _xcalls(calls, other, θ::ComponentArray)
+    θv = ComponentArrays.getdata(θ)
+    length(calls) == length(other) || return nothing
+    out = Any[]
+    for (c, o) in zip(calls, other)
+        w = c.w isa ComponentArray ? ComponentArrays.getdata(c.w) : c.w
+        r = w isa SubArray && length(parent(w)) == length(θv) ? only(parentindices(w)) : nothing
+        r isa UnitRange{Int} && w == view(θv, r) && _dense_layers(c.f) !== nothing && isequal(c.xs, o.xs) || return nothing
+        push!(out, (; c.f, c.xs, r, c.ys))
     end
-    return _flat_positions(θ, (n for n in rb.wcover if !(n in re_syms) && hasproperty(θ, n)))
+    return out
+end
+_xother(θ) = θ .+ 1.0e-4 .* (1 .+ abs.(θ))
+
+# The table of a Laplace gradient at θ and its split, `nothing` where it does not apply. `w`:
+# positions in θ of the network weights read only through table sites, no DE blocks. `tab`: the
+# table whose values the batch passes take as variables; its `@randomEffects` sites `rs` take
+# part (else `nothing`, and weights used there stay in θ) if every model function is a dense
+# network and these weights, at least `_XSPLIT_RE_MIN`, have no other use. `sink`: ∂L_k/∂y_k.
+function _xsplit_table(dm::DataModel, batch_infos, θ::ComponentArray, const_cache, cache, active = nothing; split::Bool = true)
+    model = get_model(dm)
+    build() = _batches_refree_table(dm, batch_infos, θ, cache, active)
+    dense = split && _dense_only(model)
+    tab, calls = dense ? _xrecord(build) : (build(), nothing)
+    de, rb, rs = model.de, model.formulas.rowbatch, _re_sites(model)
+    (split && tab !== nothing && de.de === nothing && de.prede === nothing && de.initial === nothing) || return tab, nothing
+    names = Symbol[]
+    if dense && rs !== nothing
+        names = _xcovered(dm, const_cache)
+        sites = Expr[]
+        for ex in values(get_re_dist_exprs(get_random(model)))
+            _re_rowbatch_sites!(ex, keys(get_model_funs(model)), sites)
+        end
+        all(s -> s.args[3] in names, sites) &&
+            length(_flat_positions(θ, unique(s.args[3] for s in sites))) >= _XSPLIT_RE_MIN || (rs = nothing)
+    else
+        rs = nothing
+    end
+    if rs === nothing
+        re_syms = Set{Symbol}()
+        for (_, s) in Base.pairs(get_re_syms(get_random(model)))
+            union!(re_syms, s)
+        end
+        names = rb === nothing ? Symbol[] : filter(!in(re_syms), rb.wcover)
+    end
+    w = _flat_positions(θ, (n for n in names if hasproperty(θ, n)))
+    isempty(w) && return tab, nothing
+    sink = [Float64[] for _ in batch_infos]
+    return tab, (; w, tab = rs === nothing ? (; tab..., re = nothing) : tab, rs, dense, sink, calls, active)
+end
+function _xsplit_pays(xs, inds)
+    ny = _xlen(_xbatch_vals(xs.tab, inds))
+    return ny > 0 && _XSPLIT_RATIO * ny < length(xs.w)
 end
 
 # Positions of the entries of the parameters `names` in the flat θ.
@@ -6759,16 +6848,18 @@ function _flat_positions(θ::ComponentArray, names)
     return findall(!iszero, collect(m))
 end
 
-# grad += Σ_k w_k J_{y_k}(θ)ᵀ ȳ_k over the batches `bis` with a split (`sink[k]` nonempty):
-# one ForwardDiff gradient of the stacked table.
-function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
+# grad += Σ_k w_k J_{y_k}(θ)ᵀ ȳ_k over the batches `bis` with a split `xs` (`sink[k]` nonempty):
+# backpropagation for dense networks, else one ForwardDiff gradient of the stacked table.
+function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, xs, bis)
+    sink = xs.sink
     ks = [bi for bi in bis if !isempty(sink[bi])]
     isempty(ks) && return grad
     inds = reduce(vcat, [get_inds(batch_infos[bi]) for bi in ks])
     c = cache isa AbstractVector ? first(cache) : cache
+    xs.dense && _xsplit_vjp_dense!(grad, dm, batch_infos, θ, c, xs, ks) && return grad
     fixed = get_fixed(get_model(dm))
     f = θv -> begin
-        tab = __refree_table(get_model(dm).formulas.rowbatch, _re_sites(get_model(dm)), dm, _symmetrize_psd_params(θv, fixed), inds, c)
+        tab = __refree_table(get_model(dm).formulas.rowbatch, xs.rs, dm, _symmetrize_psd_params(θv, fixed), inds, c)
         s = zero(eltype(θv))
         for bi in ks
             ib = get_inds(batch_infos[bi])
@@ -6778,6 +6869,59 @@ function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
     end
     grad .+= _fd(ForwardDiff.gradient, f, θ)
     return grad
+end
+# The same through the network calls recorded with the table; `false` (`grad` unchanged) if
+# they do not give all of its values.
+function _xsplit_vjp_dense!(grad, dm::DataModel, batch_infos, θ, c, xs, ks)
+    _, other = _xrecord(() -> _batches_refree_table(dm, batch_infos, _xother(θ), c, xs.active))
+    calls = _xcalls(xs.calls, other, θ)
+    calls === nothing && return false
+    at, ȳ = IdDict{Any, Int}(), Float64[]
+    for bi in ks
+        ib = get_inds(batch_infos[bi])
+        _xpack!(at, length(ȳ), _xbatch_vals(xs.tab, ib))
+        append!(ȳ, _batch_weight(dm, ib) .* xs.sink[bi])
+    end
+    xc = _XCall[]
+    for c in calls
+        k = findall(u -> haskey(at, u), c.ys)   # not in `at`: batches without the split
+        isempty(k) || push!(xc, _XCall(c.f, stack(c.xs[k]), c.r, [at[u] for u in c.ys[k]], length(c.ys[first(k)])))
+    end
+    sum(c -> c.len * length(c.at), xc; init = 0) == length(ȳ) || return false
+    _calls_vjp!(ComponentArrays.getdata(grad), (xc,), ComponentArrays.getdata(θ), ȳ)
+    return true
+end
+# g += Σ_calls J(θ)ᵀ ȳ for calls of dense networks.
+function _calls_vjp!(g, calls, θ, ȳ)
+    for cs in calls, c in cs
+        view(g, c.r) .+= _dense_vjp(c.f, c.X, θ[c.r], [ȳ[a + j] for j in 1:c.len, a in c.at])
+    end
+    return g
+end
+# Gradient in `w` of dot(Ȳ, f(X, w)) for a dense network (columns: samples), by backpropagation.
+function _dense_vjp(f, X, w, Ȳ)
+    ls = _dense_layers(f)
+    as, ds = Matrix{Float64}[reshape(X, last(first(ls).dims), :)], Matrix{Float64}[]
+    for l in ls
+        z = reshape(view(w, l.W), l.dims) * last(as)
+        l.b === nothing || (z .+= view(w, l.b))
+        a, d = _act_dual(l.act, z)
+        push!(as, a)
+        push!(ds, d)
+    end
+    g, δ = zeros(length(w)), reshape(Ȳ, first(last(ls).dims), :)
+    for (l, a, d) in Iterators.reverse(collect(zip(ls, as, ds)))
+        δ = δ .* d
+        g[l.W] .= vec(δ * a')
+        l.b === nothing || (g[l.b] .= vec(sum(δ; dims = 2)))
+        δ = reshape(view(w, l.W), l.dims)' * δ
+    end
+    return g
+end
+# Values and derivatives of the activation `f`, elementwise, by dual numbers as in the unsplit gradient.
+function _act_dual(f::F, z) where {F}
+    v = map(x -> f(ForwardDiff.Dual{Nothing}(x, 1.0)), z)
+    return map(ForwardDiff.value, v), map(x -> ForwardDiff.partials(x, 1), v)
 end
 
 # Reverse-mode form of the split (#406), done outside Enzyme, which cannot type the table
@@ -6899,10 +7043,19 @@ function _xsplit_plan(s::_XSplit, θ::ComponentArray, inds)
     θd = map(v -> ForwardDiff.Dual{Nothing}(v, 1.0), θv)
     calls = Any[]
     t = try
-        __refree_table(
-            m.formulas.rowbatch, _re_sites(m), dm, ComponentArray(θd, getaxes(θ)), inds, cache,
-            map(f -> _XRecorder(f, θd, θv, calls), cache.model_funs)
-        )
+        if s.ad isa Optimization.AutoEnzyme
+            __refree_table(
+                m.formulas.rowbatch, _re_sites(m), dm, ComponentArray(θd, getaxes(θ)), inds, cache,
+                map(f -> _XRecorder(f, θd, θv, calls), cache.model_funs)
+            )
+        else   # dense networks, no stacked form needed
+            build(θ) = _xrecord(() -> __refree_table(m.formulas.rowbatch, _re_sites(m), dm, θ, inds, cache))
+            tab, rec = build(θ)
+            rec = _xcalls(rec, last(build(_xother(θ))), θ)
+            rec === nothing && throw(_XNoSplit())
+            append!(calls, [(; c.f, X = stack(c.xs), c.r, c.ys) for c in rec])
+            tab
+        end
     catch err
         err isa _XNoSplit ? (s.on[] = false) : (_is_numeric_error(err) || rethrow())
         return nothing
@@ -6947,12 +7100,22 @@ function _xcall_dot(f::F, X, w, ȳ, at, len) where {F}
     return s
 end
 function _xsplit_pullback(ad, z, θu_of, calls, ȳ, lin = Float64[], keep = Int[])
+    if !(ad isa Optimization.AutoEnzyme)   # by hand, `_dense_only` models
+        θ = ComponentArrays.getdata(θu_of(z))
+        θ̄ = zeros(length(θ))
+        _calls_vjp!(θ̄, calls, θ, ȳ)
+        θ̄[keep] .+= lin
+        # shortcut: one dual pass of the transform per 12 parameters, an elementwise map for the weights from about 5,000 on
+        return _fd(ForwardDiff.gradient, x -> LinearAlgebra.dot(θ̄, ComponentArrays.getdata(θu_of(x))), z)
+    end
     DI = Optimization.OptimizationBase.DifferentiationInterface
     return DI.gradient(_xsplit_pass2, ad, z, map(DI.Constant, (θu_of, calls, ȳ, lin, keep))...)
 end
 
-function _xsplit_setup(θu_of, dm::DataModel, cache, inds, adtype, n::Int; const_cache = nothing)
-    adtype isa Optimization.AutoEnzyme || return nothing
+# `forward`: the caller also takes the split in forward mode, for `_dense_only` models.
+function _xsplit_setup(θu_of, dm::DataModel, cache, inds, adtype, n::Int; const_cache = nothing, forward::Bool = false)
+    rev = adtype isa Optimization.AutoEnzyme
+    rev || (forward && _dense_only(get_model(dm))) || return nothing
     c = cache isa AbstractVector ? first(cache) : cache
     de, xok = get_model(dm).de, c.xstack_ok
     (
@@ -6960,7 +7123,7 @@ function _xsplit_setup(θu_of, dm::DataModel, cache, inds, adtype, n::Int; const
             all(all, values(xok)) && de.de === nothing && de.prede === nothing && de.initial === nothing
     ) || return nothing
     # the function annotation belongs to the objective, which the passes take as a constant
-    ad = Optimization.AutoEnzyme(; mode = adtype.mode)
+    ad = rev ? Optimization.AutoEnzyme(; mode = adtype.mode) : adtype
     _rev_failed(dm, ad, :split) && return nothing
     return _XSplit(θu_of, dm, c, inds, const_cache === nothing ? Symbol[] : _xcovered(dm, const_cache), ad, Ref(true))
 end

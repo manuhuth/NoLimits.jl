@@ -548,6 +548,27 @@ end
     @test collect(u0) == [100.0, 0.0]
 end
 
+@testset "outer gradient with the network weights from one augmented solve" begin
+    # reference: a solver option outside the list of `_ns_applies` (at its default) keeps forward mode
+    dms = map((NamedTuple(), (; force_dtmin = false))) do kw
+        m = set_solver_config(_VS_NN_VEC; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10, kw...))
+        DataModel(m, _VS_DF; primary_id = :ID, time_col = :t)
+    end
+    θ = copy(_vs_θ(dms[1]))
+    θ.σ = 5.0     # a positive definite curvature of Laplace at b = 0.1
+    _, infos, cc = NoLimits._build_re_batch_infos(dms[1], NamedTuple())
+    for hmode in (NoLimits._ExactHess(), NoLimits._FOCEIHess(true))
+        g = map(dms) do dm
+            cache = build_ll_cache(dm; force_saveat = true)
+            r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
+            ns = get(cache.focei_memo, :netsens_ctx, nothing)
+            @test (ns !== nothing && ns.worked) == (dm === dms[1])
+            return collect(r.grad)
+        end
+        @test all(isfinite, g[2]) && isapprox(g[1], g[2]; rtol = 1.0e-7)
+    end
+end
+
 @testset "mixed scalar + vector states; element-wise syntax" begin
     dmv = DataModel(_VS_MIX_VEC, _VS_DF; primary_id = :ID, time_col = :t)
     dme = DataModel(_VS_MIX_ELEM, _VS_DF; primary_id = :ID, time_col = :t)

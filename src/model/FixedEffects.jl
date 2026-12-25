@@ -406,6 +406,11 @@ end
 # `_model_fun_stack_ok` on the same inputs.
 _model_fun_stacked(f, xs, w) = nothing
 
+# Layers `act.(W x .+ b)` of a dense network in the order of evaluation: `W` and `b` positions
+# in the flat parameters (`b`: `nothing` without a bias), `dims` the size of the weight matrix.
+# With a method the gradient of the network is backpropagated by hand (`_dense_vjp`).
+_dense_layers(f) = nothing
+
 struct _ApplyModelFun{F, W}
     f::F
     w::W

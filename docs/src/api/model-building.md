@@ -45,6 +45,7 @@ DiscreteTransitionMatrix
 ContinuousTransitionMatrix
 NNParameters
 FFNNParameters
+scale_inputs
 NPFParameter
 SoftTreeParameters
 SplineParameters

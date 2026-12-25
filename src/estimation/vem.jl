@@ -685,7 +685,8 @@ end
 
 # Gradient in xθ of Σ_j ws[j] ELBO_{ks[j]} with the split; values and κ-gradients per batch go to
 # `vals` and `gκs`. The batch passes stop at the natural-scale θ, one pullback maps their sum to xθ.
-function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, family, infos, const_cache)
+# `caches`: one per task; Enzyme passes run on one task (#375).
+function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, family, infos, const_cache, caches)
     θu = s.θu_of(xθ)
     pl = _xsplit_plan(s, θu, reduce(vcat, [get_inds(infos[k]) for k in ks]))
     pl === nothing && return nothing
@@ -693,14 +694,21 @@ function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, 
     tab = pl.tab
     θk = ComponentArrays.getdata(θu)[tab.keep]
     nθ = length(θk)
+    # forward mode: only for enough weights per table value of a batch
+    if !(s.ad isa Optimization.AutoEnzyme) && _XSPLIT_RATIO * length(pl.y) >= length(ks) * (length(θu) - nθ)
+        s.on[] = false
+        return nothing
+    end
     θ̄, ȳ = zeros(nθ), zeros(length(pl.y))
     lens = map(_xlen, tab.vals)
     off = cumsum(lens) .- lens
-    pos = zeros(Int, length(tab.pos))
-    for (j, k) in enumerate(ks)
+    poss = [zeros(Int, length(tab.pos)) for _ in caches]
+    gs = [Float64[] for _ in ks]
+    _vem_foreach(length(ks), collect(eachindex(caches))) do j, c
+        k, pos = ks[j], poss[c]
         nκ = length(ranges[k])
         vals[j], gκs[j] = 0.0, zeros(nκ)
-        iszero(ws[j]) && continue
+        iszero(ws[j]) && return
         inds = get_inds(infos[k])
         at = tab.pos[inds]
         pos[inds] .= eachindex(inds)
@@ -712,7 +720,7 @@ function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, 
                 map(
                     DI.Constant, (
                         nθ, nκ, _XTab(pos, tab.vals[at], tab.keep, tab.axs), ξs[k], family, s.dm,
-                        infos[k], const_cache, s.cache,
+                        infos[k], const_cache, caches[c],
                     )
                 )...
             )
@@ -720,11 +728,17 @@ function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, 
             _is_numeric_error(err) || rethrow()
             -Inf, z
         end
-        vals[j] = v
-        isfinite(v) || return zeros(length(xθ))   # the caller rejects the point
-        gκs[j] = g[(nθ + 1):(nθ + nκ)]
-        @views θ̄ .+= ws[j] .* g[1:nθ]
-        @views ȳ[iy] .+= ws[j] .* g[(nθ + nκ + 1):end]
+        vals[j], gs[j], gκs[j] = v, g, g[(nθ + 1):(nθ + nκ)]
+    end
+    for (j, k) in enumerate(ks)
+        iszero(ws[j]) && continue
+        isfinite(vals[j]) || return zeros(length(xθ))   # the caller rejects the point
+        @views θ̄ .+= ws[j] .* gs[j][1:nθ]
+        i = nθ + length(ranges[k])
+        for a in tab.pos[get_inds(infos[k])]
+            @views ȳ[(off[a] + 1):(off[a] + lens[a])] .+= ws[j] .* gs[j][(i + 1):(i + lens[a])]
+            i += lens[a]
+        end
     end
     return _xsplit_pullback(s.ad, xθ, s.θu_of, pl.calls, ȳ, θ̄, tab.keep)
 end
@@ -1566,7 +1580,10 @@ function _fit_model(
     tids = [1]
     # network split (#406); up to 50 fixed effects the preconditioner below reads the per-batch gθs
     xsplit = p <= 50 ? nothing :
-        _xsplit_setup(θu_of, dm, caches[1], nothing, method.adtype, p; const_cache)
+        _xsplit_setup(
+            θu_of, dm, caches[1], nothing, method.adtype, p; const_cache,
+            forward = use_fd && all(b -> _vem_measure(b, θu0, const_cache, dm, caches[1]) isa GaussianRE, infos_keep)
+        )
     function fg!(F, G, x)
         st = _minibatch_current!(mb_ref[])
         c = _minibatch_scale(st)
@@ -1594,7 +1611,7 @@ function _fit_model(
         gθ_split = xsplit === nothing ? nothing : _xsplit_try(xsplit) do
                 _vem_split_grads!(
                     vals, gκs, xsplit, x[1:p], x, ks, c .* wk[ks], ranges, ξs, family,
-                    infos_keep, const_cache
+                    infos_keep, const_cache, use_fd ? caches : caches[1:1]
                 )
         end
         if gθ_split !== nothing

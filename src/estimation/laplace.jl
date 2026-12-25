@@ -273,26 +273,33 @@ struct _LaplaceBStarCache{T, B}
     pred_θ::Vector{Vector{Float64}}
     pred_b::Vector{Vector{Float64}}
     pred_db::Vector{Matrix{Float64}}
+    # after a split gradient (`_xsplit_table`) the network weights enter through the table
+    # values: `(; y, dbdy, re)`, `re`: with those of `@randomEffects`; else `nothing`
+    pred_y::Vector{Any}
 end
 _LaplaceBStarCache(b_star, has_bstar) = _LaplaceBStarCache(
     b_star, has_bstar, [Float64[] for _ in b_star], [Float64[] for _ in b_star],
-    [zeros(0, 0) for _ in b_star]
+    [zeros(0, 0) for _ in b_star], fill!(Vector{Any}(undef, length(b_star)), nothing)
 )
 
-function _laplace_store_predictor!(bc::_LaplaceBStarCache, bi::Int, θ, b, dbdθ)
+function _laplace_store_predictor!(bc::_LaplaceBStarCache, bi::Int, θ, b, dbdθ, y = nothing)
     eltype(dbdθ) <: ForwardDiff.Dual && return nothing
+    bc.pred_y[bi] = y
     (all(isfinite, dbdθ) && all(isfinite, b)) || (empty!(bc.pred_θ[bi]); return nothing)
     bc.pred_θ[bi] = collect(Float64, θ)
     bc.pred_b[bi] = collect(Float64, b)
     bc.pred_db[bi] = Matrix{Float64}(dbdθ)
     return nothing
 end
-_laplace_store_predictor!(::Nothing, bi::Int, θ, b, dbdθ) = nothing
+_laplace_store_predictor!(::Nothing, bi::Int, θ, b, dbdθ, y = nothing) = nothing
 
-function _laplace_predict_bstar(bc::_LaplaceBStarCache, bi::Int, θ, nb::Int)
+function _laplace_predict_bstar(bc::_LaplaceBStarCache, bi::Int, θ, nb::Int, xtab = nothing, inds = nothing)
     θ0 = bc.pred_θ[bi]
     (length(θ0) == length(θ) && length(bc.pred_b[bi]) == nb) || return nothing
     pred = bc.pred_b[bi] .+ bc.pred_db[bi] * (collect(Float64, θ) .- θ0)
+    s = bc.pred_y[bi]
+    s === nothing || !_tab_has_rf(xtab, θ, inds) ||
+        (pred .+= s.dbdy * (_xpack_batch(s.re ? xtab : (; xtab..., re = nothing), inds) .- s.y))
     return all(isfinite, pred) ? pred : nothing
 end
 
@@ -2223,7 +2230,7 @@ function _laplace_compute_bstar_batch_st!(
             # First choice: the mode extrapolated along db*/dθ from the last gradient
             # evaluation; the previous mode when there is none or it does not beat the
             # default start.
-            pred = _laplace_predict_bstar(cache.bstar_cache, bi, θ_val, nb)
+            pred = _laplace_predict_bstar(cache.bstar_cache, bi, θ_val, nb, xtab, get_inds(info))
             if pred !== nothing && _newton_screens_start(optimizer, nb)
                 # the exact Newton solve screens the start with its own first pass
                 presolved = _laplace_try_solve(
@@ -3162,18 +3169,35 @@ function _laplace_grad_batch(
             !any(i -> _needs_rowwise_random_effects(dm, i; obs_only = true), get_inds(batch_info))
         kink === missing &&
             (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
-        if kink === nothing
-            yk = _xpack_batch(xtab, get_inds(batch_info))
-            # fixed ratio from the measured crossover (Laplace ~16, FOCEI ~6 weights per
-            # output, Dense nets); a per-curvature cost model if this misjudges other networks
-            _XSPLIT_RATIO * length(yk) < length(xsplit.w) &&
-                (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
-        end
+        # fixed ratio from the measured crossover (ForwardDiff pullback: Laplace ~16, FOCEI ~6
+        # weights per output, Dense nets); a per-curvature cost model if this misjudges other networks
+        kink === nothing && _xsplit_pays(xsplit, get_inds(batch_info)) && (
+            ysplit = (;
+                w = xsplit.w, y = _xpack_batch(xsplit.tab, get_inds(batch_info)),
+                ctx = _XSplitCtx(dm, batch_info, cache, xsplit.tab),
+            )
+        )
+    end
+    # networks inside the ODE: their weights through one augmented solve (laplace_netode.jl)
+    fast = nothing
+    if ysplit === nothing && hess_sink === nothing && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+            use_trace_logdet_grad && !use_hutchinson && get_de(get_model(dm)) !== nothing &&
+            (hmode isa _ExactHess || (hmode isa _FOCEIHess && hmode.interaction)) &&
+            _ns_applies(cache, nb, hmode isa _ExactHess)
+        kink === missing &&
+            (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
+        kink === nothing && (
+            fast = _ns_onepass(
+                hmode, dm, batch_info, θ_vec, b, const_cache, cache, _onepass_split!(buf, dm, θ_vec)
+            )
+        )
     end
     # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all of ∂H
-    U = hess_sink === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 &&
+    U = fast === nothing && hess_sink === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 &&
         eltype(b) === Float64 && get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
-    fast = if !use_trace_logdet_grad || use_hutchinson
+    fast = if fast !== nothing
+        fast
+    elseif !use_trace_logdet_grad || use_hutchinson
         nothing
     elseif U !== nothing
         _onepass_trace_derivatives(
@@ -3363,8 +3387,12 @@ function _laplace_grad_batch(
         )
     end
     dbdθ = _small_ldiv(chol_b, Gθ)
-    # split: the predictor ignores weight changes (their columns are zero)
-    _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, ysplit === nothing ? dbdθ : dbdθ[:, 1:nθ])
+    # split: the weight columns are zero, the predictor takes the table values instead
+    ysplit === nothing ? _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, dbdθ) :
+        _laplace_store_predictor!(
+            bstar_cache, bi, θ_vec, b, dbdθ[:, 1:nθ], !xsplit.dense ? nothing :
+            (; ysplit.y, dbdy = Matrix{Float64}(dbdθ[:, (nθ + 1):end]), re = xsplit.tab.re !== nothing)
+        )
     corr = vec(grad_logdet_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (grad_logdet_θ .+ corr)
     # b is the mode only up to the step tolerance of the inner solve. When a random-effect SD is
@@ -4202,7 +4230,7 @@ function _laplace_grad_term(
     dense = !corr && st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
         outer_ad !== nothing || (
             xsplit !== nothing && _tab_has_rf(xtab, θ, get_inds(info)) &&
-                _XSPLIT_RATIO * length(_xpack_batch(xtab, get_inds(info))) < length(xsplit.w)
+                _xsplit_pays(xsplit, get_inds(info))
         )
     )
     if st !== nothing && !dense && eltype(θ) === Float64 &&
@@ -4429,9 +4457,10 @@ function _laplace_objective_and_grad_impl(
     grad = zeros(eltype(θ), length(θ))
     axs = getaxes(θ)
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
-    xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
-    xw = (xtab === nothing || eltype(θ) !== Float64 || !_XSPLIT[] || hess_sink !== nothing) ? Int[] : _xsplit_w(dm, θ)
-    xsplit = isempty(xw) ? nothing : (; w = xw, sink = [Float64[] for _ in batch_infos])
+    xtab, xsplit = _xsplit_table(
+        dm, batch_infos, θ, const_cache, ll_cache, active;
+        split = eltype(θ) === Float64 && _XSPLIT[] && hess_sink === nothing
+    )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -4476,7 +4505,7 @@ function _laplace_objective_and_grad_impl(
             @views grad .+= grad_by_batch[:, bi]
         end
         xsplit === nothing || _xsplit_vjp!(
-            grad, dm, batch_infos, θ, ll_cache, xsplit.sink,
+            grad, dm, batch_infos, θ, ll_cache, xsplit,
             minibatch === nothing ? eachindex(batch_infos) : minibatch.selected
         )
         if minibatch !== nothing
@@ -4499,7 +4528,7 @@ function _laplace_objective_and_grad_impl(
             total += w * (res.logf + 0.5 * get_n_b(info) * log(2π) - 0.5 * res.logdet)
             grad .+= w .* res.grad
         end
-        xsplit === nothing || _xsplit_vjp!(grad, dm, batch_infos, θ, ll_cache, xsplit.sink, eachindex(batch_infos))
+        xsplit === nothing || _xsplit_vjp!(grad, dm, batch_infos, θ, ll_cache, xsplit, eachindex(batch_infos))
         if minibatch !== nothing
             total *= minibatch.scale
             grad .*= minibatch.scale
@@ -6032,7 +6061,7 @@ function _onepass_from_F(
     # Dual θ or b (an outer AD pass): the caller's eltype-generic separate passes
     (eltype(θ) === Float64 && eltype(b) === Float64) || return nothing
     o, p = split === nothing ? _theta_split_obs_re(dm, θ) : split
-    ysplit === nothing || (o = setdiff(o, ysplit.w))
+    ysplit === nothing || (o = setdiff(o, ysplit.w); p = setdiff(p, ysplit.w))
     ny = ysplit === nothing ? 0 : length(ysplit.y)
     cx = ForwardDiff.Chunk(length(o) + ny + length(b))
     cp = isempty(p) ? nothing : ForwardDiff.Chunk(length(p))

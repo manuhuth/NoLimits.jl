@@ -57,11 +57,12 @@ function _marginal_is(
 end
 
 # The same from a fit: its estimate, constants and stored modes, and what its objective adds to the likelihood.
-function _marginal_is(dm::DataModel, res::FitResult; constants_re::NamedTuple = NamedTuple(), ll_cache = nothing, kw...)
+# volume: the term that makes fits with different `penalty = :auto` comparable, for the ranking only.
+function _marginal_is(dm::DataModel, res::FitResult; constants_re::NamedTuple = NamedTuple(), ll_cache = nothing, volume = 0.0, kw...)
     bstars, _, θu, _, cache, constants_re = _resolve_bstars_for_re(dm, res, constants_re)
     extra = _fit_kw(res, :extra_objective, nothing)
     notes = get_notes(res)
-    offset = -_penalty_value(θu, _fit_kw(res, :penalty, NamedTuple())) - (extra === nothing ? 0.0 : extra(θu)) +
+    offset = -volume - _penalty_value(θu, _fit_kw(res, :penalty, NamedTuple())) - (extra === nothing ? 0.0 : extra(θu)) +
         (notes isa NamedTuple && hasproperty(notes, :log_prior) ? notes.log_prior : 0.0)
     return _marginal_is(dm, θu; constants_re, ll_cache = ll_cache === nothing ? cache : ll_cache, bstars, offset, kw...)
 end

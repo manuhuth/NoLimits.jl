@@ -328,10 +328,10 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ = get_θ0_untransformed(model.fixed.fixed)
     @test model.formulas.rowbatch.wcover == [:ζ]
-    @test length(NoLimits._xsplit_w(dm, θ)) == length(θ.ζ)
     _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(dm)
     nb = length(batch_infos)
+    @test length(NoLimits._xsplit_table(dm, batch_infos, θ, const_cache, ll_cache)[2].w) == length(θ.ζ)
     mkcache() = NoLimits._LaplaceCache(
         nothing,
         NoLimits._LaplaceBStarCache([Float64[] for _ in 1:nb], falses(nb)),
@@ -364,18 +364,17 @@ end
         @test isapprox(collect(g2), collect(g1); rtol = 1.0e-13)
         @test n1 < n0
         # the batch pass takes the split: weight columns zero, their part in the sink
-        w = NoLimits._xsplit_w(dm, θ)
-        xsplit = (; w = w, sink = [Float64[] for _ in 1:nb])
+        xtab, xsplit = NoLimits._xsplit_table(dm, batch_infos, θ, const_cache, ll_cache)
         c = mkcache()
         NoLimits._ba_structures!(c, dm, batch_infos, const_cache)
         NoLimits._kink_memo!(c, batch_infos)
         res = NoLimits._laplace_grad_term(
             dm, batch_infos[1], θ, bstars[1], const_cache, ll_cache, c, 1, nothing;
             hessian = method.hessian, rng = Random.Xoshiro(0), hmode = hmode, use_cache = false,
-            xtab = NoLimits._batches_refree_table(dm, batch_infos, θ, ll_cache), xsplit = xsplit
+            xtab = xtab, xsplit = xsplit
         )
         @test !isempty(xsplit.sink[1])
-        @test all(iszero, collect(res.grad)[w])
+        @test all(iszero, collect(res.grad)[xsplit.w])
         # per-batch scores (Wald sandwich, identifiability): each batch adds its own VJP part
         sb() = [
             collect(

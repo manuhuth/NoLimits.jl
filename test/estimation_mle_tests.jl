@@ -1181,6 +1181,9 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     )
     df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
     dmn = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # the gradient in the weights keeps the penalty: a very large one pulls them to 0
+    pulled = fit_model(dmn, NoLimits.MLE(); penalty = (; ζ = 1.0e6))
+    @test maximum(abs, NoLimits.get_params(pulled; scale = :untransformed).ζ) < 1.0e-3
     dm32 = NoLimits._float32_data_model(dmn)
     fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))
     θt = NoLimits.get_θ0_transformed(fe32)
