@@ -8113,7 +8113,9 @@ function _trunc_inert(d::Truncated)
 end
 
 # `d` without its inert bounds: the moments of a Truncated with a Dual bound at ±Inf have
-# NaN partials, which demoted the Pooled plug-in to zero (#566).
+# NaN partials, which demoted the Pooled plug-in to zero (#566), as has the normalizer that
+# `logpdf` reads in the samplers of the Turing extension.
+_trunc_finite(d) = d
 function _trunc_finite(d::Truncated)
     lo_inf, hi_inf = _trunc_inert(d)
     lo_inf && hi_inf && return d.untruncated
