@@ -109,6 +109,7 @@ makedocs(;
                 "Copula Random Effects (Laplace)" => "tutorials/mixed-effects-copula-random-effects-laplace.md",
                 "Hidden & Observed Markov Models" => "tutorials/markov-models-observed-hidden-coarsed.md",
                 "Vector-Valued ODE States (Laplace)" => "tutorials/vector-valued-states.md",
+                "Delays & Growth Without a Solver (FOCEI)" => "tutorials/closed-form-delays-growth.md",
             ],
             "Machine-learning components" => [
                 "Neural Differential Equations (SAEM)" => "tutorials/mixed-effects-nn-saem.md",

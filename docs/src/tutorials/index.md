@@ -1,6 +1,6 @@
 # Tutorials
 
-Sixteen end-to-end analyses, each one runnable from a clean Julia session. Every tutorial
+Seventeen end-to-end analyses, each one runnable from a clean Julia session. Every tutorial
 states the data, the model, and the estimator up front, then walks through fitting,
 diagnostics, and plots.
 
@@ -19,6 +19,7 @@ it fits one model with four estimators and shows what each one gives you.
 | [Copula Random Effects](mixed-effects-copula-random-effects-laplace.md) | continuous | non-Gaussian dependence between random effects | `Laplace` |
 | [Hidden & Observed Markov Models](markov-models-observed-hidden-coarsed.md) | discrete states | observed-state and hidden Markov | `MLE`, `SAEM` |
 | [Vector-Valued ODE States](vector-valued-states.md) | continuous | transit-compartment chain with dosing; latent neural ODE | `Laplace` |
+| [Delays and Growth Without a Solver](closed-form-delays-growth.md) | continuous | gamma-distributed transit time, Michaelis-Menten elimination and growth curves as formulas | `FOCEI` |
 
 ## Machine-learning components
 
