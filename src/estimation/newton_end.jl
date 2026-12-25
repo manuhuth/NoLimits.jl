@@ -56,22 +56,23 @@ end
 function _trust_region_step(H::Matrix{Float64}, g::Vector{Float64}, Δ::Float64)
     λ, Q = eigen(Symmetric(H))
     a = Q' * g
-    step(μ) = -a ./ (λ .+ μ)
+    # the shift is s - λ[1]: exact also where it is next to -λ[1]
+    step(s) = -a ./ ((λ .- λ[1]) .+ s)
     pd = λ[1] > 1.0e-12 * max(1.0, abs(λ[end]))
     # a negative curvature that promises less than _NE_TOL over a step of length 1 is noise
     saddle = λ .< -2 * _NE_TOL
-    μ, inside = 0.0, false
-    if !pd || norm(step(0.0)) > Δ
-        lo = max(0.0, -λ[1]) + 1.0e-14 * max(1.0, abs(λ[1]))
+    s, inside = λ[1], false
+    if !pd || norm(step(s)) > Δ
+        lo = max(0.0, λ[1]) + 1.0e-14 * max(1.0, abs(λ[1]))
         inside = saddle[1] && norm(step(lo)) < Δ
         hi = lo + norm(a) / Δ
         for _ in 1:100
-            μ = (lo + hi) / 2
-            norm(step(μ)) > Δ ? (lo = μ) : (hi = μ)
+            s = (lo + hi) / 2
+            norm(step(s)) > Δ ? (lo = s) : (hi = s)
         end
-        μ = hi
+        s = hi
     end
-    c = step(μ)
+    c = step(s)
     # not along a direction that promises nothing: the log of an SD at 0 would drift from its start,
     # and the check after the fit takes a scale that moved for an estimate
     c[.!saddle .& (abs.(a .* c) .< 0.1 * _NE_END)] .= 0

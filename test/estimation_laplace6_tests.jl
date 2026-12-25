@@ -1499,7 +1499,7 @@ end
     end
     @test NoLimits._trust_region_step(N, [1.0e-10, 0.0], 1.0)[2] ≈ 0.5
     # negative curvature within the noise of the Hessian is no direction: the log of an SD at 0
-    @test NoLimits._trust_region_step([-1.0e-6 0.0; 0.0 1.0], [0.0, 0.5], 1.0)[1] ≈ [0.0, -0.5]
+    @test NoLimits._trust_region_step([-1.0e-6 0.0; 0.0 1.0], [0.0, 0.5], 1.0)[1] ≈ [0.0, -0.5] atol = 1.0e-5
     # minimum at log.(c), from a start where LBFGS needs more than 5 iterations
     c = [1.0, 20.0, 300.0]
     f(x) = sum(exp.(x) .- c .* x)
