@@ -417,6 +417,7 @@ function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn, 
     for (re, vals) in drawn
         col = getfield(groups, re)
         names = flatten_re_names(re, vals[1])
+        _check_re_columns(dm, re, names)
         missing_cols = [n for n in vcat(col, names) if !hasproperty(src, n)]
         isempty(missing_cols) ||
             error("random_effects is missing column(s) $(join(missing_cols, ", ")) for random effect $(re) (grouping column $(col)).")
@@ -441,7 +442,7 @@ function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, Abstract
     nt = NamedTuple{keys(nt)}(
         Tuple(
             (v isa AbstractDataFrame && haskey(drawn, re)) ?
-                _re_level_map(re, v, getfield(groups, re), drawn[re][1]) : v
+                _re_level_map(dm, re, v, getfield(groups, re), drawn[re][1]) : v
                 for (re, v) in Base.pairs(nt)
         )
     )
@@ -462,10 +463,12 @@ end
 
 # level => value from a DataFrame with the grouping column `col` and the value column(s)
 # of get_random_effects (`η_1`, ...; `value` with `flatten = false`) or of simulate_data.
-function _re_level_map(re::Symbol, df::AbstractDataFrame, col::Symbol, template)
+function _re_level_map(dm::DataModel, re::Symbol, df::AbstractDataFrame, col::Symbol, template)
     names = hasproperty(df, :value) ? [:value] :
-        template isa Number ? [hasproperty(df, re) ? re : Symbol(re, "_1")] :
+        template isa Number ? [re !== col && hasproperty(df, re) ? re : Symbol(re, "_1")] :
         flatten_re_names(re, template)
+    # with the time column it is a table of data rows, not that of get_random_effects
+    hasproperty(df, get_time_col(dm)) && _check_re_columns(dm, re, names)
     missing_cols = [n for n in vcat(col, names) if !hasproperty(df, n)]
     isempty(missing_cols) ||
         error("random_effects for $(re) is a DataFrame without the column(s) $(join(missing_cols, ", ")).")
@@ -496,6 +499,14 @@ function _checked_re_value(re::Symbol, level, v, template, dist)
     end
     ok || throw(ArgumentError("random_effects: $(re) at level $(repr(level)) is $(v), outside the support of its distribution $(dist)."))
     return float.(v)
+end
+
+# `simulate_data` does not attach a random effect in columns of the data: they still hold the data.
+function _check_re_columns(dm::DataModel, re::Symbol, names)
+    taken = filter(n -> _is_data_column(dm, n), names)
+    isempty(taken) ||
+        error("random_effects: the data already use the column(s) $(join(taken, ", ")) of the random effect $(re), so a table such as the output of simulate_data holds the data there, not the random effect. Pass the values by level, e.g. (; $(re) = Dict(level => value)), or rename the random effect.")
+    return nothing
 end
 
 # Columns `simulate_data` must not replace with random-effect values.
@@ -621,7 +632,8 @@ warning per call.
   the natural scale. If `nothing`, use the model's declared initial values (`θ0`).
 - `random_effects = nothing`: random-effect values to simulate at instead of drawing them.
   Either a `DataFrame` holding each random effect's grouping column and its attached
-  columns, such as the output of an earlier `simulate_data` call, or a `NamedTuple` keyed
+  columns, such as the output of an earlier `simulate_data` call (an error for a random
+  effect that is not attached because the data use its column name), or a `NamedTuple` keyed
   by random-effect name and then group level, as `constants_re` in `fit_model`
   (`(; η = (; A = 0.1, B = -0.2))`; a `Dict` for non-`Symbol` levels). An entry of that
   `NamedTuple` may also be a `DataFrame` with one row per level, so the output of

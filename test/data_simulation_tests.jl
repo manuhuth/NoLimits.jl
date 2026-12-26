@@ -760,6 +760,14 @@ end
     sim = @test_logs (:warn, r"does not attach") simulate_data(dm; rng = MersenneTwister(1))
     @test sim.η == df.η
     @test all(!=(0.0), sim.y)
+    # so this table cannot supply the random effect, but that of get_random_effects can
+    @test_throws "already use the column(s) η" simulate_data(dm; random_effects = sim)
+    @test_throws "already use the column(s) η" simulate_data(dm; random_effects = (; η = sim[[1, 3], :]))
+    table = DataFrame(ID = [1, 2], η_1 = [0.1, 0.2])
+    @test simulate_data(dm; random_effects = (; η = table), noise = false).y ≈ exp.(0.3 .+ [0.1, 0.1, 0.2, 0.2])
+    # the labels of a random effect named like its grouping column are not its values
+    labels = DataFrame(ID = [1, 2], ID_1 = [0.1, 0.2])
+    @test NoLimits._re_level_map(dm, :ID, labels, :ID, 0.0) == Dict(1 => 0.1, 2 => 0.2)
 end
 
 @testset "simulate_data returns NaN where the ODE solve fails" begin
