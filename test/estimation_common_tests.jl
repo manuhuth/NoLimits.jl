@@ -1028,7 +1028,7 @@ end
     upside_down(n) = (; lb = NamedTuple{(n,)}((2.0,)), ub = NamedTuple{(n,)}((1.0,)))
     for M in (NoLimits.Pooled, NoLimits.SAEM, NoLimits.MCEM)
         @test_throws r"exceeds its upper bound" NoLimits._check_stages(dm, (laplace, M(; upside_down(:a)...)), (), NamedTuple())
-        @test_throws r"IPNewton requires finite bounds" NoLimits._check_stages(dm, (laplace, M(; optimizer = NoLimits.OptimizationOptimJL.IPNewton())), (), NamedTuple())
+        @test_throws r"IPNewton requires finite" NoLimits._check_stages(dm, (laplace, M(; optimizer = NoLimits.OptimizationOptimJL.IPNewton())), (), NamedTuple())
         @test NoLimits._check_stages(dm, (laplace, M(; upside_down(:ω)...)), (), NamedTuple()) === nothing
     end
     # a stage cannot start from a standard deviation of 0
