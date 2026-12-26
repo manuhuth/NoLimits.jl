@@ -3,6 +3,7 @@ using NoLimits
 using DataFrames
 using Distributions
 using LinearAlgebra
+using OptimizationNLopt: OptimizationNLopt
 using Random
 using Statistics
 
@@ -243,7 +244,7 @@ end
     model = @Model begin
         @fixedEffects begin
             m = RealNumber(0.5; prior = Uniform(0.0, 2.0))
-            σ = RealNumber(1.0; scale = :log)
+            σ = RealNumber(1.0; scale = :log, prior = Uniform(0.1, 3.0))
         end
         @covariates begin
             t = Covariate()
@@ -266,7 +267,20 @@ end
     end
     fe = NoLimits.get_fixed(model)
     lo, hi = NoLimits._prior_support_bounds_t(fe, [:m, :σ])
-    @test lo == [0.0, -Inf] && hi == [2.0, Inf]
+    @test lo ≈ [0.0, log(0.1)] && hi ≈ [2.0, log(3.0)]
+
+    # exp(log(3.0)) > 3.0, but σ = 3 is in the support: as a constant, as the start and as the
+    # mode of an optimizer that evaluates its bounds
+    res = fit_model(dm, NoLimits.MAP(); constants = (; σ = 3.0))
+    @test NoLimits.get_params(res; scale = :untransformed).m ≈ 2.0 atol = 1.0e-6
+    df8 = copy(df)
+    df8.y = 3.0 .+ 8.0 .* randn(rng, nrow(df))
+    dm8 = DataModel(model, df8; primary_id = :ID, time_col = :t)
+    ref = -sum(logpdf.(Normal(clamp(mean(df8.y), 0.0, 2.0), 3.0), df8.y)) + log(2.0) + log(2.9)
+    for (method, σ0) in ((NoLimits.MAP(), 3.0), (NoLimits.MAP(; optimizer = OptimizationNLopt.NLopt.LN_BOBYQA()), 1.0))
+        res = fit_model(dm8, method; theta_0_untransformed = (; m = 0.5, σ = σ0))
+        @test NoLimits.get_objective(res) ≈ ref rtol = 1.0e-5
+    end
     @test_throws r"MAP: Newton" fit_model(
         dm, NoLimits.MAP(; optimizer = NoLimits.OptimizationOptimJL.Newton())
     )
