@@ -1732,7 +1732,7 @@ function _ghq_laplace_start(dm::DataModel, method::GHQuadrature, args, θ0, kwar
     level = method.level
     (
         method.robust.laplace_start && method.update_schedule === :all &&
-            (level === :auto || !all(==(1), level))
+            (level === :auto || level isa _TensorLevel || !all(==(1), level))
     ) || return θ0, NamedTuple()
     lap = Laplace(;
         optimizer = method.optimizer, optim_kwargs = method.optim_kwargs, adtype = method.adtype,
