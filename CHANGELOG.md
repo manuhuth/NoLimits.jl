@@ -22,6 +22,9 @@
 
 ### Changes
 
+- `fit_model` accepts a tuple or vector of methods, e.g. `fit_model(dm, (SAEM(), Laplace()))`. Each method
+  starts from the estimate of the one before, and the result is the fit of the last one, with a record
+  of all of them in `get_notes(res).method_chain`. Also in `Multistart`, `fit_cv` and `store_compiled`.
 - New in `DataModel`: steady-state and additional doses with `ss_col`, `ii_col` and `addl_col`
   (#753). `ADDL = n` repeats the dose `n` times every `II`. `SS = 1` can stand on any dose row; the
   states are set to the steady state of the dose, and earlier doses, running infusions and pending

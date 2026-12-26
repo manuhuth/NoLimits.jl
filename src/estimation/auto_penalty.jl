@@ -41,6 +41,7 @@ end
 _auto_penalty_method(m::Union{Laplace, FOCEI}) = get(m.optim_kwargs, :reltol, 0.0) == 1.0e-12 ?
     _with_fields(m, (; optim_kwargs = merge(m.optim_kwargs, (; reltol = 1.0e-6)))) : m
 _auto_penalty_method(::Union{SAEM, MCEM, VEM, GHQuadrature}) = _auto_penalty_method(Laplace())
+_auto_penalty_method(chain::Tuple) = last(map(_auto_penalty_method, chain))   # one λ for all stages
 _auto_penalty_method(m) = throw(
     ArgumentError("penalty = :auto and :cv are available for Laplace, FOCEI, SAEM, MCEM, VEM and GHQuadrature, not for $(nameof(typeof(m))). Pass a number.")
 )

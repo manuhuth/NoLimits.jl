@@ -4509,7 +4509,14 @@ Fit a model to data using the specified estimation method.
 
 # Arguments
 - `dm::DataModel`: the data model.
-- `method::FittingMethod`: estimation method (e.g. `MLE()`, `Laplace()`, `MCMC(...)`).
+- `method::FittingMethod`: estimation method (e.g. `MLE()`, `Laplace()`, `MCMC(...)`). A tuple or vector
+  of methods, e.g. `(SAEM(), Laplace())`, is a chain: each method starts from the estimate of the one
+  before, and the result is the fit of the last one. All keywords go to every method, except
+  `theta_0_untransformed`, `pooled_init` and `re_0`, which go to the first only. All methods share one
+  `rng`, and their settings are checked before the first one runs. `get_notes(res).method_chain` has the
+  estimate, objective, convergence, iterations and time of each method; objectives of different methods
+  are not comparable. If a later method fails, the error (`NoLimits.MethodChainError`) holds the finished
+  fits in `results`.
 
 # Keyword Arguments
 - `constants::NamedTuple = NamedTuple()`: fix named parameters at given values on the
@@ -4649,35 +4656,8 @@ Fit a model to data using the specified estimation method.
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
     _has_observations(dm) ||
         error("Cannot fit: every observation of $(join(string.(get_obs_cols(dm)), ", ")) is missing (or excluded by the EVID column). At least one observed value is required.")
-    kwargs = _normalize_fit_options(NamedTuple(kwargs))
     fit_options_pooled_init = _as_namedtuple(fit_options_pooled_init)
-    _validate_fit_overrides(dm, kwargs)
-    if haskey(kwargs, :theta_0_untransformed)
-        kwargs = merge(
-            kwargs,
-            (theta_0_untransformed = _coerce_theta_0(dm, kwargs.theta_0_untransformed),)
-        )
-        bm = _base_method(method)
-        _validate_theta_0(
-            dm, kwargs.theta_0_untransformed;
-            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
-            constant = keys(get(kwargs, :constants, NamedTuple()))
-        )
-    end
-    kwargs = _drop_constant_penalties(kwargs)
-    _base_method(method) isa MCMC ||
-        _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
-    get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM, SAEMMAP, MCEMMAP} ||
-        error("re_0 is supported only by SAEM, MCEM, SAEMMAP and MCEMMAP; got $(nameof(typeof(method))).")
-    _check_fit_kwargs(dm, method, args, kwargs)
-    _check_enzyme_param_times(dm, _base_method(method))
-    _check_enzyme_simplechains(dm, _base_method(method))
-    _ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
-    _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
-    _warn_small_weights(dm)
-    _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
-    _ad_hint && !(_base_method(method) isa MCMC) &&
-        _warn_equal_hidden_states(dm, get(kwargs, :theta_0_untransformed, nothing), get(kwargs, :constants, NamedTuple()))
+    kwargs = _check_fit(dm, method, args, NamedTuple(kwargs); ad_hint = _ad_hint)
     try
         if pooled_init === false
             isempty(fit_options_pooled_init) ||
@@ -4699,6 +4679,39 @@ Fit a model to data using the specified estimation method.
             throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# What `fit_model` checks before a fit. Returns the normalized keywords.
+@once function _check_fit(dm::DataModel, method, args, kwargs::NamedTuple; ad_hint::Bool = true)
+    kwargs = _normalize_fit_options(kwargs)
+    _validate_fit_overrides(dm, kwargs)
+    if haskey(kwargs, :theta_0_untransformed)
+        kwargs = merge(
+            kwargs,
+            (theta_0_untransformed = _coerce_theta_0(dm, kwargs.theta_0_untransformed),)
+        )
+        bm = _base_method(method)
+        _validate_theta_0(
+            dm, kwargs.theta_0_untransformed;
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
+            constant = keys(get(kwargs, :constants, NamedTuple()))
+        )
+    end
+    kwargs = _drop_constant_penalties(kwargs)
+    _base_method(method) isa MCMC ||
+        _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
+    get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM, SAEMMAP, MCEMMAP} ||
+        error("re_0 is supported only by SAEM, MCEM, SAEMMAP and MCEMMAP; got $(nameof(typeof(method))).")
+    _check_fit_kwargs(dm, method, args, kwargs)
+    _check_enzyme_param_times(dm, _base_method(method))
+    _check_enzyme_simplechains(dm, _base_method(method))
+    ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
+    _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
+    _warn_small_weights(dm)
+    _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
+    ad_hint && !(_base_method(method) isa MCMC) &&
+        _warn_equal_hidden_states(dm, get(kwargs, :theta_0_untransformed, nothing), get(kwargs, :constants, NamedTuple()))
+    return kwargs
 end
 
 # SimpleChains' `@turbo` kernels are not Enzyme-differentiable (#710); fail here instead of

@@ -152,6 +152,8 @@ function _resolve_ident_method(
     if method_spec isa Union{MLE, MAP, Laplace, FOCEI}
         return method_spec
     end
+    method_spec isa _MethodChain &&
+        throw(ArgumentError("identifiability_report needs the objective of one method, not a chain of methods. Pass the last method of the chain, or the fit."))
     error("Unsupported method specification $(typeof(method_spec)) for identifiability_report.")
 end
 
@@ -1042,7 +1044,7 @@ local identifiability verdict, and any null directions.
 """
 function identifiability_report(
         dm::DataModel;
-        method::Union{Symbol, AbstractString, FittingMethod} = :auto,
+        method::Union{Symbol, AbstractString, FittingMethod, _MethodChain} = :auto,
         at::Union{Symbol, AbstractString, ComponentArray} = :start,
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
@@ -1091,7 +1093,7 @@ end
 
 function identifiability_report(
         res::FitResult;
-        method::Union{Symbol, AbstractString, FittingMethod} = :fit,
+        method::Union{Symbol, AbstractString, FittingMethod, _MethodChain} = :fit,
         at::Union{Symbol, AbstractString, ComponentArray} = :fit,
         constants::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         constants_re::Union{Nothing, NamedTuple, AbstractDict} = nothing,

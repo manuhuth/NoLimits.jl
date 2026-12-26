@@ -830,3 +830,11 @@ end
     res = @test_logs (:warn, r"did not converge in 2 of 2 folds") match_mode = :any fit_cv(folds, quick)
     @test all(fr -> fr.converged === false, NoLimits.get_fold_results(res))
 end
+
+@testset "fit_cv with a chain of methods" begin
+    folds = cross_validate(fx_re_dm(), 2; kind = :id, rng = Xoshiro(1))
+    pooled, laplace = NoLimits.Pooled(; optim_kwargs = (; maxiters = 2)), NoLimits.Laplace(; optim_kwargs = (; maxiters = 2))
+    res = fit_cv(folds, (pooled, laplace); store_results = true)
+    @test all(fr -> length(NoLimits.get_notes(fr.fit_result).method_chain.stages) == 2, NoLimits.get_fold_results(res))
+    @test get_obs_scores(fit_cv(folds, (laplace,))) == get_obs_scores(fit_cv(folds, laplace))
+end
