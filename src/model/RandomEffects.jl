@@ -77,17 +77,17 @@ _REDistBuilder(f, lits::Tuple) = _REDistBuilder(f, lits, nothing)
 
 # Two-argument calls `f(x, w)` of candidate model functions (`fs`), outside scopes with local
 # binders and not fed by another such call, rewritten to `_refree_or_call` (#406).
-function _re_rowbatch_sites!(ex, fs, sites)
+function _re_rowbatch_sites!(ex, fs, sites, assigned = _hoist_assigned(ex))
     ex isa Expr || return ex
-    ex.head in _ROWBATCH_SCOPE_HEADS && return ex
+    (ex.head in _ROWBATCH_SCOPE_HEADS || _hoist_local_block(ex)) && return ex
     if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in fs && length(ex.args) == 3 &&
             !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args) &&
-            !any(a -> _re_has_site(a, fs), ex.args[2:3])
+            !any(a -> _re_has_site(a, fs), ex.args[2:3]) && _hoist_movable(ex, assigned)
         push!(sites, ex)
         k = QuoteNode(Symbol("__nl_re_", length(sites)))
         return :(_refree_or_call(model_funs, Val($k), $(ex.args...)))
     end
-    return Expr(ex.head, (_re_rowbatch_sites!(a, fs, sites) for a in ex.args)...)
+    return Expr(ex.head, (_re_rowbatch_sites!(a, fs, sites, assigned) for a in ex.args)...)
 end
 _re_has_site(ex, fs) = ex isa Expr && (
     (ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in fs) || any(a -> _re_has_site(a, fs), ex.args)
@@ -440,7 +440,8 @@ Compile random-effect declarations into a [`RandomEffects`](@ref) struct.
 Each statement must be an assignment `name = RandomEffect(dist; column=:Col)`. The
 distribution expression `dist` may reference fixed effects, constant covariates,
 helper functions, and model functions (NNs, splines, soft trees). The symbols `t`
-and `ξ` are forbidden.
+and `ξ` are forbidden. The names that a `begin ... end` block in `dist` assigns must not be names
+that another line uses or defines.
 
 When using `NormalizingPlanarFlow(ψ)` in a distribution, it is automatically rewritten
 to call `model_funs.NPF_ψ(ψ)`, where the NPF callable is registered automatically
@@ -452,6 +453,7 @@ macro randomEffects(block, declared = ())
     RuntimeGeneratedFunctions.init(__module__)
     re_names, dist_exprs, columns = _parse_random_effects(block)
     dist_exprs_rewritten = _rewrite_npf_calls.(dist_exprs)
+    _nl_check_locals("@randomEffects", re_names, dist_exprs_rewritten)
     call_syms = Set{Symbol}()
     var_syms = Set{Symbol}()
     prop_syms = Set{Symbol}()

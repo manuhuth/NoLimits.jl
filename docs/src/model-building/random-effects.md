@@ -32,6 +32,7 @@ The following constraints are enforced at macro expansion time:
 - The `column` keyword is required and must be a symbol.
 - Unsupported keywords are rejected.
 - The symbols `t` and `ξ` (reserved for time) are forbidden inside distribution expressions.
+- Bind local names with `let` inside an argument, as in `Normal(let a = Age / 70; β * a end, σ)`. A name assigned in a `begin ... end` block must not be one that another line uses or defines.
 
 ## Available Bindings in Distribution Expressions
 

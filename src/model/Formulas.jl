@@ -593,9 +593,11 @@ function _formulas_hoistable(det_names, det_exprs, obs_exprs, blocked::Set{Symbo
 end
 
 # A block that assigns names must run in order: a call lifted out of it would miss the assignment.
-_hoist_assigns(ex) = ex isa Expr &&
-    ((endswith(string(ex.head), "=") && !(ex.head in (:(==), :(<=), :(>=), :(!=), :(===)))) || any(_hoist_assigns, ex.args))
-_hoist_local_block(ex::Expr) = ex.head == :block && _hoist_assigns(ex)
+_hoist_local_block(ex::Expr) = ex.head == :block && !isempty(_nl_assigned_syms!(Set{Symbol}(), ex))
+# So would a call beside the block that reads such a name. It is taken out of the expression only if
+# it holds all or none of the uses of each name (`assigned`: name => number of its uses).
+_hoist_assigned(ex) = Dict(s => _expr_count(ex, s) for s in _nl_assigned_syms!(Set{Symbol}(), ex))
+_hoist_movable(ex, assigned) = all(((s, n),) -> _expr_count(ex, s) in (0, n), assigned)
 
 # `begin`/`end` of an index expression mean nothing outside it.
 _hoist_index_kw(ex) = ex === :end || ex === :begin ||
@@ -625,14 +627,14 @@ function _hoist_binders(ex::Expr)
     return out
 end
 
-function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs, memo, taken)
+function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs, memo, taken, assigned = _hoist_assigned(ex))
     ex isa Expr || return ex
     # `for`/`let`/function definitions, `do`, `try` and macro calls stay untouched
     ex.head in (:for, :let, :function, :do, :try, :macrocall, :quote, :$, :local, :global) && return ex
     _hoist_local_block(ex) && return ex
     if ex.head in _HOIST_LIFT_HEADS && !(ex.head == :call && ex.args[1] === :Val)
         s = _hoist_collect!(Set{Symbol}(), ex)
-        if isdisjoint(s, blocked) && isdisjoint(s, bound)
+        if isdisjoint(s, blocked) && isdisjoint(s, bound) && _hoist_movable(ex, assigned)
             return get!(memo, ex) do
                 k = length(names) + 1
                 n = Symbol("__nl_hoist_", k)
@@ -647,11 +649,9 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
             end
         end
     end
+    lift(a) = _hoist_lift(a, blocked, bound, names, exprs, memo, taken, assigned)
     # Only the condition always runs: a call lifted out of a branch would lose its guard.
-    ex.head in (:if, :&&, :||) && return Expr(
-        ex.head, _hoist_lift(ex.args[1], blocked, bound, names, exprs, memo, taken), ex.args[2:end]...
-    )
-    lift(a) = _hoist_lift(a, blocked, bound, names, exprs, memo, taken)
+    ex.head in (:if, :&&, :||) && return Expr(ex.head, lift(ex.args[1]), ex.args[2:end]...)
     ex.head == :ref &&
         return Expr(:ref, lift(ex.args[1]), (_hoist_index_kw(a) ? a : lift(a) for a in ex.args[2:end])...)
     # the argument tuple of a broadcast is syntax: lifted, `f.(args)` would read `f.name`
@@ -660,7 +660,7 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
     out = Any[]
     for (i, a) in enumerate(ex.args)
         keep = (ex.head == :call && i == 1) || (ex.head in (:->, :(=)) && i == 1)
-        push!(out, keep ? a : _hoist_lift(a, blocked, inner, names, exprs, memo, taken))
+        push!(out, keep ? a : _hoist_lift(a, blocked, inner, names, exprs, memo, taken, assigned))
     end
     return Expr(ex.head, out...)
 end
@@ -720,10 +720,11 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     memo = Dict{Expr, Expr}()
     whits = Dict{Symbol, Int}()
     hit(ex) = (length(ex.args) == 3 && ex.args[3] isa Symbol && (whits[ex.args[3]] = get(whits, ex.args[3], 0) + 1); nothing)
-    function rw(ex)
+    function rw(ex, assigned = _hoist_assigned(ex))
         ex isa Expr || return ex
         (ex.head in _ROWBATCH_SCOPE_HEADS || _hoist_local_block(ex)) && return ex
-        if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
+        if _is_mf_call(ex) && _hoist_movable(ex, assigned) &&
+                !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
             haskey(memo, ex) && (hit(ex); return memo[ex])
             args = ex.args[2:end]
             sa = _hoist_collect!(Set{Symbol}(), Expr(:tuple, args...))
@@ -742,7 +743,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
                 end
             end
         end
-        return Expr(ex.head, map(rw, ex.args)...)
+        return Expr(ex.head, map(a -> rw(a, assigned), ex.args)...)
     end
     orig_det = copy(det_exprs)
     orig_all = vcat(orig_det, obs_exprs)
@@ -1452,6 +1453,9 @@ As in `@randomEffects`, `NormalizingPlanarFlow(ψ)` is rewritten to the generate
 `NPF_ψ(ψ)` model function, so a flow can be used directly as an outcome distribution.
 The flow is multivariate, so the observation column must hold vectors.
 
+A right-hand side can be a `begin ... end` block. The names it assigns must not be names that
+another line of `@formulas` uses or defines.
+
 The `@formulas` block is required in every `@Model`.
 """
 macro formulas(block)
@@ -1462,6 +1466,7 @@ macro formulas(block)
     det_exprs = _rewrite_npf_calls.(det_exprs)
     obs_exprs = _rewrite_npf_calls.(obs_exprs)
     all_exprs = vcat(det_exprs, obs_exprs)
+    _nl_check_locals("@formulas", vcat(det_names, obs_names), all_exprs)
     det_set = Set(det_names)
 
     call_heads = Set{Symbol}()

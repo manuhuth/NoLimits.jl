@@ -1473,6 +1473,8 @@ _de_is_comparison(ex) = ex.head === :call && length(ex.args) == 3 && ex.args[1] 
 
 function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
     ex isa Expr || return ex
+    # loop variables and arguments hide parameters of the same name
+    ex.head in (:->, :generator) && (var_syms = setdiff(var_syms, _macro_scope_bound(ex)))
     if ex.head === :comparison && :t in ex.args   # T1 < t < T2
         c = ex.args
         ex = foldl((l, r) -> Expr(:&&, l, r), [Expr(:call, c[i + 1], c[i], c[i + 2]) for i in 1:2:(length(c) - 2)])
@@ -1622,9 +1624,8 @@ function _de_collect_dotted_call_bases(ex, out::Set{Symbol})
     return out
 end
 
-# Broadcast calls `f.(args...)`: `f` is a function (collected as a call), the arguments
-# hold variables.
-function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, var_syms::Set{Symbol}, fns::Set{Symbol})
+# Broadcast calls `f.(args...)`: `f` is a function, collected as a call.
+function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, fns::Set{Symbol})
     ex isa Expr || return nothing
     if ex.head == :. && length(ex.args) == 2 && ex.args[2] isa Expr && ex.args[2].head == :tuple
         f = ex.args[1]
@@ -1632,13 +1633,10 @@ function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, var_syms::Set{Symbol},
             push!(call_syms, f)
             push!(fns, f)
         end
-        for a in ex.args[2].args
-            _macro_collect_var_symbols(a, var_syms)
-            _de_collect_dotcalls(a, call_syms, var_syms, fns)
-        end
+        foreach(a -> _de_collect_dotcalls(a, call_syms, fns), ex.args[2].args)
         return nothing
     end
-    foreach(a -> _de_collect_dotcalls(a, call_syms, var_syms, fns), ex.args)
+    foreach(a -> _de_collect_dotcalls(a, call_syms, fns), ex.args)
     return nothing
 end
 
@@ -1946,7 +1944,7 @@ macro DifferentialEquation(block, declared = ())
         _macro_collect_property_bases(ex, prop_syms)
         _de_collect_time_calls(ex, time_call_syms)
         _de_collect_dotted_call_bases(ex, dotted_bases)
-        _de_collect_dotcalls(ex, call_syms, var_syms, dotcall_fns)
+        _de_collect_dotcalls(ex, call_syms, dotcall_fns)
     end
     # `f.(args)`: `f` is a function, not a variable
     setdiff!(var_syms, dotcall_fns)

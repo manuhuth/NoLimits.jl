@@ -99,25 +99,16 @@ macro initialDE(block, declared = ())
     var_syms = Set{Symbol}()
     prop_syms = Set{Symbol}()
     # Names bound inside a right-hand side (`begin w = a + 0.2; 2w end`) are locals,
-    # as in @preDifferentialEquation (#549). They share the builder's scope, so a local
-    # must not be a name another right-hand side reads.
+    # as in @preDifferentialEquation (#549).
     frees = Set{Symbol}[]
-    locals = Set{Symbol}[]
     for ex in exprs
-        bound = Set{Symbol}()
-        free = _nl_collect_free_syms!(Set{Symbol}(), ex, bound)
+        free = _nl_collect_free_syms!(Set{Symbol}(), ex)
         push!(frees, free)
-        push!(locals, bound)
         union!(call_syms, intersect!(_macro_collect_call_symbols(ex, Set{Symbol}()), free))
         union!(var_syms, intersect!(_macro_collect_var_symbols(ex, Set{Symbol}()), free))
         union!(prop_syms, intersect!(_macro_collect_property_bases(ex, Set{Symbol}()), free))
     end
-    for (i, loc) in enumerate(locals), (j, free) in enumerate(frees)
-        i == j && continue
-        clash = sort!(collect(intersect(loc, free)))
-        isempty(clash) ||
-            error("@initialDE: the right-hand side of `$(names[i])` assigns the local name(s) $(join(string.(clash), ", ")), which the right-hand side of `$(names[j])` also uses. Rename the local.")
-    end
+    _nl_check_locals("@initialDE", names, exprs, frees)
 
     delete!(var_syms, :fixed_effects)
     delete!(var_syms, :random_effects)

@@ -127,6 +127,51 @@ function _nl_scoped_parts(ex::Expr)
     return parts
 end
 
+# Names that `ex` assigns in the scope around it (`begin` opens none) with `=`, `+=`, `.=` and the
+# like, also in loops, `let` bodies and closures: these reach an outer variable of the same name.
+function _nl_assigned_syms!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    if ex.head in (:let, :for, :generator)
+        for (part, own) in _nl_scoped_parts(ex.head == :for ? Expr(:let, ex.args...) : ex)
+            union!(out, setdiff!(_nl_assigned_syms!(Set{Symbol}(), part), own))
+        end
+        return out
+    elseif ex.head in (:->, :function) || ex.head == :(=) && _nl_is_call(ex.args[1])
+        sig = ex.args[1]
+        _nl_is_call(sig) && _nl_collect_bound_syms!(out, _nl_unwhere(sig).args[1])
+        own = _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(sig))
+        return union!(out, setdiff!(_nl_assigned_syms!(Set{Symbol}(), ex.args[2]), own))
+    elseif ex.head == :tuple   # keys of a named tuple are no variables
+        foreach(a -> _nl_assigned_syms!(out, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
+        return out
+    elseif endswith(string(ex.head), "=")
+        lhs = ex.args[1]
+        while lhs isa Expr && lhs.head in (:ref, :.)   # `v[i] = ` changes `v`
+            lhs = lhs.args[1]
+        end
+        _nl_collect_bound_syms!(out, lhs)
+    end
+    foreach(a -> _nl_assigned_syms!(out, a), ex.args)
+    return out
+end
+
+# The right-hand sides of a block run in one function, so a name that one of them assigns must not
+# be one that another uses (`used[j]`, by default with the name that line j defines).
+function _nl_check_locals(
+        block, names, exprs,
+        used = [push!(_nl_collect_free_syms!(Set{Symbol}(), ex), n) for (n, ex) in zip(names, exprs)]
+    )
+    for (i, ex) in enumerate(exprs)
+        assigned = _nl_assigned_syms!(Set{Symbol}(), ex)
+        for (j, syms) in enumerate(used)
+            clash = sort!(collect(intersect(assigned, syms)))
+            i == j || isempty(clash) ||
+                error("$(block): the right-hand side of `$(names[i])` assigns the local name(s) $(join(clash, ", ")), which the line of `$(names[j])` also uses. Use `let $(clash[1]) = ...` instead.")
+        end
+    end
+    return nothing
+end
+
 function _macro_collect_var_symbols(ex, out::Set{Symbol})
     ex isa Symbol && return (push!(out, ex); out)
     ex isa Expr || return out

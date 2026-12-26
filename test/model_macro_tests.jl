@@ -918,8 +918,9 @@ end
 end
 
 @testset "Model macro warns about parameters that move a switch" begin
-    # not t3, k, the data column TI and the scale λ, whose guards switch at T1 and 0
-    @test_logs (:warn, r"uses T1, t2, t4, t5 in comparisons") @Model begin
+    # not t3, k (also the loop variable for T6), the data column TI and the scale λ, whose guards
+    # switch at T1 and 0
+    @test_logs (:warn, r"uses T1, T6, t2, t4, t5 in comparisons") @Model begin
         @helpers begin
             step(t, a) = pos(t - a)
             pos(x) = x > 0 ? 1.0 : 0.0
@@ -932,6 +933,7 @@ end
             t3 = RealNumber(4.0)
             t4 = RealNumber(6.0)
             t5 = RealNumber(8.0)
+            T6 = RealVector([9.0, 10.0])
             k = RealNumber(0.2)
             λ = RealNumber(2.0)
         end
@@ -948,7 +950,7 @@ end
         end
         @DifferentialEquation begin
             on(t) = ifelse((t - T1) / λ > 0, 1.0, 0.0) * step(t, t2) + (0 < t / t5 < 1 ? k : 0.0)
-            D(x) ~ on(t) + max(t - t3, 0.0) - gate(t, t4) * x + weib(k * t / λ, k) / λ + (t < TI ? k : 0.0)
+            D(x) ~ on(t) + max(t - t3, 0.0) - gate(t, t4) * x + weib(k * t / λ, k) / λ + (t < TI ? k : 0.0) + sum((t > k) * 1.0 for k in T6)
         end
         @initialDE begin
             x = 0.0
@@ -1013,7 +1015,7 @@ end
             end
         end
         @DifferentialEquation begin
-            D(x1) ~ -0.01 * sum([i, j][n] for i in 1:2, j in 1:2, n in 1:2) * sum(b for b in [b, b]) * x1
+            D(x1) ~ -0.01 * sum([i, j][n] for i in 1:2, j in 1:2, n in 1:2) * sum(b for b in [b, b]) * sum(sum(abs.([i, -i])) for i in 1:2) / 6 * x1
             D(x2) ~ -x2
         end
         @initialDE begin
@@ -1029,7 +1031,7 @@ end
             acc = begin
                 a0 += t
                 a0
-            end
+            end * exp(a0)
             dbl = sum(i * j * t for i in 1:2, j in 1:3)
             nest = sum(i * j for i in 1:2 for j in i:2) * t
             brd = sum(exp.(m) .* t)
@@ -1051,7 +1053,7 @@ end
     dm = DataModel(model, DataFrame(ID = [1, 1], t = ts, x = xs, y = ys); primary_id = :ID, time_col = :t)
     function reference(b)
         m = [b, 2b, 3b]
-        mu(t, x) = 9 * exp(-0.24 * b * t) + 18b + (2b + 1) + exp(0.3 * t) + (0.2 + t) + 18t + 7t +
+        mu(t, x) = 9 * exp(-0.24 * b * t) + 18b + (2b + 1) + exp(0.3 * t) + (0.2 + t) * exp(0.2 + t) + 18t + 7t +
             sum(exp.(m)) * t + (m[2] + m[1] + m[2]) * t + sum(m) * t + t + 0.4 * t + x
         Σ = [b^abs(i - j) for i in 1:3, j in 1:3]
         return logpdf(MvNormal(zeros(3), Σ), η) + sum(logpdf.(Normal.(mu.(ts, xs), 1.0), ys))
@@ -1059,6 +1061,49 @@ end
     θ = get_θ0_untransformed(model.fixed.fixed)
     ηc = ComponentArray(η = η)
     @test NoLimits.complete_data_loglikelihood(dm, 1, θ, ηc) ≈ reference(0.5) rtol = 1.0e-5
+
+    # the lines of a block share their variables: no line may assign a name of another one
+    for line in (:(cl = (k = 2k; k)), :(cl = foreach(i -> (k += i), 1:2)), :(cl = (mu = 2; mu)), :(cl = (y = 2; y)))
+        @test_throws "assigns the local name(s)" @eval @formulas begin
+            mu = exp(-k) * t
+            $line
+            y ~ Normal(mu, k)
+        end
+    end
+    @test_throws "assigns the local name(s) c" @eval @randomEffects begin
+        η1 = RandomEffect(Normal((c = c / 70; c), 1.0); column = :ID)
+        η2 = RandomEffect(Normal(c, 1.0); column = :ID)
+    end
+    # loop variables, arguments, `let` and named tuples have their own names
+    f = @formulas begin
+        n1 = (w = 2k; w * t)
+        n2 = (w = 3k; w * t) + sum(k * t for k in 1:3) + sum(k -> k, 1:3) + (k = 1, s = 2).s
+        n3 = let k = 2k
+            k * t
+        end
+        y ~ Normal(n1 + n2 + n3 + k, s)
+    end
+    @test f isa NoLimits.Formulas
+    # a network call that reads an assigned name is not taken out of its line
+    f = @formulas begin
+        y ~ Normal((c = c / 70; c), NN([c], z)[1])
+    end
+    @test get_formulas_builders(f; fixed_names = [:z], const_cov_names = [:c], model_fun_names = [:NN])[7] === nothing
+    sites(ex) = (out = Expr[]; NoLimits._re_rowbatch_sites!(ex, (:NN,), out); length(out))
+    @test sites(:(Normal((c = c / 70; NN([c], z)[1]), NN([c], z)[2]))) == 0
+    @test sites(:(Normal((d = 2; d), NN([c], z)[2]))) == 1
+
+    # a loop variable hides the parameter of the same name in `t > b` too
+    de = @DifferentialEquation begin
+        D(x1) ~ sum((t > b) * 1.0 for b in T) + sum(b -> (t > b) * 1.0, T) - b * x1
+    end
+    pc = get_de_compiler(de)(
+        (;
+            fixed_effects = ComponentArray(b = 0.5, T = [0.4, 0.8]), random_effects = ComponentArray(), constant_covariates = (;),
+            varying_covariates = (;), helpers = (;), model_funs = (;), preDE = (;),
+        )
+    )
+    @test get_de_f(de)([1.0], pc, 0.6) == [1.5]
 
     base = set_solver_config(model; kwargs = (; abstol = 1.0e-10), closed_form = :off)
     ext = @Model base begin

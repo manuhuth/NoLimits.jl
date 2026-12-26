@@ -26,6 +26,7 @@ The macro enforces the following constraints at model-construction time:
 - The reserved symbols `t` and `ξ` cannot appear on the left-hand side.
 - `ξ` is not a time symbol in `@formulas`: it can only be used as the name of a declared effect, covariate or helper. A state call such as `x(ξ)` is rejected; write `x(t)`.
 - Duplicate names within deterministic definitions, within observation definitions, or across both categories are rejected.
+- A right-hand side can be a `begin ... end` block. The names that it assigns are not local to it, so they must not be names that another line uses or defines; `let k = 2k ... end` gives a local `k`.
 
 ## Symbol Resolution and Namespace Rules
 
