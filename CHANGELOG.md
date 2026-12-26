@@ -51,14 +51,16 @@
   - `censored` and `truncated` `Gamma`, `Beta`, `TDist`, `Poisson`, `NegativeBinomial` and `Binomial`
     outcomes have derivatives, so that the methods with automatic differentiation fit them
     (`FOCEI` rejects them). Before, they needed `AutoFiniteDiff()` or could not be fitted.
-- `SAEM` finds the best solution more often, `MCEM` for nested and mixture random effects; seeded
+- `SAEM` finds the best solution more often, `MCEM` for nested random effects; seeded
   results change (#753, #754):
   - `SAEM` uses `SaemixMH(n_learned = 4)`, which also proposes all random effects of an individual
     from a normal distribution learned from the chain, and draws the shift between two grouping
     levels that enter as a sum;
-  - centering of nested sums, updates and starts for mixtures, limits and tolerances that follow the
+  - centering of nested sums, updates for mixtures, limits and tolerances that follow the
     units of the outcome, and guards of the curvature of the numeric M-step. In `MCEM` only the
-    parts for nested sums and mixtures are on by default. The default `rtol_theta`, `atol_theta` and M-step `optim_kwargs` of `SAEM` changed;
+    part for nested sums has an effect by default. The default `rtol_theta`, `atol_theta` and M-step `optim_kwargs` of `SAEM` changed;
+  - changed default: `SAEM` and `MCEM` no longer run a `Laplace` fit for the start values of a `MixtureModel` random
+    effect. `:mixture_start` in `refinements` switches it on; without it, compare several starts;
   - `refinements = ()` and `SaemixMH(level_shift = false)` switch these parts off; `n_learned` is 0
     in a sampler that you construct yourself;
   - `SAEM(; location_step = :newton)`: one damped Newton step per iteration for the location of the

@@ -1525,6 +1525,21 @@ end
     @test s.m1 == 0.05
     @test s.m2 ≈ 3.0 atol = 0.1
     @test split(3).m1 == 8.0
+    # No estimator runs another one by default: the start, which needs a Laplace fit, is an option.
+    for M in (NoLimits.SAEM, NoLimits.MCEM)
+        fit(; kw...) = NoLimits.get_params(
+            fit_model(
+                dm2, M(; maxiters = 3, progress = false, louis = false, kw...); rng = Random.Xoshiro(1), store_eb_modes = false,
+                constants = (; σ = 0.3), theta_0_untransformed = ComponentArray(; m1 = 7.0, m2 = 8.0, ω = 2.0, p = 0.1, σ = 0.3)
+            ); scale = :untransformed
+        )
+        parts = (:nested_sums, :mixtures)
+        given, split_first = fit(; refinements = parts), fit(; refinements = (parts..., :mixture_start))
+        @test split_first.m1 ≈ 0.05 atol = 0.2
+        @test abs(given.m1 - split_first.m1) > 0.5
+        M === NoLimits.MCEM && @test fit() == given     # its default parts
+    end
+    @test !(:mixture_start in NoLimits.SAEM().saem.refinements) && :mixtures in NoLimits.SAEM().saem.refinements
 end
 
 @testset "SAEM closed form: maps that the update does not fit" begin
