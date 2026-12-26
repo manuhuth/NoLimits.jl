@@ -351,6 +351,35 @@ end
     @test NoLimits._nonsmooth_class([Normal(), Distributions.Laplace()]) == 1
     @test NoLimits._nonsmooth_class([Weibull(), Distributions.Laplace()]) == 2
     @test NoLimits._nonsmooth_class([Normal(), Weibull()]) == 0
+    # so it is for the density inside another distribution, which has no such information
+    L = Distributions.Laplace()
+    for d in (
+            censored(L; lower = 0.0), truncated(L; lower = 0.0), MixtureModel([Normal(), L], [0.5, 0.5]),
+            product_distribution([L, L]),
+        )
+        @test NoLimits._nonsmooth_class([Normal(), d]) == 2
+    end
+    @test NoLimits._nonsmooth_class([truncated(Normal(); lower = 0.0), censored(Normal(); lower = 0.0)]) == 0
+    model_c = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            s = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.7, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ censored(Distributions.Laplace(a + η - 0.2 * t, s); lower = 0.0)
+        end
+    end
+    dm_c = DataModel(model_c, DataFrame(ID = ids, t = ts, y = max.(y, 0.0)); primary_id = :ID, time_col = :t)
+    for m in (NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)), NoLimits.GHQuadrature(; level = 3, optim_kwargs = (; maxiters = 1)))
+        @test_logs (:warn, r"no closed-form Fisher information.*Use SAEM or MCEM") match_mode = :any fit_model(dm_c, m)
+    end
     frozen = (; optimizer = Optimisers.Adam(0.0), optim_kwargs = (; maxiters = 1))
     res = fit_model(dm, NoLimits.FOCEI(; frozen...))
     θ = NoLimits.get_params(res; scale = :untransformed)

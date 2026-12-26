@@ -17,8 +17,9 @@ The Laplace approximation is a widely used technique for integrating out random 
   `interaction = true`, so `Laplace` and `FOCEI` have the same objective for such a model. The
   exact Hessian is not used there: its data term is 0 for a prediction that is linear in the
   random effects, and at an empirical Bayes mode on a kink (an observation with zero residual)
-  it is one-sided, on a side set by rounding. A batch that also has an outcome family without
-  closed-form Fisher information keeps the exact Hessian, and `fit_model` warns; use
+  it is one-sided, on a side set by rounding. A batch with an outcome family without closed-form
+  Fisher information next to it, or with a `Distributions.Laplace` that is censored, truncated or
+  part of a mixture or product, keeps the exact Hessian, and `fit_model` warns; use
   [SAEM](saem.md) or [MCEM](mcem.md) for such a model.
   [`get_marginal_likelihood`](@ref) and [GHQuadrature](ghquadrature.md) scale their quadrature
   rule by the Fisher-information curvature for these outcomes, and need a higher `level` than
@@ -196,7 +197,7 @@ Practical implications:
   - If using BlackBoxOptim (`OptimizationBBO.*`), finite bounds are required.
 - Inner optimizer (`inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol`)
   - Runs repeatedly across batches and across outer iterations.
-  - Defaults to [`NewtonInner(x_abstol = 1e-8)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
+  - Defaults to [`NewtonInner(x_abstol = 1e-8)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`; a second condition without units keeps it from stopping early when the random effects are large numbers. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
   - Nested random effects (e.g. subject-level inside experiment-level random effects) put every individual sharing a level into one batch. Such a batch is solved through its block-arrow structure: derivatives are taken per individual and the Newton step and log-determinant go through the Schur complement on the shared random effects, so `max_dim` bounds the random effects of one individual. Crossed designs use it too when every individual touches at most half of the random effects of the batch. `batch_threading = true` additionally threads over the individuals of such a batch (with `serialization = EnsembleThreads()`); without it, batches are the unit of threading and one large batch runs on one thread.
   - `OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0))` (the previous default) is opt-in via `inner_optimizer`; `inner_kwargs` are passed to the `solve` call of this LBFGS path. Where a chosen optimizer stops at a point that is not stationary (for example because the units of the random effects are large), `NewtonInner` finishes the solve. `inner_grad_tol` does not change the stopping rule of either path; it is the default of `multistart_grad_tol` (an EB mode with a larger gradient norm triggers the EB multistart) and the threshold of the post-fit EB gradient warning.
   - Tighter inner tolerances can improve objective/gradient quality but increase runtime.

@@ -2175,15 +2175,17 @@ end
 end
 
 @testset "empirical Bayes modes in large units" begin
-    U = 1.0e6                                             # unit of the outcome and of the random effect
-    df = copy(fx_re_df())
-    df.y .*= U
-    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
-    θ = copy(NoLimits.get_θ0_untransformed(dm.model.fixed.fixed))
-    θ.a, θ.σ, θ.ω = 0.0, 0.1U, 0.5U
-    bs = NoLimits.empirical_bayes(dm, θ; ebe_options = NoLimits.EBEOptions(), serialization = _SER)
-    exact = [sum(g.y) / θ.σ^2 / (nrow(g) / θ.σ^2 + 1 / θ.ω^2) for g in groupby(df, :ID)]
-    @test sort([only(b) for b in bs]) ≈ sort(exact) rtol = 1.0e-6     # `bs` is in batch order
+    # unit of the outcome and of the random effect; with 1e11 the gradient is below 1e-8 at 0 already
+    for U in (1.0e6, 1.0e11)
+        df = copy(fx_re_df())
+        df.y .*= U
+        dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+        θ = copy(NoLimits.get_θ0_untransformed(dm.model.fixed.fixed))
+        θ.a, θ.σ, θ.ω = 0.0, 0.1U, 0.5U
+        bs = NoLimits.empirical_bayes(dm, θ; ebe_options = NoLimits.EBEOptions(), serialization = _SER)
+        exact = [sum(g.y) / θ.σ^2 / (nrow(g) / θ.σ^2 + 1 / θ.ω^2) for g in groupby(df, :ID)]
+        @test sort([only(b) for b in bs]) ≈ sort(exact) rtol = 1.0e-6     # `bs` is in batch order
+    end
 end
 
 @testset "objective_and_gradient of a model built in the same call" begin

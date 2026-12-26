@@ -963,10 +963,12 @@ end
     return (gradb, logf)
 end
 
-# Outcomes whose log-density is piecewise linear in the location (Distributions.Laplace):
-# their data Hessian is 0 almost everywhere, so the Laplace objective grows without bound
-# in the RE scale and an exact-Hessian AGHQ rule is badly scaled (#468).
+# Outcomes whose log-density is piecewise linear in the location (Distributions.Laplace, also
+# inside a censored, truncated, mixture or product distribution): their data Hessian is 0 almost
+# everywhere, so the Laplace objective grows without bound in the RE scale and an exact-Hessian
+# AGHQ rule is badly scaled (#468).
 _is_nonsmooth_outcome(d) = d isa Distributions.Laplace
+_is_nonsmooth_outcome(d::_OutcomeContainer) = any(_is_nonsmooth_outcome, _outcome_parts(d))
 
 # Outcome families of a batch (#628): 0 without a nonsmooth outcome, 1 with one and a
 # closed-form Fisher information for every family, 2 with one next to a family without.
@@ -1010,7 +1012,8 @@ end
         get_n_b(info) > 0 &&
             _nonsmooth_class(dm, info, θu, zeros(get_n_b(info)), const_cache, c) == 2
     end || return nothing
-    @warn "$label: an outcome is Distributions.Laplace, in a batch with an outcome family that " *
+    @warn "$label: an outcome is Distributions.Laplace (also censored, truncated, or in a mixture " *
+        "or product), in a batch with an outcome family that " *
         "has no closed-form Fisher information. $label uses the Fisher-information curvature " *
         "for a Distributions.Laplace outcome; it is not available here, so the exact Hessian is " *
         "kept. At an empirical Bayes mode on a kink of the log-density (an observation with " *
@@ -1590,7 +1593,9 @@ the LBFGS inner solves with their backtracking line search were ~2/3 of the time
   individual instead.
 - `maxiters`: maximum Newton iterations.
 - `g_abstol`: gradient sup-norm convergence tolerance (matches the Optim.jl
-  default of `1e-8`).
+  default of `1e-8`). The gradient has the inverse units of the random effects and is small
+  far from the mode when their spread is a large number. The Newton decrement `g' (-H)^{-1} g`,
+  which has no units, must therefore be at most `1e4 g_abstol^2 (1 + |log f|)` as well.
 - `alpha_min`: smallest backtracking step before the solve is declared stalled
   (a stalled or failed Newton solve automatically falls back to the default
   LBFGS path from the best point found, so robustness is never worse than the
@@ -1679,6 +1684,20 @@ function _newton_direction(H::AbstractMatrix, g::AbstractVector)
     return d .* z
 end
 
+# The gradient has the inverse units of the random effects: in large units it passes the
+# tolerance `gtol` far from the mode. The Newton decrement g'Δ, twice the gain in log f that the
+# step Δ promises, has no units and must be small as well. It fails only where the gradient test
+# is too loose: at a posterior SD above about 100.
+_newton_at_mode(gtol::Float64, g, Δ, fval) =
+    Δ === nothing || !(dot(g, Δ) > 1.0e4 * gtol^2 * (1 + abs(fval)))
+
+# No step along Δ raises log f. Where the gradient passes the tolerance all the same (large units),
+# the L-BFGS fallback would stop at once: log f is noise there, or b is next to a support edge or a
+# kink. The root of the decrement `slope` = g'Δ, which has no units, tells these apart as the
+# gradient norm does in ordinary units.
+_newton_stalled(newton::NewtonInner, b, fval::Float64, gn, slope) = gn <= newton.g_abstol ?
+    _NewtonSol(b, fval, sqrt(slope), true) : _NewtonSol(b, fval, gn, false)
+
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction
 # Δ from `_newton_direction`, Armijo backtracking on
 # logf. Returns a `_NewtonSol`; `converged=false` signals the caller to fall
@@ -1732,9 +1751,6 @@ function _newton_inner_loop(
         )
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, Float64(fval), Inf, false)
-        # H (when the curvature gave it with the gradient) is the curvature at this b:
-        # returned for the log-determinant (see `_laplace_store_mode_hess!`).
-        gn <= newton.g_abstol && return _NewtonSol(b, Float64(fval), gn, true, H)
         H === nothing && (
             H = _build_hess_b(
                 newton.curvature, dm, batch_info, θ_val, b, const_cache, cache, ad_cache, bi;
@@ -1742,6 +1758,10 @@ function _newton_inner_loop(
             )
         )
         Δ = _newton_direction(H, g)
+        # H is the curvature at this b: returned for the log-determinant (see
+        # `_laplace_store_mode_hess!`).
+        gn <= newton.g_abstol && _newton_at_mode(newton.g_abstol, g, Δ, fval) &&
+            return _NewtonSol(b, Float64(fval), gn, true, H)
         Δ === nothing && return _NewtonSol(b, Float64(fval), gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, Float64(fval), gn, false)
@@ -1761,7 +1781,7 @@ function _newton_inner_loop(
             end
             α /= 2
         end
-        accepted || return _NewtonSol(b, Float64(fval), gn, false)
+        accepted || return _newton_stalled(newton, b, Float64(fval), gn, slope)
     end
     _newton_grad_hess!(g, ExactHessianCurvature(), f, cfg, dm, batch_info, θ_val, b, const_cache, cache, tctx)
     gn = maximum(abs, g)
@@ -1816,14 +1836,14 @@ function _newton_exact_loop(
     fval = Float64(ForwardDiff.DiffResults.value(rc))
     f0_min === nothing || (isfinite(fval) && fval > f0_min) || return nothing
     isfinite(fval) || return _NewtonSol(b, -Inf, Inf, false)
-    gn = Inf
     for _ in 1:(newton.maxiters)
         g = ForwardDiff.DiffResults.gradient(rc)
         H = ForwardDiff.DiffResults.hessian(rc)
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
-        gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
         Δ = _newton_direction(H, g)
+        gn <= newton.g_abstol && _newton_at_mode(newton.g_abstol, g, Δ, fval) &&
+            return _NewtonSol(b, fval, gn, true, copy(H))
         Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
@@ -1843,13 +1863,12 @@ function _newton_exact_loop(
             # A full step that lands where the gradient test passes is the mode even when
             # the sufficient-decrease test fails by solver noise in log f (else the step
             # would be halved down to x_abstol, one model solve per halving).
-            if α == 1.0 && isfinite(f_try) &&
-                    f_try >= fval - 1.0e-8 * (1 + abs(fval)) &&
-                    maximum(abs, ForwardDiff.DiffResults.gradient(rt)) <= newton.g_abstol
-                return _NewtonSol(
-                    b_try, f_try, maximum(abs, ForwardDiff.DiffResults.gradient(rt)), true,
-                    copy(ForwardDiff.DiffResults.hessian(rt))
-                )
+            if α == 1.0 && isfinite(f_try) && f_try >= fval - 1.0e-8 * (1 + abs(fval))
+                g_try, H_try = ForwardDiff.DiffResults.gradient(rt), ForwardDiff.DiffResults.hessian(rt)
+                gn_try = maximum(abs, g_try)
+                gn_try <= newton.g_abstol &&
+                    _newton_at_mode(newton.g_abstol, g_try, _newton_direction(H_try, g_try), f_try) &&
+                    return _NewtonSol(b_try, f_try, gn_try, true, copy(H_try))
             end
             if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
                 b, b_try = b_try, b
@@ -1864,7 +1883,7 @@ function _newton_exact_loop(
             end
             α /= 2
         end
-        accepted || return _NewtonSol(b, fval, gn, false)
+        accepted || return _newton_stalled(newton, b, fval, gn, slope)
     end
     gn = maximum(abs, ForwardDiff.DiffResults.gradient(rc))
     return _NewtonSol(b, fval, isfinite(gn) ? gn : Inf, false)
@@ -1964,7 +1983,9 @@ function _newton_tr_optimize(value_at, derivs_at!, g_d, H_d, b0::Vector{Float64}
     isfinite(fval) || return _NewtonSol(b, -Inf, Inf, false)
     derivs_at!(b)
     gn = maximum(abs, g_d)
-    return _NewtonSol(b, Float64(fval), isfinite(gn) ? gn : Inf, Optim.converged(res))
+    ok = Optim.converged(res) &&
+        (gn > newton.g_abstol || _newton_at_mode(newton.g_abstol, g_d, _newton_direction(H_d, g_d), fval))
+    return _NewtonSol(b, Float64(fval), isfinite(gn) ? gn : Inf, ok)
 end
 
 # Gradient of the Newton step into `g`. Returns the Hessian when the curvature yields it in
@@ -2083,12 +2104,18 @@ end
 
 # L-BFGS steps are capped in raw units and scale all random effects alike, so the search can stop
 # far from the mode when units are large or one spread is much smaller than the others. Newton,
-# whose steps do not depend on units, then finishes it (compiled only when used).
+# whose steps do not depend on units, then finishes it (compiled only when used). The size of b
+# says nothing about the units of effects centered at 0, so their prior spread is asked as well.
 function _newton_finish(
         sol, optimizer, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, tctx, structure, pool
     )
-    (optimizer isa NewtonInner || eltype(θ_val) !== Float64 || !all(isfinite, sol.u)) && return sol
-    _laplace_sol_grad_norm(sol) * max(1.0, maximum(abs, sol.u)) > 1.0e-2 || return sol
+    (optimizer isa NewtonInner && optimizer.globalization === :linesearch) && return sol
+    (eltype(θ_val) !== Float64 || !all(isfinite, sol.u)) && return sol
+    gn = _laplace_sol_grad_norm(sol)
+    (
+        gn * max(1.0, maximum(abs, sol.u)) > 1.0e-2 ||
+            gn * _laplace_prior_spread(dm, batch_info, θ_val, cache, tctx) > 1.0e-2
+    ) || return sol
     return Base.invokelatest(
         _laplace_solve_batch!, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, sol.u;
         optimizer = NewtonInner(x_abstol = 1.0e-8), tctx = tctx, structure = structure, pool = pool
@@ -4847,6 +4874,17 @@ function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, ca
         end
     end
     return out
+end
+
+# Largest prior spread of a coordinate of b (half of its central 68 %), 0 where it is not known.
+function _laplace_prior_spread(dm::DataModel, batch_info::REBatchInfo, θ, cache::_LLCache, tctx)
+    margs = _laplace_prior_marginals(dm, batch_info, θ, cache, tctx)
+    margs === nothing && return 0.0
+    return maximum(margs; init = 0.0) do m
+        applicable(Distributions.quantile, m, 0.5) || return 0.0
+        s = Float64(Distributions.quantile(m, 0.84) - Distributions.quantile(m, 0.16)) / 2
+        return isfinite(s) ? s : 0.0   # a truncated tail: Inf - Inf
+    end
 end
 
 # RNG of the multistart draws of a batch: keyed by its individuals' ID labels (#532).
