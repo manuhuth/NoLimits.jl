@@ -1606,6 +1606,55 @@ end
     end
 end
 
+# q(z) is Gaussian. Next to the edge of a prior it shrinks until its draws miss the edge, in all parameters.
+@testset "BayesVEM warns near the edge of a prior" begin
+    fe = @fixedEffects begin
+        a = RealNumber(0.5, prior = Exponential(1.0))
+        u = RealNumber(0.5, lower = 0.0, upper = 1.0)          # gets the prior Uniform(0, 1)
+        ω = RealNumber(0.5, scale = :log, prior = Uniform(0.1, 3.0))
+        v = RealVector([0.5, 0.5], prior = [Normal(), truncated(Normal(), 0.0, Inf)])
+        σ = RealNumber(0.5, scale = :log, prior = LogNormal())
+        p = RealNumber(0.5, scale = :logit, prior = Beta(2.0, 2.0))
+    end
+    z = [0.5, 0.5, log(0.5), 0.5, 0.5, log(0.5), 0.0]
+    near(sd) = NoLimits._bv_at_support_edge(fe, [:a, :u, :ω, :v, :σ, :p], z, Diagonal(fill(sd, 7)))
+    @test near(0.5) == [:a, :u, :ω, :v_2]
+    @test near(0.2) == [:a, :u, :v_2]
+    @test isempty(near(0.1))
+
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0, prior = Normal(0.0, 2.0))
+            b = RealNumber(0.5, prior = Exponential(1.0))
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + b * t, 0.6)
+        end
+    end
+    df = DataFrame(ID = repeat(1:12; inner = 3), t = repeat(0.0:2.0, 12))
+    e = repeat(0.5 .* randn(Xoshiro(3), 12); inner = 3) .+ 0.6 .* randn(Xoshiro(4), 36)
+    V = Symmetric(0.36I + 0.25 .* (df.ID .== df.ID'))
+    fit(b) = (df.y = 1.0 .+ b .* df.t .+ e; fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.BayesVEM(); rng = Xoshiro(1)))
+    logs, _ = Test.collect_test_logs(() -> fit(2.0))
+    @test !any(l -> occursin("prior of", string(l.message)), logs)
+    r = @test_logs (:warn, r"prior of b ends less than") match_mode = :any fit(0.2)
+    # the importance weights that the warning names give the exact posterior of b
+    g = 0.0:0.002:1.5
+    lp = [logpdf(MvNormal(x .* df.t, Symmetric(V .+ 4.0)), df.y) - x for x in g]
+    w = exp.(lp .- maximum(lp)) ./ sum(exp.(lp .- maximum(lp)))
+    m = sum(w .* g)
+    s = sqrt(sum(w .* (g .- m) .^ 2))
+    b = get_uq_draws(compute_uq(r; method = :importance, n_draws = 4000, rng = Xoshiro(1)))[:, 2]
+    @test abs(mean(b) - m) < 0.1 * s
+    @test std(b) ≈ s rtol = 0.1
+end
+
 # An individual whose random effects are all held is part of the θ-only density, which several
 # threads evaluate. An infusion changes the likelihood cache during a solve (nonlinear right-hand
 # side: no closed form), so every thread needs its own cache.
