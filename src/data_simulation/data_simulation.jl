@@ -323,18 +323,13 @@ function _keep_missing_components(val, cell)
     return out
 end
 
-# An `MvNormal` draw for an array cell (e.g. an image) takes the cell's shape (#719).
-# Widens the column when the draw's type does not fit it, e.g. a `Matrix` draw for a column of
-# reshaped-array cells.
+# Never replaces the column: `_widen_sim_cols!` made it take any draw.
 function _set_sim_cell!(df::DataFrame, row, col, val)
-    c = df[!, col]
-    # A number converts to the column type set by `_widen_sim_cols!`: replacing the column in
-    # the threaded loop would lose the draws other tasks write meanwhile.
-    val isa Union{eltype(c), Number} || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
     df[row, col] = val
     return nothing
 end
 
+# An `MvNormal` draw for an array cell (e.g. an image) takes the cell's shape (#719).
 _cell_shape(val, cell) = val
 _cell_shape(val::AbstractVector, cell::AbstractArray) =
     (ndims(cell) > 1 && length(val) == length(cell)) ? reshape(val, size(cell)) : val
@@ -422,6 +417,7 @@ function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn, 
     for (re, vals) in drawn
         col = getfield(groups, re)
         names = flatten_re_names(re, vals[1])
+        _check_re_columns(dm, re, names)
         missing_cols = [n for n in vcat(col, names) if !hasproperty(src, n)]
         isempty(missing_cols) ||
             error("random_effects is missing column(s) $(join(missing_cols, ", ")) for random effect $(re) (grouping column $(col)).")
@@ -446,7 +442,7 @@ function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, Abstract
     nt = NamedTuple{keys(nt)}(
         Tuple(
             (v isa AbstractDataFrame && haskey(drawn, re)) ?
-                _re_level_map(re, v, getfield(groups, re), drawn[re][1]) : v
+                _re_level_map(dm, re, v, getfield(groups, re), drawn[re][1]) : v
                 for (re, v) in Base.pairs(nt)
         )
     )
@@ -467,10 +463,12 @@ end
 
 # level => value from a DataFrame with the grouping column `col` and the value column(s)
 # of get_random_effects (`η_1`, ...; `value` with `flatten = false`) or of simulate_data.
-function _re_level_map(re::Symbol, df::AbstractDataFrame, col::Symbol, template)
+function _re_level_map(dm::DataModel, re::Symbol, df::AbstractDataFrame, col::Symbol, template)
     names = hasproperty(df, :value) ? [:value] :
-        template isa Number ? [hasproperty(df, re) ? re : Symbol(re, "_1")] :
+        template isa Number ? [re !== col && hasproperty(df, re) ? re : Symbol(re, "_1")] :
         flatten_re_names(re, template)
+    # with the time column it is a table of data rows, not that of get_random_effects
+    hasproperty(df, get_time_col(dm)) && _check_re_columns(dm, re, names)
     missing_cols = [n for n in vcat(col, names) if !hasproperty(df, n)]
     isempty(missing_cols) ||
         error("random_effects for $(re) is a DataFrame without the column(s) $(join(missing_cols, ", ")).")
@@ -503,6 +501,25 @@ function _checked_re_value(re::Symbol, level, v, template, dist)
     return float.(v)
 end
 
+# `simulate_data` does not attach a random effect in columns of the data: they still hold the data.
+function _check_re_columns(dm::DataModel, re::Symbol, names)
+    taken = filter(n -> _is_data_column(dm, n), names)
+    isempty(taken) ||
+        error("random_effects: the data already use the column(s) $(join(taken, ", ")) of the random effect $(re), so a table such as the output of simulate_data holds the data there, not the random effect. Pass the values by level, e.g. (; $(re) = Dict(level => value)), or rename the random effect.")
+    return nothing
+end
+
+# Columns `simulate_data` must not replace with random-effect values.
+function _is_data_column(dm::DataModel, c::Symbol)
+    cfg = dm.config
+    events = cfg.evid_col === nothing ? () :
+        (cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col, cfg.ss_col, cfg.ii_col, cfg.addl_col)
+    model = get_model(dm)
+    return c in (cfg.primary_id, cfg.time_col, cfg.weights_col, _lik_weights_col(dm), events...) ||
+        c in cfg.obs_cols || c in values(get_re_groups(get_random(model))) ||
+        _is_covariate_column(model, c)
+end
+
 function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return nothing
@@ -512,6 +529,11 @@ function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
         idxs = getfield(index_by_row, re)
         first_val = vals[1]
         flat_names = flatten_re_names(re, first_val)
+        taken = filter(n -> _is_data_column(dm, n), flat_names)
+        if !isempty(taken)
+            @warn "simulate_data does not attach the values of the random effect $(re): the data already use the column(s) $(join(taken, ", "))."
+            continue
+        end
         flat_vals = [Vector{Any}(undef, nrow(df)) for _ in flat_names]
         for row in 1:nrow(df)
             v = vals[idxs[row]]
@@ -529,42 +551,39 @@ end
 
 _n_missing_entries(x) = ismissing(x) ? 1 : x isa AbstractVector ? count(ismissing, x) : 0
 
-# Integer, Float32 or all-missing outcome columns cannot hold continuous draws.
+# Every outcome column takes draws of any type during the loop (`Any`): replacing a column
+# there would lose what other tasks write into the old one.
 function _widen_sim_cols!(df::DataFrame, cols)
     types = Pair{Symbol, Type}[]
     for col in cols
-        T = eltype(df[!, col])
-        push!(types, col => T)
-        S = nonmissingtype(T)
-        # array cells, or all missing (draws of unknown type): one column type for draws of any type, for the same reason
-        (S <: Real && S !== Union{}) || (df[!, col] = convert(Vector{Any}, df[!, col]); continue)
-        W = promote_type(S, Float64)
-        W === S && continue
-        df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
+        push!(types, col => eltype(df[!, col]))
+        df[!, col] = convert(Vector{Any}, df[!, col])
     end
     return types
 end
 
-# Integer columns whose draws are all integer (counts, categories) keep their eltype.
+# Integer columns whose draws are all integer (counts, categories) keep their eltype; an
+# integer or Float32 column with continuous draws becomes Float64.
 function _narrow_sim_cols!(df::DataFrame, types)
     for (col, T) in types
         S = nonmissingtype(T)
+        c = df[!, col]
         if S === Union{}
-            c = identity.(df[!, col])
+            c = identity.(c)
             df[!, col] = nonmissingtype(eltype(c)) <: Real ? convert(Vector{Union{Missing, Float64}}, c) : c
-            continue
-        end
-        if !(S <: Real)
-            c = df[!, col]
+        elseif !(S <: Real)
             df[!, col] = all(x -> x isa T, c) ? convert(Vector{T}, c) : identity.(c)
-            continue
-        end
-        S <: Integer || continue
-        eltype(df[!, col]) === T && continue
-        try
-            df[!, col] = convert(Vector{T}, df[!, col])
-        catch err
-            err isa InexactError || rethrow(err)
+        elseif !all(x -> x isa Union{Missing, Real}, c)
+            df[!, col] = identity.(c)     # vectors or labels over number placeholders
+        else
+            W = promote_type(S, Float64)
+            df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, c)
+            S <: Integer || continue
+            try
+                df[!, col] = convert(Vector{T}, df[!, col])
+            catch err
+                err isa InexactError || rethrow(err)
+            end
         end
     end
     return df
@@ -597,7 +616,8 @@ Random effects are drawn from their prior distributions (or taken from `random_e
 and observation columns are replaced with draws from the model's observation distributions
 (or their means with `noise = false`). The random-effect values are attached as columns
 (`η` for a scalar random effect, `η_1`, `η_2`, ... for a vector-valued one). Other columns
-are left unchanged. The outcomes of an individual whose ODE solve fails are `NaN`, with one
+are left unchanged; a random effect whose column name the data already use (for example a
+grouping or covariate column) is not attached, with a warning. The outcomes of an individual whose ODE solve fails are `NaN`, with one
 warning per call.
 
 # Keyword Arguments
@@ -612,7 +632,8 @@ warning per call.
   the natural scale. If `nothing`, use the model's declared initial values (`θ0`).
 - `random_effects = nothing`: random-effect values to simulate at instead of drawing them.
   Either a `DataFrame` holding each random effect's grouping column and its attached
-  columns, such as the output of an earlier `simulate_data` call, or a `NamedTuple` keyed
+  columns, such as the output of an earlier `simulate_data` call (an error for a random
+  effect that is not attached because the data use its column name), or a `NamedTuple` keyed
   by random-effect name and then group level, as `constants_re` in `fit_model`
   (`(; η = (; A = 0.1, B = -0.2))`; a `Dict` for non-`Symbol` levels). An entry of that
   `NamedTuple` may also be a `DataFrame` with one row per level, so the output of

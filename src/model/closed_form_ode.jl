@@ -373,15 +373,20 @@ function _cf_expv2(A, b, x0, Δ)
     return [x1, x2]
 end
 
+# A power of 2 not below `x` or 1: scaling with it rounds nothing.
+_cf_scale(x) = exp2(ceil(log2(max(1.0, x))))
+
 # Propagate a linear system `x' = A x + b` over `Δ` from `x0` via the augmented
-# matrix exponential `exp([A b; 0 0]·Δ)·[x0; 1]` (the last row keeps the appended
-# 1 fixed); two states take the scalar `_cf_expv2`. Handles general/triangular `A`, repeated eigenvalues, and singular `A`
+# matrix exponential `exp([A b/s; 0 0]·Δ)·[x0; s]` (the last row keeps the appended
+# s fixed); two states take the scalar `_cf_expv2`. Handles general/triangular `A`, repeated eigenvalues, and singular `A`
 # with no `A⁻¹`. ForwardDiff-safe (single Dual level: `A`, `b`, `x0` carry Duals).
+# With s = 1 a large `b` would set the number of squarings, which costs `A` its digits.
 function _cf_expv(A, b, x0, Δ)
     n = length(x0)
     n == 2 && return _cf_expv2(A, b, x0, Δ)
-    v = vcat(x0, one(eltype(x0)))
-    return (_cf_matexp(_cf_augmented(A, b) .* Δ) * v)[1:n]
+    s = _cf_scale(_cf_size(b))
+    v = vcat(x0, s * one(eltype(x0)))
+    return (_cf_matexp(_cf_augmented(A, b ./ s) .* Δ) * v)[1:n]
 end
 
 # ---------------------------------------------------------------------------
@@ -778,7 +783,7 @@ SciMLBase.successful_retcode(::ClosedFormLinearSolution) = true
 
 Shared closed-form solve for all consumers (fit / plotting / simulation / SAEM).
 Extracts the (constant) linear system exactly from the out-of-place RHS —
-`b = f(0)` and `A[:, j] = f(eⱼ) − b` — keeping θ/η at a single Dual level (the
+`b = f(0)` and `A[:, j] = (f(h eⱼ) − b) / h` — keeping θ/η at a single Dual level (the
 probes are plain `Float64`). `mode` selects the per-state scalar form
 (`:diagonal`) or the matrix-exponential action (`:linear`). `events` (an
 `EventCallbacks` or `nothing`) splits the trajectory into event-free
@@ -812,7 +817,7 @@ end
 
 _cf_finite(x) = all(v -> isfinite(ForwardDiff.value(v)), x)
 
-# The linear system at time `t`: `b = f(0)`, `A[a, j] = f(e_{idxs[j]})[idxs[a]] - b[a]`. For a
+# The linear system at time `t`: `b = f(0)`, `A[a, j] = (f(h e_{idxs[j]})[idxs[a]] - b[a]) / h`. For a
 # self-contained subset the excluded states are zero in the probe (they don't feed in).
 function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
     m = length(idxs)
@@ -820,13 +825,16 @@ function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
     b_full = f(e, compiled, t)
     T = promote_type(eltype(b_full), X)
     b = T[b_full[i] for i in idxs]
+    # Beside a large `b` a unit probe would lose the digits of A. With a subset h stays small, because
+    # the other equations need not be defined at a large state.
+    h = _cf_scale(m == n ? _cf_size(b) : _cf_size(b) / 2^20)
     A = Matrix{T}(undef, m, m)
     for j in 1:m
         fill!(e, 0.0)
-        e[idxs[j]] = 1.0
+        e[idxs[j]] = h
         col = f(e, compiled, t)
         for a in 1:m
-            @inbounds A[a, j] = col[idxs[a]] - b_full[idxs[a]]
+            @inbounds A[a, j] = (col[idxs[a]] - b_full[idxs[a]]) / h
         end
     end
     return A, b

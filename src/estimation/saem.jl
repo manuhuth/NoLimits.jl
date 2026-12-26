@@ -1665,11 +1665,6 @@ const _SAEM_HMM_CALL_NAMES = (
 
 @inline _saem_is_hmm_call_name(name) = name !== nothing && (name in _SAEM_HMM_CALL_NAMES)
 
-const _SAEM_HMM_DISCRETE_CALL_NAMES = (
-    :DiscreteTimeDiscreteStatesHMM,
-    :MVDiscreteTimeDiscreteStatesHMM,
-)
-
 const _SAEM_HMM_SCALAR_EMISSION_CALL_NAMES = (
     :Bernoulli,
     :Poisson,
@@ -1678,8 +1673,6 @@ const _SAEM_HMM_SCALAR_EMISSION_CALL_NAMES = (
     :Exponential,
 )
 
-@inline _saem_is_discrete_hmm_call_name(name) = name !== nothing &&
-    (name in _SAEM_HMM_DISCRETE_CALL_NAMES)
 @inline _saem_is_hmm_scalar_emission_call_name(name) = name !== nothing &&
     (name in _SAEM_HMM_SCALAR_EMISSION_CALL_NAMES)
 
@@ -1845,12 +1838,12 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
             _saem_collect_target_symbols!(Symbol[], parsed.target)
         ) || continue
         _saem_hmm_target_matches_update(dm, obs, parsed.family, parsed.target) || continue
-        hmm_type = _saem_is_discrete_hmm_call_name(cname) ? :discrete_time :
+        hmm_type = cname === :DiscreteTimeDiscreteStatesHMM ? :discrete_time :
+            cname === :MVDiscreteTimeDiscreteStatesHMM ? :discrete_time_mv :
             cname === :ContinuousTimeDiscreteStatesHMM ? :continuous_time : :continuous_time_mv
-        push!(
-            pairs,
-            obs => (family = parsed.family, target = parsed.target, hmm_type = hmm_type)
-        )
+        info = (family = parsed.family, target = parsed.target, hmm_type = hmm_type)
+        # one mapping without statistics would switch off the updates of all HMM outcomes
+        _saem_hmm_emission_mapping_supported(info) && push!(pairs, obs => info)
     end
     _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
     _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
@@ -1910,7 +1903,7 @@ function _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixe
     for (obs, ex) in zip(ir.obs_names, ir.obs_exprs)
         cname = _saem_call_name(ex)
         ct = cname === :ContinuousTimeDiscreteStatesHMM
-        (ct || _saem_is_discrete_hmm_call_name(cname)) || continue
+        (ct || cname === :DiscreteTimeDiscreteStatesHMM) || continue
         length(ex.args) >= 4 || continue
         P = _saem_resolve_plain_fixed_symbol(ex.args[2], assign_map, fixed_set)
         P === nothing && continue
@@ -1993,6 +1986,7 @@ end
     hasproperty(info, :hmm_type) || return false
     info.hmm_type == :discrete_time &&
         return info.family in (:bernoulli, :poisson, :normal, :transition)
+    info.hmm_type == :discrete_time_mv && return info.family == :bernoulli
     return info.hmm_type == :continuous_time && info.family in (:poisson, :normal, :generator, :lograte)
 end
 
@@ -5165,16 +5159,27 @@ function _saem_collect_hmm_stats_individual(
         )
     )
 
-    time_col = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
+    Tstats = promote_type(eltype(θ), Float64)
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows], n_rows
+        )
     rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
     row_tmpl = rowwise_re && n_rows > 0 ?
         _row_re_template(dm, idx, 1, η_ind; obs_only = true) : nothing
+    rec = nothing   # state of a recursion over the rows; a `CAR1` outcome is not read here
     for i in eachindex(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, time_col) : vary_cache[i]
+        vary = vrows[i]
         η_row = rowwise_re ?
             _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true) :
             η_ind
+        if _has_recursion(cache.helpers)
+            ctx = (; prede = calculate_prede(model, θ, η_row, const_cov), helpers = cache.helpers)
+            rec = _rec_next(Tstats, rec, ctx, const_cov, obs_series, vrows, i)
+            vary = _rec_row(vary, rec)
+        end
         obs = sol_accessors === nothing ?
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
@@ -5187,7 +5192,6 @@ function _saem_collect_hmm_stats_individual(
         end
     end
 
-    Tstats = promote_type(eltype(θ), Float64)
     pairs = Pair{Symbol, Any}[]
     fb_memo = Dict{Symbol, Any}()   # one forward–backward per outcome column
     for col in emi_cols
@@ -6251,7 +6255,10 @@ end
                         scale = isfinite(base) ? max(abs(base), one(base)) :
                             one(real(eltype(Ω_hat)))
                         jitter = max(sqrt(eps(real(eltype(Ω_hat)))), 1.0e-8 * scale)
-                        Ω_hat = Ω_hat + jitter * I
+                        # At most 1e-6 of each variance: the whole jitter can exceed the variance of an
+                        # effect in small units. It is for a covariance without variance in some direction.
+                        Ω_rel = Ω_hat + Diagonal(min.(jitter, 1.0e-6 .* var_diag))
+                        Ω_hat = isposdef(Ω_rel) ? Ω_rel : Ω_hat + jitter * I
                         push!(updates, cov_target => _em_project_lie(get_fixed(get_model(dm)), cov_target, Ω_hat))
                     elseif θ_cov isa AbstractVector
                         push!(updates, cov_target => cov_diag)

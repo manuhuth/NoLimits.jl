@@ -971,32 +971,66 @@ function liepsd_forward(Σ::AbstractMatrix{<:Real})
     F = eigen(Σsym)
     Λ, U = _liepsd_near_identity(F.values, Matrix(F.vectors))
     λ = _lie_eig_forward.(Λ)
-    Alog = real.(log(U))
-    As = (Alog .- Alog') ./ 2
+    _, As = _liepsd_skewlog(U)
     α = [As[i, j] for i in 1:n for j in (i + 1):n]
     return vcat(λ, α)
 end
 
-# Reorder and sign the eigenpairs so that U ∈ SO(n) is near the identity: eigenpair i
-# belongs to dimension i. Any choice leaves Σ unchanged; the greedy matching on |U[i, j]|
-# is a heuristic for the rotation nearest the identity (ties: first in column-major order).
-function _liepsd_near_identity(vals::AbstractVector, U::AbstractMatrix)
+# U and the antisymmetric A with exp(A) = U. A rotation with the eigenvalue -1 (half turns, as
+# for two pairs of swapped axes) has no real principal logarithm; its columns, whose signs do
+# not change Σ, then get other signs.
+function _liepsd_skewlog(U::AbstractMatrix{<:Real})
+    for signs in (identity, _liepsd_avoid_half_turns)
+        U = signs(U)
+        X = real.(log(U))
+        A = (X .- X') ./ 2
+        isapprox(exp(A), U; atol = sqrt(eps(eltype(U)))) && return U, A
+    end
+    error("RealLiePSDMatrix: found no real logarithm of the rotation to the eigenvectors of the matrix.")
+end
+
+# Elimination of I + U without row exchanges, where each column of U gets the sign of its
+# reduced diagonal entry first: every pivot is 1 + |W[k, k]|, so det(I + U) ≥ 1 and U has no
+# eigenvalue -1.
+function _liepsd_avoid_half_turns(U::AbstractMatrix{<:Real})
+    U, W = copy(U), copy(U)
+    for k in axes(U, 1)
+        if W[k, k] < 0
+            U[:, k] .= .-U[:, k]
+            W[:, k] .= .-W[:, k]
+        end
+        r = (k + 1):size(U, 1)
+        W[r, r] .-= W[r, k] .* W[k, r]' ./ (1 + W[k, k])
+    end
+    return U
+end
+
+# Eigenpair p[i] of every dimension i that has none (p[i] = 0): the greedy matching on
+# |U[i, j]|, a heuristic for the rotation nearest the identity (ties: first in column-major order).
+function _liepsd_match_axes!(p::Vector{Int}, U::AbstractMatrix)
     m = size(U, 1)
-    p = zeros(Int, m)
-    free_row = trues(m)
-    free_col = trues(m)
-    for _ in 1:m
+    for _ in 1:count(iszero, p)
         best, bi, bj = -1.0, 0, 0
         for j in 1:m, i in 1:m
-            (free_row[i] && free_col[j] && abs(U[i, j]) > best) || continue
+            (p[i] == 0 && !(j in p) && abs(U[i, j]) > best) || continue
             best, bi, bj = abs(U[i, j]), i, j
         end
         p[bi] = bj
-        free_row[bi] = false
-        free_col[bj] = false
     end
+    return p
+end
+
+# Reorder and sign the eigenpairs so that U ∈ SO(n) is near the identity: eigenpair p[i]
+# belongs to dimension i. Any choice leaves Σ unchanged.
+function _liepsd_near_identity(
+        vals::AbstractVector, U::AbstractMatrix,
+        p::Vector{Int} = _liepsd_match_axes!(zeros(Int, length(vals)), U)
+    )
+    m = size(U, 1)
     vals = vals[p]
     U = U[:, p]
+    # `eigen` can return vectors of a repeated eigenvalue that are not orthogonal
+    isapprox(U'U, I; atol = sqrt(eps(eltype(U)))) || (U = Matrix(qr(U).Q))
     for k in 1:m
         U[k, k] < 0 && (U[:, k] .= .-U[:, k])
     end
@@ -1030,8 +1064,8 @@ function _liepsd_forward_blocks(
         sub = Matrix(Symmetric(Σsym[dims, dims]))
         if isdiag(sub)
             vals = diag(sub)
-            order = _liepsd_fixed_order(vals, dims, layout)
-            if order === nothing || order == 1:length(order) || _liepsd_pins_in_place(vals, dims, layout)
+            order = _liepsd_fixed_order(vals, I(length(dims)), dims, layout)
+            if order === nothing || order == 1:length(order)
                 for (loc, d) in enumerate(dims)
                     λ[d] = _lie_eig_forward(vals[loc])
                 end
@@ -1044,21 +1078,8 @@ function _liepsd_forward_blocks(
             F = eigen(sub)
             vals = F.values
             U = Matrix(F.vectors)
-            order = _liepsd_fixed_order(vals, dims, layout)
-            if order === nothing
-                vals, U = _liepsd_near_identity(vals, U)
-            else
-                vals = vals[order]
-                U = U[:, order]
-                # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
-                for k in 1:size(U, 2)
-                    U[k, k] < 0 && (U[:, k] .= .-U[:, k])
-                end
-                if det(U) < 0
-                    k = argmin(abs.(diag(U)))
-                    U[:, k] .= .-U[:, k]
-                end
-            end
+            order = _liepsd_fixed_order(vals, U, dims, layout)
+            vals, U = order === nothing ? _liepsd_near_identity(vals, U) : _liepsd_near_identity(vals, U, order)
         end
         for (loc, d) in enumerate(dims)
             λ[d] = _lie_eig_forward(vals[loc])
@@ -1081,8 +1102,7 @@ _liepsd_sphere_chart(clusters, m::Int) = length(clusters) == 1 && length(cluster
 # it is chosen so that the group's block of A is zero, the coefficients dropped from the
 # layout (#630). Without groups this is the plain matrix logarithm.
 function _liepsd_gauge_log(U::AbstractMatrix{<:Real}, clusters::Vector{Vector{Int}})
-    skewlog(V) = (X = real.(log(V)); (X .- X') ./ 2)
-    isempty(clusters) && return skewlog(U)
+    isempty(clusters) && return _liepsd_skewlog(U)[2]
     m = size(U, 1)
     if _liepsd_sphere_chart(clusters, m)
         # rotation in the plane of e_k and u = ±U[:, k], by the angle between them
@@ -1099,54 +1119,41 @@ function _liepsd_gauge_log(U::AbstractMatrix{<:Real}, clusters::Vector{Vector{In
     end
     # General case: rotate within the groups until their blocks of log(U) vanish, as in
     # the Stiefel-logarithm iteration of Zimmermann (2017). Locally convergent.
-    A = skewlog(U)
+    U, A = _liepsd_skewlog(U)
     for _ in 1:1000
         H = zero(A)
         for C in clusters
             H[C, C] .= A[C, C]
         end
         norm(H) <= 1.0e-12 && return A .- H
-        U = U * exp(-H)
-        A = skewlog(U)
+        U, A = _liepsd_skewlog(U * exp(-H))
     end
     error("RealLiePSDMatrix: the forward transform of a block with equal fixed eigenvalues did not converge.")
 end
 
-# Eigenpair order for a block with pinned eigenvalues: eigen sorts ascending, so each
-# pinned dimension takes the eigenvalue closest to its pinned value, the free
-# dimensions the rest in ascending order. `nothing` when no dimension is pinned.
-function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
+# Eigenpair order for a block with pinned eigenvalues: each pinned dimension takes the
+# eigenvalue closest to its pinned value, the free dimensions those of the rest whose
+# eigenvectors are closest to their axes. Among equal eigenvalues a pinned dimension keeps the
+# eigenpair that it has without pins, or else takes the one closest to its axis: another one
+# turns the start by up to 90 degrees. `nothing` when no dimension is pinned.
+function _liepsd_fixed_order(vals::AbstractVector, U::AbstractMatrix, dims::Vector{Int}, layout)
     layout === nothing && return nothing
     fixed = Dict(
         layout.fixed_idx[k] => layout.fixed_val[k]
             for k in eachindex(layout.fixed_idx) if layout.fixed_idx[k] <= layout.n
     )
     any(d -> haskey(fixed, d), dims) || return nothing
+    plain = _liepsd_match_axes!(zeros(Int, length(dims)), U)
     order = zeros(Int, length(dims))
-    used = falses(length(vals))
     for (loc, d) in enumerate(dims)
         haskey(fixed, d) || continue
-        k = argmin([used[j] ? Inf : abs(_lie_eig_forward(vals[j]) - fixed[d]) for j in eachindex(vals)])
-        order[loc] = k
-        used[k] = true
+        left = setdiff(eachindex(vals), order)
+        # equal: also a pinned zero, whose slot is -Inf
+        dist = [v == fixed[d] ? 0.0 : abs(v - fixed[d]) for v in _lie_eig_forward.(vals[left])]
+        near = left[dist .<= minimum(dist) + sqrt(eps(Float64))]
+        order[loc] = plain[loc] in near ? plain[loc] : near[argmax(abs.(U[loc, near]))]
     end
-    rest = findall(!, used)
-    for loc in eachindex(order)
-        order[loc] == 0 && (order[loc] = popfirst!(rest))
-    end
-    return order
-end
-
-# Diagonal block whose pinned dimensions already hold a closest eigenvalue: the positional
-# assignment is valid, and ties must not trigger a rotation (identity starts).
-function _liepsd_pins_in_place(vals::AbstractVector, dims::Vector{Int}, layout)
-    for k in eachindex(layout.fixed_idx)
-        loc = findfirst(==(layout.fixed_idx[k]), dims)
-        loc === nothing && continue
-        dist = abs(_lie_eig_forward(vals[loc]) - layout.fixed_val[k])
-        any(j -> abs(_lie_eig_forward(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
-    end
-    return true
+    return _liepsd_match_axes!(order, U)
 end
 
 # Rotation with column `loc` equal to ±e_order[loc]. One sign flip per even-length cycle

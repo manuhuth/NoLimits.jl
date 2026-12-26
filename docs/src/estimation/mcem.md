@@ -317,7 +317,7 @@ Eligible blocks are Gaussian/log-normal random-effect means and covariances, `Ex
 
 Routing is hybrid. Eligible parameters are updated in closed form and held fixed for the iteration, everything else is optimized numerically exactly as before, and the numerical problem is skipped entirely when nothing is left. Two situations disable the path automatically, each with an info message: an [`MCEM_IS`](@ref) E-step (its draws are weighted while the statistics are not) and an `extra_objective` (the M-step is then not separable).
 
-Unlike SAEM, MCEM applies no stochastic-approximation smoothing: the statistics are a plain Monte Carlo average over the current iteration's draws, which is the exact conditional Q-maximizer for that block. Because the closed-form update carries none of the optimizer's own tolerance or jitter, a fit with `builtin_stats = :auto` follows a different iterate path than the same fit with `:none` and generally stops at a different iteration. Pass `builtin_stats = :none` to reproduce the pre-0.2.10 numerical M-step exactly.
+Unlike SAEM, MCEM applies no stochastic-approximation smoothing: the statistics are a plain Monte Carlo average over the current iteration's draws, which is the exact conditional Q-maximizer for that block. A covariance matrix gets at most 1e-6 of each variance added to its diagonal (a singular one a small constant), which keeps it positive definite. Because the closed-form update carries none of the optimizer's own tolerance or jitter, a fit with `builtin_stats = :auto` follows a different iterate path than the same fit with `:none` and generally stops at a different iteration. Pass `builtin_stats = :none` to reproduce the pre-0.2.10 numerical M-step exactly.
 
 The routing is logged once at startup and recorded in the result:
 
@@ -338,12 +338,12 @@ The `notes` field of the fit result contains iteration-level diagnostics:
 ```julia
 diag = get_notes(res).diagnostics
 diag.Q_hist    # Vector{Float64} - Q-function value per iteration
-diag.ess_hist  # Vector{Float64} - effective sample size per iteration
+diag.ess_hist  # Vector{Float64} - effective sample size per iteration, mean over the batches
                #   IS iterations: ESS = 1/Σwₘ² ∈ [1, n_samples]
                #   MCMC iterations: NaN
 ```
 
-The ESS is a per-iteration summary of proposal quality. Values close to `n_samples` indicate that the proposal closely approximates the posterior; low values indicate weight degeneracy (proposal too wide or misaligned).
+The ESS is a per-iteration summary of proposal quality. Values close to `n_samples` indicate that the proposal closely approximates the posterior; low values indicate weight degeneracy (proposal too wide or misaligned). The mean over the batches does not show a single batch whose draws have collapsed, for example an individual in the tail of the `:prior` proposal, although such a batch can move the estimates. The fit therefore warns and names the individuals when the ESS of a batch is below 10 in the last E-step (with at least 100 draws).
 
 ```julia
 using CairoMakie, AlgebraOfGraphics

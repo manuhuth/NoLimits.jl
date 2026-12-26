@@ -979,11 +979,13 @@ end
             y ~ Normal(r + k * t, σ * k)
         end
     end
-    # person 3: the rate is 0 for all effects, so its score and information are not finite
+    # person 3: the rate is 0 for all effects, so the score and information of its counts are not finite
     df = DataFrame(
         ID = repeat(1:3, inner = 4), t = repeat(0.0:3.0, 3), u = repeat([0.0, 0.2, 1000.0], inner = 4), w = 1.0,
-        n = [1, 3, 4, 5, 2, 1, 4, 3, 0, 0, 0, 0], y = [1.2, 2.1, 3.9, 4.4, 1.0, 2.5, 3.1, 4.0, 0.1, 0.9, 2.2, 2.8]
+        n = Union{Missing, Int}[1, 3, 4, 5, 2, 1, 4, 3, 0, 0, 0, 0], y = [1.2, 2.1, 3.9, 4.4, 1.0, 2.5, 3.1, 4.0, 0.1, 0.9, 2.2, 2.8]
     )
+    nocount = copy(df)
+    nocount.n[9:12] .= missing
     mk(d; kw...) = DataModel(model, d; primary_id = :ID, time_col = :t, kw...)
     dm = mk(df)
     θ = NL.get_params(dm; scale = :untransformed)
@@ -992,14 +994,17 @@ end
     # the batches are not in the order of the persons
     stream(i) = NL._focei_stream(dm, only(filter(b -> i in NL.get_inds(b), infos)), θ, [0.1, -0.2, 0.3], cc, llc, Float64)
     @test stream(1) !== nothing && stream(2) !== nothing && stream(3) === nothing
-    for d in (df[1:8, :], df)
+    _, (v, g), (v0, g0) = map((df[1:8, :], df, nocount)) do d
         v, g = NL.objective_and_gradient(NL.FOCEI(), mk(d), θ)
         vw, gw = NL.objective_and_gradient(NL.FOCEI(), mk(d; likelihood_weights = :w), θ)     # weights of 1: the default path
         @test isfinite(v)
         @test v ≈ vw rtol = 1.0e-9
-        # with person 3 the gradient is NaN on both paths
-        nrow(d) == 8 && @test collect(g) ≈ collect(gw) rtol = 1.0e-6
+        @test collect(g) ≈ collect(gw) rtol = 1.0e-6
+        v, collect(g)
     end
+    # a count of 0 at rate 0 is certain: it changes nothing
+    @test v ≈ v0 rtol = 1.0e-10
+    @test g ≈ g0 rtol = 1.0e-6
 
     # a row that reads a parameter with an index is not covered
     indexed = @Model begin

@@ -53,9 +53,12 @@ using SciMLBase
         return ex, ne
     end
     θ0 = NoLimits.get_params(dm; scale = :untransformed)
-    for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01)
+    # the same data in large units: every slope is below the gradient tolerance
+    dmU = DataModel(model, DataFrame(ID = ids, t = df.t, y = 1.0e9 .* y); primary_id = :ID, time_col = :t)
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01), (U, dmu) in ((1.0, dm), (1.0e9, dmU))
         θ = ComponentArray([θ0.a, λ, θ0.σ], getaxes(θ0))
-        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        v, g = NoLimits.objective_and_gradient(method, dmu, U .* θ)
+        v, g = v + N * nt * log(U), U .* g
         ex, ne = reference(θ.a, θ.λ, θ.σ)
         # λ = 0.6: edge and interior modes; λ = 0.01: every mode on the edge
         @test λ == 0.01 ? ne == N : 0 < ne < N
@@ -239,6 +242,90 @@ using SciMLBase
         @test ForwardDiff.jacobian(x -> collect(og_w(x)[2]), x_w) ≈
             ForwardDiff.hessian(x -> exact_w(x...), x_w) rtol = 1.0e-6
     end
+end
+
+@testset "edge terms on a wide scale" begin
+    # an interval that is short next to the tilt: ∫_0^h φ(t) exp(βt) dt with βh = -2 and h → 0
+    ex = log((1 - exp(-2)) / 2.0e9) - log(2π) / 2
+    @test NoLimits._edge_logint(0.0, 1.0e-9, -2.0e9) ≈ ex rtol = 1.0e-12
+    @test NoLimits._edge_logint(-1.0e-9, 0.0, 2.0e9) ≈ ex rtol = 1.0e-12
+    # the density of a truncated Exponential or Laplace effect of a person without data on it
+    @test NoLimits._nest_mass((0.0, 1.5, 0.0, 0.0, 0.0), -1 / 0.6, 0.0) ≈ log(0.6 * (1 - exp(-2.5))) rtol = 1.0e-12
+    # an effect in large units next to one on its edge: its gradient is small far from the mode
+    θ = [1.0e10]
+    f(b) = -((b[1] / θ[1] - 0.3)^2 + (b[1] / θ[1] + b[2])^2) / 2 - b[2]
+    r = NoLimits._edge_pin(f, [0.0, 0.0], nothing, [-Inf, 0.0], [Inf, Inf], 1.0e-6)
+    @test r.b ≈ [0.15 * θ[1], 0.0] rtol = 1.0e-6
+    # the rank of -H does not depend on the units
+    @test NoLimits._edge_full_rank([-1.0e-18 0.0; 0.0 -50.0])
+    @test !NoLimits._edge_full_rank([-1.0e-18 -1.0e-9; -1.0e-9 -1.0])
+end
+
+@testset "two bounded effects in units that differ by orders of magnitude" begin
+    model = @Model begin
+        @fixedEffects begin
+            V = RealNumber(20.0; scale = :log)
+            F = RealNumber(0.9)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dose = Covariate()
+            oral = Covariate()
+        end
+        @randomEffects begin
+            v = RandomEffect(truncated(Normal(V, 0.4 * V), 0.0, Inf); column = :ID)
+            f = RandomEffect(truncated(Normal(F, 0.3), 0.0, 1.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(dose / v * (1 - oral + oral * f) * exp(-0.3 * t), σ)
+        end
+    end
+    rng = Xoshiro(1)
+    df = DataFrame(ID = String[], t = Float64[], dose = Float64[], oral = Float64[], y = Float64[])
+    for i in 1:8
+        v, f = max(4.0, 20 + 8 * randn(rng)), clamp(0.9 + 0.3 * randn(rng), 0.1, 1.0)
+        for t in (0.5, 2.0, 6.0), oral in (0.0, 1.0)
+            c = 100 / v * (1 - oral + oral * f) * exp(-0.3 * (t + 0.1 * oral))
+            push!(df, ("p$i", t + 0.1 * oral, 100.0, oral, c + 0.3 * randn(rng)))
+        end
+    end
+    function in_units(d, U)
+        d = copy(d)
+        d.dose .*= U
+        return DataModel(model, d; primary_id = :ID, time_col = :t)
+    end
+    θ_in(U) = ComponentArray(V = 20.0 * U, F = 0.9, σ = 0.3)
+    # log f of one ID up to a constant, on a grid over the box
+    logf(d, v, f) = -(sum(abs2, d.y .- 100 ./ v .* (1 .- d.oral .+ d.oral .* f) .* exp.(-0.3 .* d.t)) / 0.09 + ((v - 20) / 8)^2 + ((f - 0.9) / 0.3)^2) / 2
+    _, infos, _ = NoLimits._build_re_batch_infos(in_units(df, 1.0), NamedTuple())
+    groups = groupby(df, :ID)[[only(NoLimits.get_inds(info)) for info in infos]]
+    best = [maximum(logf(d, v, f) for v in 3.0:0.05:60.0, f in 0.0:0.02:1.0) for d in groups]
+    ref = Dict()
+    for U in (1.0, 1.0e3, 1.0e6, 1.0e9)
+        dm = in_units(df, U)
+        b = NoLimits.empirical_bayes(dm, θ_in(U))
+        @test 0 < count(x -> x[2] > 1 - 1.0e-9, b) < 8
+        @test all(logf(d, x[1] / U, x[2]) >= m - 1.0e-4 for (d, x, m) in zip(groups, b, best))
+        for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(method, dm, θ_in(U))
+            v0, g0 = get!(ref, nameof(typeof(method)), (v, collect(g)))
+            @test v ≈ v0 atol = 1.0e-5
+            @test collect(g) .* [U, 1, 1] ≈ g0 rtol = 1.0e-4
+        end
+    end
+    # the Fisher curvature of a trust-region search stays the curvature of the log-determinant
+    dm = in_units(df[df.oral .== 0, :], 1.0e3)
+    trust = NewtonInner(; curvature = FisherInformationCurvature(true), globalization = :trust_region)
+    v0, g0 = NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ_in(1.0e3))
+    v, g = NoLimits.objective_and_gradient(NoLimits.FOCEI(; inner_optimizer = trust), dm, θ_in(1.0e3))
+    @test v ≈ v0 atol = 1.0e-4
+    @test collect(g) ≈ collect(g0) rtol = 1.0e-3
+    # the quantile search of a mixture with a weight of about 0 can fail
+    mix = MixtureModel([Normal(0.0, 1.0), Normal(3.0, 1.0)], [1.0, 1.0e-17])
+    dists = [[(; v = mix)], [(; f = Normal(0.0, 2.0))]]
+    spread = NoLimits._laplace_prior_spread(dm, infos[1], θ_in(1.0e3), NoLimits.build_ll_cache(dm), (; θ_re = θ_in(1.0e3), dists))
+    @test spread ≈ 2 * quantile(Normal(), 0.84)
 end
 
 @testset "edge term: interval probability and two correlated bounded coordinates (#596)" begin

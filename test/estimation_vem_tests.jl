@@ -1139,6 +1139,32 @@ end
     sre = sample_random_effects(rv; n_samples = 3, rng = Xoshiro(1))
     @test nrow(sre.η) == 3 * 60
 
+    # q belongs to the data of the fit, which a copy also holds
+    df = NoLimits.get_df(dm)
+    dm_of(d) = DataModel(NoLimits.get_model(dm), d; primary_id = :ID, time_col = :t)
+    @test isequal(sample_random_effects(dm_of(copy(df)), rv; n_samples = 3, rng = Xoshiro(1)).η, sre.η)
+    # for other outcomes the draws follow the exact posterior of these
+    df2 = copy(df)
+    df2.y = reverse(df.y)
+    dm2 = dm_of(df2)
+    X = [ones(6) 0.0:5.0]
+    P = X' * X / θv.σ^2 + inv(θv.Ω)
+    for s in (
+            sample_random_effects(dm2, rv; n_samples = 400, rng = Xoshiro(1)).η,
+            sample_random_effects(NoLimits.reestimate_ebes(dm2, rv); n_samples = 400, rng = Xoshiro(1)).η,
+        )
+        z = map(1:60) do i
+            m = P \ (X' * (df2.y[df2.ID .== i] .- X * [θv.a, θv.b]) / θv.σ^2)
+            k = s.ID .== i
+            maximum(abs, ([mean(s.η_1[k]), mean(s.η_2[k])] .- m) ./ sqrt.(diag(inv(P))))
+        end
+        @test maximum(z) < 0.3     # Monte Carlo SD 0.05
+    end
+    @test_throws "fitted to other data" get_variational_distributions(dm2, rv)
+    # nor does q hold for other constants
+    s0 = sample_random_effects(rv; constants_re = (; η = Dict(1 => [0.0, 0.0])), n_samples = 2).η
+    @test all(iszero, s0.η_1[s0.ID .== 1]) && !any(iszero, s0.η_1[s0.ID .!= 1])
+
     @test NoLimits._cv_method_accepts_constants_re(NoLimits.VEM())
     cv = cross_validate(dm, 2; kind = :observation, rng = Xoshiro(4))
     cres = fit_cv(
@@ -1606,6 +1632,61 @@ end
     end
 end
 
+# q(z) is Gaussian. Next to the edge of a prior it shrinks until its draws miss the edge, in all parameters.
+@testset "BayesVEM warns near the edge of a prior" begin
+    fe = @fixedEffects begin
+        a = RealNumber(0.5, prior = Exponential(1.0))
+        u = RealNumber(0.5, lower = 0.0, upper = 1.0)          # gets the prior Uniform(0, 1)
+        ω = RealNumber(0.5, scale = :log, prior = Uniform(0.1, 3.0))
+        v = RealVector([0.5, 0.5], prior = [Normal(), truncated(Normal(), 0.0, Inf)])
+        σ = RealNumber(0.5, scale = :log, prior = LogNormal())
+        p = RealNumber(0.5, scale = :logit, prior = Beta(2.0, 2.0))
+        w = RealVector([0.5, 0.5], prior = product_distribution(Exponential(1.0), Normal()))
+        m = RealVector([0.5, 0.5], prior = MvLogNormal([0.0, 0.0], [1.0 0.0; 0.0 1.0]))
+        Ω = RealDiagonalMatrix([0.5, 0.5], prior = [Uniform(0.0, 1.0), LogNormal()])
+        Ψ = RealPSDMatrix([0.5 0.0; 0.0 0.5], prior = InverseWishart(4.0, [1.0 0.0; 0.0 1.0]))
+        q = ProbabilityVector([0.5, 0.5], prior = [Uniform(0.0, 0.8), Uniform(0.0, 1.0)])
+    end
+    θt = NoLimits.get_θ0_transformed(fe)
+    θu_of(z) = NoLimits.get_inverse_transform(fe)(ComponentArray(z, getaxes(θt)))
+    near(sd) = NoLimits._bv_at_support_edge(fe, NoLimits.get_names(fe), θu_of, collect(θt), Diagonal(fill(sd, length(θt))))
+    @test near(0.5) == [:a, :u, :ω, :v_2, :w_1, :m_1, :m_2, :Ω_1, :q_1]
+    @test near(0.2) == [:a, :u, :v_2, :w_1, :m_1, :m_2, :Ω_1]
+    @test isempty(near(0.1))
+
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0, prior = Normal(0.0, 2.0))
+            b = RealNumber(0.5, prior = Exponential(1.0))
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + b * t, 0.6)
+        end
+    end
+    df = DataFrame(ID = repeat(1:12; inner = 3), t = repeat(0.0:2.0, 12))
+    e = repeat(0.5 .* randn(Xoshiro(3), 12); inner = 3) .+ 0.6 .* randn(Xoshiro(4), 36)
+    V = Symmetric(0.36I + 0.25 .* (df.ID .== df.ID'))
+    fit(b) = (df.y = 1.0 .+ b .* df.t .+ e; fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.BayesVEM(); rng = Xoshiro(1)))
+    logs, _ = Test.collect_test_logs(() -> fit(2.0))
+    @test !any(l -> occursin("prior of", string(l.message)), logs)
+    r = @test_logs (:warn, r"prior of b ends less than") match_mode = :any fit(0.2)
+    # the importance weights that the warning names give the exact posterior of b
+    g = 0.0:0.002:1.5
+    lp = [logpdf(MvNormal(x .* df.t, Symmetric(V .+ 4.0)), df.y) - x for x in g]
+    w = exp.(lp .- maximum(lp)) ./ sum(exp.(lp .- maximum(lp)))
+    m = sum(w .* g)
+    s = sqrt(sum(w .* (g .- m) .^ 2))
+    b = get_uq_draws(compute_uq(r; method = :importance, n_draws = 4000, rng = Xoshiro(1)))[:, 2]
+    @test abs(mean(b) - m) < 0.1 * s
+    @test std(b) ≈ s rtol = 0.1
+end
+
 # An individual whose random effects are all held is part of the θ-only density, which several
 # threads evaluate. An infusion changes the likelihood cache during a solve (nonlinear right-hand
 # side: no closed form), so every thread needs its own cache.
@@ -1812,6 +1893,39 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
                 collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
         end
     end
+end
+
+@testset "VEM: no refinement at the kink of a Laplace random effect" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            b = RealNumber(1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.4, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            s = RandomEffect(Distributions.Laplace(b, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + s * t, σ)
+        end
+    end
+    n, rng = 15, Xoshiro(101)
+    df = DataFrame(ID = repeat(1:n; inner = 4), t = repeat([0.5, 1.0, 1.5, 2.0], n))
+    df.y = 0.5 .+ repeat(rand(rng, Distributions.Laplace(1.0, 0.4), n); inner = 4) .* df.t .+ randn(rng, 4n)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"has a kink") match_mode = :any fit_model(dm, NoLimits.VEM(); rng = Xoshiro(1), serialization = _SER)
+    θ = get_params(res; scale = :untransformed)
+    # reference: trapezoidal rule with a node at the kink
+    h = 0.005
+    nll = -sum(groupby(df, :ID)) do g
+        log(h * sum(pdf(Distributions.Laplace(θ.b, θ.ω), s) * prod(pdf.(Normal.(θ.a .+ s .* g.t, θ.σ), g.y)) for s in θ.b .+ (-1500:1500) .* h))
+    end
+    @test get_objective(res) ≈ nll atol = 0.05      # the refinement ended at ω = 0.0008, 87 below it
+    @test θ.ω ≈ 0.4978 rtol = 0.05                  # maximum of the closed-form likelihood
 end
 
 @testset "VEM: a failed check of the quadrature rule is not a converged fit" begin

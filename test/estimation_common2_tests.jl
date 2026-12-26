@@ -918,18 +918,19 @@ end
         end
     end
     t = [0.0, 1.0, 1.0, 2.5, 6.0]
+    ID = repeat(["a", "b", "c", "d"]; inner = 5)
     df = DataFrame(
-        ID = repeat(["a", "b", "c", "d"]; inner = 5), t = repeat(t, 4), last = 0.0,
+        ID = ID, occ = ID, t = repeat(t, 4), last = 0.0,
         y = [6.1, 7.0, 7.4, missing, 8.0, 4.2, 6.6, 5.9, 7.3, 6.8, 5.5, 7.9, 8.4, 9.1, missing, 3.9, 5.0, 5.6, 6.3, 7.7]
     )
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ = get_params(dm; scale = :untransformed)
-    function exact(θ)
-        return sum(groupby(df, :ID)) do g
+    function exact(θ, d = df)
+        return sum(groupby(d, :ID)) do g
             ys = collect(skipmissing(g.y))
             r = ys .- θ.φ .* [0.0; ys[1:(end - 1)]]
-            u = g.t[.!ismissing.(g.y)]
-            V = [θ.ω^2 + θ.σ^2 * exp(-abs(p - q) / θ.τ) for p in u, q in u] + θ.s^2 * I
+            u, o = g.t[.!ismissing.(g.y)], g.occ[.!ismissing.(g.y)]
+            V = θ.ω^2 .* (o .== permutedims(o)) + [θ.σ^2 * exp(-abs(p - q) / θ.τ) for p in u, q in u] + θ.s^2 * I
             logpdf(MvNormal(fill(θ.a, length(u)), V), r)
         end
     end
@@ -938,6 +939,47 @@ end
         v, gm = NoLimits.objective_and_gradient(m, dm, θ)
         @test v ≈ exact(θ) rtol = 1.0e-10
         @test gm ≈ g rtol = 1.0e-7
+    end
+    # Beside a hidden Markov outcome that reads the recursion, against all paths of its states. The effect is by
+    # occasion ("c" and "d" have two), and the last rows of "b" need a state that is 1000 log units behind.
+    markov = @Model model begin
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :occ)
+        end
+        @formulas begin
+            h ~ DiscreteTimeDiscreteStatesHMM([0.9 0.1; 0.0 1.0], (Normal(φ * last, σ), Normal(a + 35, 1.0)), Categorical([1.0, 0.0]))
+        end
+    end
+    dfm = copy(df)
+    dfm.occ[[14, 15, 18, 19, 20]] .= ["c2", "c2", "d2", "d2", "d2"]
+    dfm.h = [0.3, 2.5, 2.9, 3.0, 3.4, 0.2, 40.2, 2.4, 2.9, 3.1, -0.4, 2.0, 3.3, 3.0, 41.0, 0.1, 1.4, missing, 40.5, 39.5]
+    dmm = DataModel(markov, dfm; primary_id = :ID, time_col = :t)
+    P = [0.9 0.1; 0.0 1.0]
+    paths = vec(collect(Iterators.product(ntuple(_ -> 1:2, 5)...)))
+    function emission(θ, g, s, j)
+        k = findlast(!ismissing, g.y[1:(j - 1)])
+        return s == 1 ? Normal(θ.φ * (k === nothing ? 0.0 : g.y[k]), θ.σ) : Normal(θ.a + 35, 1.0)
+    end
+    logps(θ, g) = [
+        sum(log(P[(1, p...)[j], p[j]]) + (ismissing(g.h[j]) ? 0.0 : logpdf(emission(θ, g, p[j], j), g.h[j])) for j in 1:5)
+            for p in paths
+    ]
+    logsum(x) = maximum(x) + log(sum(exp.(x .- maximum(x))))
+    exact_markov(θ) = exact(θ, dfm) + sum(g -> logsum(logps(θ, g)), groupby(dfm, :ID))
+    v, gm = NoLimits.objective_and_gradient(NoLimits.Laplace(), dmm, θ)
+    @test v ≈ exact_markov(θ) rtol = 1.0e-10
+    @test gm ≈ ForwardDiff.gradient(exact_markov, θ) rtol = 1.0e-7
+    # the statistics of SAEM's closed-form updates, for the persons with one and with two occasions
+    for (i, η) in ((1, 5.0), (4, [5.0, 5.0]))
+        st, ok = NoLimits._saem_collect_hmm_stats_individual(
+            dmm, i, θ, ComponentArray(η = η), build_ll_cache(dmm), (; h = (family = :normal, target = :a, hmm_type = :discrete_time))
+        )
+        gi = groupby(dfm, :ID)[i]
+        w = exp.(logps(θ, gi) .- logsum(logps(θ, gi)))
+        rows(p, s) = [j for j in 1:5 if p[j] == s && !ismissing(gi.h[j])]
+        @test ok
+        @test vec(st.h.sum_w) ≈ [sum(w .* length.(rows.(paths, s))) for s in 1:2]
+        @test vec(st.h.sum_wy) ≈ [sum(w[k] * sum(j -> gi.h[j] - mean(emission(θ, gi, s, j)) + θ.a, rows(p, s); init = 0.0) for (k, p) in enumerate(paths)) for s in 1:2]
     end
     # Simulated rows follow the simulated, not the observed rows before them.
     y = [collect(simulate_data(dm; rng = MersenneTwister(k), replace_missings = true).y)[1:5] for k in 1:4000]
@@ -1238,6 +1280,12 @@ end
     # d/dλ logpdf(Poisson(λ), 0) = -1 at λ = 0; the NaN branch poisoned the Dual.
     g = ForwardDiff.derivative(λ -> NoLimits._fast_logpdf(Poisson(λ), 0.0), 0.0)
     @test g == -1.0
+    # the same in FOCE(I), HMM emissions and copula margins
+    d0(f) = ForwardDiff.derivative(f, 0.0)
+    @test d0(λ -> NoLimits._outcome_logpdf(Poisson(λ), 0)) == -1.0
+    @test d0(x -> d0(λ -> NoLimits._outcome_logpdf(Poisson(λ + x), 0))) == 0.0
+    hmm(λ) = DiscreteTimeDiscreteStatesHMM([0.9 0.1; 0.2 0.8], (Poisson(λ), Poisson(2.0)), Categorical([0.5, 0.5]))
+    @test d0(λ -> logpdf(hmm(λ), 0)) ≈ -0.55 / (0.55 + 0.45 * exp(-2.0)) rtol = 1.0e-12
     @test ForwardDiff.derivative(λ -> NoLimits._fast_logpdf(Poisson(λ), 2.0), 1.5) ≈ 2 / 1.5 - 1
 end
 
@@ -1252,8 +1300,12 @@ end
         (Binomial, x -> (3, 1 - sat(x)), 0, 3ε),
         (NegativeBinomial, x -> (2.0, sat(x)), 0, 2ε),
         (Categorical, x -> ([sat(x), 1 - sat(x)],), 1, ε),
+        (Poisson, x -> (1 - sat(x),), 0, ε),   # rate 0 with a negative partial
+        (Poisson, x -> (1 - sat(x),), 1, nothing),
         (Geometric, x -> (sat(x),), 2, nothing),
+        (Geometric, x -> (sat(x),), 0, ε),
     )
+    @test score(Geometric(1.0), 0) == NoLimits._outcome_logpdf(Geometric(1.0), 0) == 0.0   # not log(0) * 0
     for (D, args, y, dexp) in cases
         @test Distributions.params(NoLimits._outcome_dist(D, args(40.0)...)) == Distributions.params(D(args(40.0)...))
         v64 = score(NoLimits._outcome_dist(D, args(40.0)...), y)

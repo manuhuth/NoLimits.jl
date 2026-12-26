@@ -596,6 +596,22 @@ end
     diag = res.result.notes.diagnostics
     @test length(diag.ess_hist) == length(diag.Q_hist)
     @test all(isfinite, diag.ess_hist)  # pure IS: all finite
+
+    # Person D lies 6 prior SDs out, where no prior draw falls: one draw carries its weight, which
+    # the mean over the persons hides.
+    df = DataFrame(ID = repeat(["A", "B", "C", "D"], inner = 2), t = repeat([0.0, 1.0], 4), y = [0.1, 0.2, 0.0, -0.1, 0.05, 0.0, 6.0, 6.1])
+    dm = DataModel(_MIS_MODEL, df; primary_id = :ID, time_col = :t)
+    fit(proposal) = Test.collect_test_logs() do
+        fit_model(
+            dm, NoLimits.MCEM(e_step = NoLimits.MCEM_IS(; n_samples = 200, proposal, ramp = false), maxiters = 2, progress = false);
+            constants = (; σ = 0.5), rng = Xoshiro(1), store_eb_modes = false
+        )
+    end
+    collapsed(logs) = [l.message for l in logs if occursin("carry the whole weight", string(l.message))]
+    logs, r = fit(:prior)
+    @test NoLimits.get_notes(r).diagnostics.ess_hist[end] > 20
+    @test occursin("of 1 batch(es)", only(collapsed(logs))) && occursin("ID: D)", only(collapsed(logs)))
+    @test isempty(collapsed(fit(:laplace)[1]))
 end
 
 @testset "IS with multi-RE model" begin
@@ -774,6 +790,16 @@ end
         serialization = NoLimits.EnsembleSerial()
     )
     @test Q2u == Q2ref
+    # A weighted batch without draws (no positive definite curvature at its mode) made every call throw.
+    empty1 = [NoLimits.RandomEffectPosteriorSample(zeros(1, 0), Float64[], 0.0, :importance); draws[2:end]]
+    for prt in (:q1, :q2)
+        for idx in ((), (1,))
+            Qe, ge = NoLimits.mcem_q_objective_and_gradient(dm, θ, empty1, idx...; part = prt)
+            @test Qe == -Inf && all(iszero, ge)
+        end
+        @test NoLimits.mcem_q_objective_and_gradient(dm, θ, empty1, 2; part = prt) ==
+            NoLimits.mcem_q_objective_and_gradient(dm, θ, draws, 2; part = prt)
+    end
     # A zero-weight draw (e.g. outside the RE support) drops out of Q instead of making it Inf.
     sbb0 = [hcat(s, fill(NaN, size(s, 1))) for s in sbb]
     wbb0 = [vcat(w, 0.0) for w in wbb]

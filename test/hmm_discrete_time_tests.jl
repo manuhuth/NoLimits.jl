@@ -630,12 +630,21 @@ end
             y ~ ContinuousTimeDiscreteStatesHMM(Q, (Poisson(2 * exp(η)), Poisson(200 * exp(η))), Categorical([1.0, 0.0]), dt)
         end
     end
+    # beside an outcome that depends on the rows before
+    car1 = @Model model begin
+        @formulas begin
+            w ~ CAR1(η, 0.5, 2.0, t)
+        end
+    end
+    ws, V = sin.(1:n), [0.25 * exp(-abs(p - q) / 2) for p in cumsum(Δ), q in cumsum(Δ)]
+    lw(η) = -((ws .- η)' * inv(V) * (ws .- η) + logdet(2π * V)) / 2
     lp(m, y, η) = ismissing(y) ? zero(η) : y * (log(m) + η) - m * exp(η) - log(factorial(big(y)))
-    for ys in (ys, [3, 2, 250, missing, 210, 190, 205, 200, 180])      # state 1 is needed again, or not
-        dm = DataModel(model, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys); primary_id = :ID, time_col = :t)
+    # state 1 is needed again, or not
+    for (md, other) in ((model, zero), (car1, lw)), ys in (ys, [3, 2, 250, missing, 210, 190, 205, 200, 180])
+        dm = DataModel(md, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys, w = ws); primary_id = :ID, time_col = :t)
         θ, cache = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed), build_ll_cache(dm)
         fη(η) = NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray(η = η), cache)
-        fref(η) = ref(big.(v0), t -> E(big(a), big(Δ[t])), [lp(m, y, η) for m in (big(2), big(200)), y in ys])
+        fref(η) = ref(big.(v0), t -> E(big(a), big(Δ[t])), [lp(m, y, η) for m in (big(2), big(200)), y in ys]) + other(η)
         for η in (0.0, 0.1)
             @test fη(η) ≈ Float64(fref(big(η))) rtol = 1.0e-10
             @test ForwardDiff.derivative(fη, η) ≈ Float64(ForwardDiff.derivative(fref, big(η))) rtol = 1.0e-10

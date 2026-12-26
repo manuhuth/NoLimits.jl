@@ -405,6 +405,19 @@ end
         w = RealNumber(0.3, prior = Normal(0.0, 1.0))
     end
     @test_logs NoLimits._warn_if_scaled_params(fe_ok)
+    # Joint priors inside the bounds do not warn: products (p1 gets one of Uniform(0, 1)) and MvLogNormal.
+    fe_joint = @fixedEffects begin
+        p1 = RealVector([0.5, 0.5], lower = [0.0, 0.0], upper = [1.0, 1.0])
+        p2 = RealVector(
+            [0.5, 1.0], lower = [0.0, 0.0], upper = [Inf, 2.0],
+            prior = product_distribution([LogNormal(0.0, 1.0), Uniform(0.0, 2.0)])
+        )
+        p3 = RealVector([0.5, 0.5], lower = [0.0, 0.0], upper = [1.0, 1.0], prior = product_distribution(Uniform(0.0, 1.0), Beta(2.0, 2.0)))
+        p4 = RealVector([0.5, 1.0], scale = :log, prior = MvLogNormal([0.0, 0.0], [1.0 0.0; 0.0 1.0]))
+        p5 = RealVector([0.5, 0.5], lower = [0.0, 0.0], prior = product_distribution([Uniform(-1.0, 1.0), Uniform(0.0, 1.0)]))
+        p6 = RealVector([0.5, 0.5], lower = [0.0, 0.0], prior = MvTDist(4.0, [0.0, 0.0], [1.0 0.0; 0.0 1.0]))
+    end
+    @test_logs (:warn, r"bounds of p5") (:warn, r"bounds of p6") NoLimits._warn_if_scaled_params(fe_joint)
     fe_lie = @fixedEffects begin
         Ω1 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; eigenvalue_upper = 0.3, prior = InverseWishart(5.0, [1.0 0.0; 0.0 1.0]))
         Ω2 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; blocks = [1, 2], eigenvalue_lower = [0.0, 0.1], prior = InverseWishart(5.0, [1.0 0.0; 0.0 1.0]))
@@ -785,6 +798,73 @@ end
 
     res_vi = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 2,)))
     @test NoLimits.get_variational_posterior(res_vi) !== nothing
+end
+
+@testset "MCMC and VI keep simplex and diagonal parameters on their set" begin
+    model = @Model begin
+        @fixedEffects begin
+            f = ProbabilityVector([0.6, 0.4]; prior = [Beta(2.0, 2.0), Beta(2.0, 2.0)])
+            Ω = RealDiagonalMatrix([0.5, 0.3]; prior = Wishart(5.0, [0.2 0.0; 0.0 0.2]))
+            P = DiscreteTransitionMatrix(
+                [0.8 0.2; 0.3 0.7]; prior = MatrixNormal([0.7 0.3; 0.3 0.7], [0.2 0.0; 0.0 0.2], [0.2 0.0; 0.0 0.2])
+            )
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(P[1, 1] + 10.0 * (f[1] * exp(-0.2 * t) + f[2] * exp(-1.5 * t)), 0.7)
+            z ~ Normal(0.0, sqrt(Ω[1] + Ω[2] * (t - 2.0)^2))
+        end
+    end
+    rng = Xoshiro(11)
+    df = DataFrame(ID = repeat(1:6; inner = 3), t = repeat([2.0, 4.0, 6.0], 6))
+    μ(x, t) = 0.8 + 10.0 * (x * exp(-0.2 * t) + (1 - x) * exp(-1.5 * t))
+    df.y = μ.(0.3, df.t) .+ 0.7 .* randn(rng, 18)
+    df.z = sqrt.(0.5 .+ 0.2 .* (df.t .- 2.0) .^ 2) .* randn(rng, 18)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+
+    # Exact posterior on grids: the Beta priors on the simplex, and the Wishart prior on diagonal matrices,
+    # which is a product of Gamma(2, 0.4) up to a constant. f[2] is known through the constraint only.
+    moments(lp, xs) = (w = exp.(lp .- maximum(lp)); m = sum(w .* xs) / sum(w); (m, sqrt(sum(w .* (xs .- m) .^ 2) / sum(w))))
+    g = 0.001:0.001:0.999
+    lf = [sum(logpdf.(Normal.(μ.(x, df.t), 0.7), df.y)) + 2 * logpdf(Beta(2.0, 2.0), x) for x in g]
+    h = range(log(0.005), log(8.0); length = 150)
+    lΩ = [
+        sum(logpdf.(Normal.(0.0, sqrt.(exp(u) .+ exp(v) .* (df.t .- 2.0) .^ 2)), df.z)) +
+            logpdf(Gamma(2.0, 0.4), exp(u)) + logpdf(Gamma(2.0, 0.4), exp(v)) + u + v for u in h, v in h
+    ]
+    exact = [moments(lf, g), moments(lf, 1 .- g), moments(lΩ, exp.(h)), moments(lΩ, exp.(h)')]
+
+    held = (; P = [0.8 0.2; 0.3 0.7])
+    kw = (; turing_kwargs = (; n_samples = 1500, n_adapt = 500, progress = false))
+    ch = NoLimits.get_chain(fit_model(dm, NoLimits.MCMC(; kw...); constants = held, rng = Xoshiro(1)))
+    mcmc = reduce(hcat, [vec(Array(ch[Symbol(n)])) for n in ("f[1]", "f[2]", "Ω[1]", "Ω[2]")])
+    res_vi = fit_model(dm, NoLimits.VI(); constants = held, rng = Xoshiro(1))
+    vi = NoLimits.sample_posterior(res_vi; n_draws = 2000, rng = Xoshiro(2), return_names = true)
+    @test string.(vi.names) == ["f[1]", "f[2]", "Ω[1]", "Ω[2]"]
+    for (draws, tol) in ((mcmc, 0.25), (vi.draws, 0.4))
+        @test draws[:, 1] .+ draws[:, 2] ≈ ones(size(draws, 1))
+        for (x, (m, s)) in zip(eachcol(draws), exact)
+            @test abs(mean(x) - m) < tol * s
+            @test abs(std(x) / s - 1) < tol
+        end
+    end
+    @test sum(NoLimits.get_params(res_vi; scale = :untransformed).f) ≈ 1
+
+    # a start without prior density, also inside the simplex
+    @test NoLimits._mcmc_prior_correction(NoLimits._turing_priors(NoLimits.get_fixed(model), [:f]).f, [1.0, 0.0]) == -Inf
+    # the entries of a transition matrix would be free
+    for method in (NoLimits.MCMC(; kw...), NoLimits.VI())
+        @test_throws r"prior of P are not transition matrices" fit_model(dm, method)
+    end
+    fe = @fixedEffects begin
+        P = DiscreteTransitionMatrix([0.8 0.2; 0.3 0.7]; prior = product_distribution([Dirichlet([2.0, 1.0]), Dirichlet([1.0, 3.0])]))  # columns sum to 1
+        Q = ContinuousTransitionMatrix([-1.0 1.0; 0.8 -0.8]; prior = MatrixNormal([-1.0 1.0; 1.0 -1.0], [0.2 0.0; 0.0 0.2], [0.2 0.0; 0.0 0.2]))
+    end
+    for n in (:P, :Q)
+        @test_throws ArgumentError NoLimits._check_transition_matrix_priors(fe, [n], "MCMC")
+    end
 end
 
 @testset "MCMC ODE with NN/SoftTree/Spline (fixed blocks)" begin

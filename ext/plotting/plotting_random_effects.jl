@@ -313,12 +313,8 @@ function plot_random_effects_pdf(
             panel = show_comp ? string(re, " | ", comp_name) : string(re)
 
             if is_mcmc
-                if θ_draws_cache === nothing
-                    constants_re = _fit_constants_re(res)
-                    θ_draws_cache, _, _ = _posterior_drawn_params(
-                        res, dm, constants_re, NamedTuple(), mcmc_draws, rng
-                    )
-                end
+                θ_draws_cache === nothing &&
+                    (θ_draws_cache = _posterior_theta_draws(res, dm, mcmc_draws, rng))
                 samples_by_draw = Vector{Vector{Float64}}()
                 dist_list = Any[]
                 min_v = Inf
@@ -809,9 +805,10 @@ function plot_random_effect_distributions(
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
-    pid = get_primary_id(dm)
+    re_groups = get_re_groups(get_random(get_model(dm)))
 
     for re in re_list
+        pid = getfield(re_groups, re)
         level_to_ind = _level_to_individual(dm, re)
         lvls = _resolve_levels(dm, re, levels, individuals_idx)
         ebe_map, value_cols = is_mcmc ? _ebe_by_level_mcmc(dm, res, re, mcmc_draws, rng) :
@@ -839,12 +836,8 @@ function plot_random_effect_distributions(
                     # Flow: approximate marginal via sampling + KDE/hist.
                     if is_mcmc
                         @info "Flow marginal plotted via sampling (MCMC averaged)." re = re level = lvl samples = flow_samples
-                        if θ_draws_cache === nothing
-                            constants_re = _fit_constants_re(res)
-                            θ_draws_cache, _, _ = _posterior_drawn_params(
-                                res, dm, constants_re, NamedTuple(), mcmc_draws, rng
-                            )
-                        end
+                        θ_draws_cache === nothing &&
+                            (θ_draws_cache = _posterior_theta_draws(res, dm, mcmc_draws, rng))
                         samples_by_draw = Vector{Vector{Float64}}()
                         min_v = Inf
                         max_v = -Inf
@@ -1085,7 +1078,9 @@ function plot_random_effect_pit(
 
     # posterior draws of (θ, η), drawn once for all random effects and components
     θ_draws, η_draws = if is_mcmc
-        drawn = _posterior_drawn_params(res, dm, _fit_constants_re(res), NamedTuple(), mcmc_draws, rng)
+        drawn = _posterior_drawn_params(
+            res, dm, _res_constants_re(res, NamedTuple(), dm), NamedTuple(), mcmc_draws, rng
+        )
         drawn[1], drawn[2]
     else
         nothing, nothing

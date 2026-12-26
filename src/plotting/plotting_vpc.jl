@@ -229,7 +229,8 @@ function _simulate_obs(
         obs_name::Symbol,
         rng::AbstractRNG,
         x_axis_feature,
-        marginal::Union{Nothing, Int} = nothing
+        marginal::Union{Nothing, Int} = nothing;
+        ode::NamedTuple = (;)
     )
     sim_vals = Vector{Vector{Float64}}(undef, length(get_individuals(dm)))
     sim_x = Vector{Vector{Float64}}(undef, length(get_individuals(dm)))
@@ -245,7 +246,7 @@ function _simulate_obs(
         sim_x[i] = Float64.(x[keep])
         sol_accessors = nothing
         if get_de(get_model(dm)) !== nothing
-            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; ode...)
             if !SciMLBase.successful_retcode(sol)
                 sim_vals[i] = fill(NaN, count(keep))
                 continue
@@ -288,22 +289,24 @@ end
 function _representative_dist(
         dm::DataModel, obs_name::Symbol, x_axis_feature;
         θ::ComponentArray = get_θ0_untransformed(get_fixed(get_model(dm))),
-        constants_re::NamedTuple = NamedTuple()
+        constants_re::NamedTuple = NamedTuple(), ode::NamedTuple = (;)
     )
     η_vec = _default_random_effects_from_dm(dm, constants_re, θ; class_ok = Returns(true))
-    ind = get_individuals(dm)[1]
-    obs_rows = get_obs_rows(get_row_groups(dm))[1]
-    η_ind = η_vec[1]
-    rowwise_re = _needs_rowwise_random_effects(dm, 1; obs_only = true)
+    # a person with only event rows has no observation row
+    i = something(findfirst(!isempty, get_obs_rows(get_row_groups(dm))), 1)
+    ind = get_individuals(dm)[i]
+    obs_rows = get_obs_rows(get_row_groups(dm))[i]
+    η_ind = η_vec[i]
+    rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
     sol_accessors = nothing
     if get_de(get_model(dm)) !== nothing
-        sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+        sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; ode...)
         sol_accessors = _sol_accessors_with_crossings(
             get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
         )
     end
     vary = _varying_at(dm, ind, 1, obs_rows[1])
-    η_row = _row_random_effects_at(dm, 1, 1, η_ind, rowwise_re; obs_only = true)
+    η_row = _row_random_effects_at(dm, i, 1, η_ind, rowwise_re; obs_only = true)
     obs = sol_accessors === nothing ?
         calculate_formulas_obs(get_model(dm), θ, η_row, get_const_cov(ind), vary) :
         calculate_formulas_obs(

@@ -120,7 +120,7 @@ For PSD matrix parameters, `Multistart` can symmetrize a sampled matrix and appl
 Two sampling strategies are available:
 
 - **`sampling=:random`** - Draws are taken directly from the specified distributions.
-- **`sampling=:lhs`** - Latin Hypercube Sampling is used when the distribution supports quantile-based inversion, producing more uniform coverage of the parameter space. A multivariate normal distribution is sampled by stratifying standard-normal scores and mapping them through the Cholesky factor of its covariance, so its correlation is kept. For distributions where a direct LHS quantile path is unavailable, the method falls back to random draws.
+- **`sampling=:lhs`** - Latin Hypercube Sampling is used when the distribution supports quantile-based inversion, producing more uniform coverage of the parameter space. A multivariate normal or log-normal distribution is sampled by stratifying standard-normal scores and mapping them through the Cholesky factor of the (log-scale) covariance, so its correlation is kept. For distributions where a direct LHS quantile path is unavailable, the method falls back to random draws.
 
 ## Requested vs. Used Draws
 

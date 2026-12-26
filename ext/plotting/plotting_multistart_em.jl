@@ -7,10 +7,10 @@ using NoLimits: _SavedFittingMethod, _flat_linear_indices, _resolve_component_se
                               kwargs_layout, save_path) -> Makie.Figure
 
 Plot the scores of all successful multistart runs from best to worst (waterfall plot).
-The score is the ranking score of [`Multistart`](@ref): the run's objective (negated for VI,
-whose objective is maximized) and, for SAEM, MCEM and VEM, the negated Laplace marginal
-log-likelihood at the run's estimate plus `penalty` and `extra_objective`, so lower is
-better for every method.
+The score is the ranking score of [`Multistart`](@ref): the negated marginal
+log-likelihood at the run's estimate, plus `penalty` and `extra_objective`, for Laplace,
+FOCEI, SAEM, MCEM and VEM, the negated ELBO for VI, and the objective for the other
+methods. Lower is better for every method.
 
 # Keyword Arguments
 - `style::PlotStyle = PlotStyle()`: visual style configuration.

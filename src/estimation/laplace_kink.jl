@@ -132,7 +132,7 @@ function _kink_active_set(
     length(ys) == length(dists) || return (Int8(-1), nothing)
     vobs = _focei_obs_weights_batch(dm, info)
     cand = Int[
-        j for j in eachindex(dists) if _is_nonsmooth_outcome(dists[j]) &&
+        j for j in eachindex(dists) if dists[j] isa Distributions.Laplace &&
             (vobs === nothing || !iszero(vobs[j]))
     ]
     isempty(cand) && return (Int8(1), nothing)

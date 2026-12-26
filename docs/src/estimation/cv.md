@@ -14,7 +14,7 @@ Two splitting strategies are available via the `kind` keyword:
 | `kind` | Description |
 |--------|-------------|
 | `:id` | Whole individuals are assigned to folds. Test individuals are entirely absent from training - the unseen-individual prediction strategy applies to all of them. |
-| `:observation` | Observations from each individual are distributed across folds using a floor/ceiling round-robin. Event rows (dosing, resets) are always included in both train and test, so the ODE can be integrated correctly on either subset. |
+| `:observation` | Observations from each individual are distributed across folds using a floor/ceiling round-robin. Event rows (dosing, resets) are always included in both train and test, so the ODE can be integrated correctly on either subset. Models with a differential equation, a dynamic covariate, hidden Markov or observed-state Markov outcomes, or missing cells in a constant covariate keep the held-out rows in the training data with their outcomes missing. An outcome column that is also read as a covariate cannot be masked: its rows are deleted, and a model that needs them (Markov outcome, dynamic covariate, a first observation before `t0`) stops with an error. |
 
 `:id`-wise CV measures generalization to new subjects; `:observation`-wise CV measures how well the model interpolates within a subject's time series given a subset of their observations.
 

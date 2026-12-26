@@ -145,7 +145,7 @@ function plot_vpc(
     n_simulations >= 1 || error("n_simulations must be >= 1.")
     serialization === nothing ||
         throw(ArgumentError("`serialization` is not supported by `plot_vpc`."))
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm)
     model = get_model(dm)
     x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
 
@@ -217,7 +217,8 @@ function plot_vpc(
 
         dist_rep = _representative_dist(
             dm, obs_name, x_axis_feature;
-            θ = get_params(res; scale = :untransformed), constants_re = constants_re_use
+            θ = get_params(res; scale = :untransformed), constants_re = constants_re_use,
+            ode = _fit_ode_options(res)
         )
         if marginal !== nothing
             dist_rep = _obs_marginals_or_throw(
@@ -239,7 +240,8 @@ function plot_vpc(
                 _eta_vec_from_levels(dm, _sample_random_effects_levels(dm, θ, constants_re_use, rng)) :
                 η_pooled
             sim_x, sim_vals = _simulate_obs(
-                dm, θ, η_vec, obs_name, rng, x_axis_feature, marginal
+                dm, θ, η_vec, obs_name, rng, x_axis_feature, marginal;
+                ode = _fit_ode_options(res)
             )
             append!(sim_x_all, reduce(vcat, sim_x))
             append!(sim_y_all, reduce(vcat, sim_vals))

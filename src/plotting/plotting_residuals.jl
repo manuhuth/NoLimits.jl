@@ -105,6 +105,7 @@ const _ResidualCell = Union{
     ismissing(v) && return missing
     if v isa AbstractArray
         all(ismissing, v) && return missing
+        all(x -> x isa Union{Missing, Number}, v) || return missing    # a set of state labels
         return _narrow_components(
             Union{Missing, Float64}[ismissing(x) ? missing : Float64(x) for x in vec(v)]
         )
@@ -169,7 +170,7 @@ function _pit_from_dist(
         if _pit_point_mass(dist, y)
             hi = clamp(Float64(cdf(dist, y)), 0.0, 1.0)
             if randomize_discrete && applicable(pdf, dist, y)
-                mass = Float64(pdf(dist, y))
+                mass = _pit_mass(dist, y)
                 lo = clamp(hi - mass, 0.0, 1.0)
                 lo > hi && ((lo, hi) = (hi, lo))
                 return lo == hi ? lo : lo + rand(rng) * (hi - lo)
@@ -193,7 +194,17 @@ end
 
 # Discrete outcomes, and censored ones at a censoring bound (where pdf is the bound's mass).
 _pit_point_mass(dist, y) = dist isa DiscreteDistribution ||
-    (dist isa Distributions.Censored && (y == minimum(dist) || y == maximum(dist)))
+    (dist isa Distributions.Censored && (y == dist.lower || y == dist.upper))   # the support can end elsewhere, without mass
+_pit_point_mass(dist::Distributions.AbstractMixtureModel, y) = dist isa DiscreteDistribution ||
+    any(c -> _pit_point_mass(c, y), Distributions.components(dist))
+
+# Probability of `y` itself. The pdf of a continuous mixture adds densities to the bound masses.
+_pit_mass(dist, y) = Float64(pdf(dist, y))
+_pit_mass(dist::Distributions.AbstractMixtureModel, y) = dist isa DiscreteDistribution ? Float64(pdf(dist, y)) :
+    sum(
+        p * (_pit_point_mass(c, y) ? _pit_mass(c, y) : 0.0)
+        for (p, c) in zip(Distributions.probs(dist), Distributions.components(dist))
+    )
 
 function _mv_fitted(dist, fitted_stat)
     v = try
@@ -318,6 +329,7 @@ function _compute_mv_residual_metrics(
     )
 end
 
+# `y_raw`: the cell as the likelihood reads it, for state labels, which need not be numbers.
 function _compute_residual_metrics(
         dist,
         y::_ResidualCell,
@@ -325,12 +337,13 @@ function _compute_residual_metrics(
         fitted_stat,
         randomize_discrete::Bool,
         cdf_fallback_mc::Int,
-        rng::AbstractRNG
+        rng::AbstractRNG,
+        y_raw = y
     )
     if dist isa CoarsedObservedStatesMarkovModel
         # A set-valued cell is one observation with no fitted value or ordering (#483).
         @info "get_residuals: fitted values and PIT/quantile/raw/Pearson residuals are undefined for set-valued (coarsed) observations; only logscore is reported." maxlog = 1
-        ls = (:logscore in residual_list) && y isa AbstractVector ? -Float64(logpdf(dist, y)) : missing
+        ls = (:logscore in residual_list) && !_obs_is_missing(y_raw) ? -Float64(logpdf(dist, y_raw)) : missing
         return (
             fitted = missing, pit = missing, res_quantile = missing,
             res_raw = missing, res_pearson = missing, logscore = ls,
@@ -406,8 +419,9 @@ function _compute_residual_metrics(
 
     logscore = missing
     if :logscore in req
-        if !ismissing(y) && applicable(logpdf, dist, y)
-            ls = -Float64(logpdf(dist, y))
+        ys = dist isa _ObservedStatesMarkovModel ? y_raw : y
+        if !ismissing(ys) && applicable(logpdf, dist, ys)
+            ls = -Float64(logpdf(dist, ys))
             # `Inf` is a real score for an impossible observation; only `NaN` means failure.
             isnan(ls) || (logscore = ls)
         end
@@ -458,25 +472,6 @@ function _residual_row(;
     )
 end
 
-function _ensure_obs_cache_nonmcmc(
-        res::FitResult,
-        dm::DataModel,
-        cache::Union{Nothing, PlotCache},
-        params::NamedTuple,
-        constants_re::NamedTuple,
-        ode_args::Tuple,
-        ode_kwargs::NamedTuple,
-        rng::AbstractRNG
-    )
-    if cache !== nothing && cache.obs_dists !== nothing
-        return cache
-    end
-    return build_plot_cache(
-        res; dm = dm, params = params, constants_re = constants_re,
-        cache_obs_dists = true, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-    )
-end
-
 """
     get_residuals(res::FitResult; dm, cache, observables, individuals_idx, obs_rows,
                   x_axis_feature, params, constants_re, cache_obs_dists, residuals,
@@ -493,7 +488,9 @@ Compute residuals for each observation and return a `DataFrame`.
 
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
-- `cache::Union{Nothing, PlotCache} = nothing`: pre-computed plot cache.
+- `cache::Union{Nothing, PlotCache} = nothing`: pre-computed plot cache. It fixes the data,
+  the parameters, the random effects and the ODE solutions: pass `dm`, `params`,
+  `constants_re`, `ode_args` and `ode_kwargs` to [`build_plot_cache`](@ref) instead.
 - `observables`: outcome name(s) to include, or `nothing` for all.
 - `individuals_idx`: individuals to include, or `nothing` for all.
 - `obs_rows`: specific observation row indices to include, or `nothing` for all.
@@ -557,7 +554,8 @@ For HMM / observed-states outcomes every column is an **emission-level** quantit
 forward-filtered mixture distribution, not a hidden-state summary: `fitted` is the mixture
 mean (for a Bernoulli emission, a probability near the mixture average, not a state
 probability), and `pit`/`res_*` are the usual mixture-distribution residuals, which for a
-discrete outcome sit on the CDF steps. Use [`plot_hidden_states`](@ref) or
+discrete outcome sit on the CDF steps. For observed states whose labels are not numbers only
+`logscore` is reported; `y`, `fitted` and the other residuals are `missing`. Use [`plot_hidden_states`](@ref) or
 `posterior_hidden_states` for state-level diagnostics.
 """
 function get_residuals(
@@ -586,11 +584,13 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     _is_posterior_draw_fit(res) || _check_cache_overrides(
-        "get_residuals", cache, params, constants_re, _cache_dm_conflict(res, dm)
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(dm, cache);
+        ode_args, ode_kwargs
     )
+    _warn_unused_cache("get_residuals", res, cache)
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
-    dm = _get_dm(res, dm)
+    dm = _cache_dm(res, dm, cache)
     # Residuals of a fit whose objective is not finite are meaningless and used to fail
     # with an unrelated internal error from a NaN parameter vector (#212).
     let obj = get_objective(res)
@@ -697,7 +697,7 @@ function get_residuals(
                     for d in 1:n_draws
                         met = _compute_residual_metrics(
                             dists_by_draw[d][j], yval, residual_list, fitted_stat,
-                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed)
+                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed), yvals[j]
                         )
                         fitted_vals[d] = met.fitted
                         pit_vals[d] = met.pit
@@ -752,19 +752,13 @@ function get_residuals(
             end
         end
     else
-        res_use = res
-        cache_use = cache_obs_dists ?
-            _ensure_obs_cache_nonmcmc(
-                res_use, dm, cache, params, constants_re_use, ode_args, ode_kwargs, rng
-            ) :
-            (
-                cache === nothing ?
-                build_plot_cache(
-                    res_use; dm = dm, params = params, constants_re = constants_re_use,
-                    cache_obs_dists = false, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-                ) :
-                cache
+        cache_use = cache
+        if cache_use === nothing
+            cache_use = build_plot_cache(
+                res; dm = dm, params = params, constants_re = constants_re_use,
+                cache_obs_dists = cache_obs_dists, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
             )
+        end
 
         for i in inds
             ind = get_individuals(dm)[i]
@@ -825,7 +819,7 @@ function get_residuals(
 
                     met = _compute_residual_metrics(
                         dist, yval, residual_list, fitted_stat,
-                        randomize_discrete, cdf_fallback_mc, rng
+                        randomize_discrete, cdf_fallback_mc, rng, yvals[j]
                     )
                     push!(
                         rows,
@@ -900,18 +894,14 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
-    _check_cache_overrides("get_residuals", cache, params, constants_re)
+    _check_cache_overrides(
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(dm, cache); ode_args, ode_kwargs
+    )
     cache_use = cache
     if cache_use === nothing
         cache_use = build_plot_cache(
             dm; params = params, constants_re = constants_re,
             cache_obs_dists = cache_obs_dists, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-        )
-    elseif cache_obs_dists && cache_use.obs_dists === nothing
-        # Rebuild obs distribution cache from DataModel inputs (starting parameters), not from a synthetic FitResult.
-        cache_use = build_plot_cache(
-            dm; params = params, constants_re = constants_re,
-            cache_obs_dists = true, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
         )
     end
 
@@ -928,7 +918,7 @@ function get_residuals(
         x_axis_feature = x_axis_feature,
         cache_obs_dists = cache_obs_dists, residuals = residuals,
         fitted_stat = fitted_stat, randomize_discrete = randomize_discrete,
-        cdf_fallback_mc = cdf_fallback_mc, ode_args = ode_args, ode_kwargs = ode_kwargs,
+        cdf_fallback_mc = cdf_fallback_mc,
         mcmc_draws = mcmc_draws, mcmc_warmup = mcmc_warmup, mcmc_quantiles = mcmc_quantiles,
         rng = rng, return_draw_level = return_draw_level
     )
@@ -1101,8 +1091,7 @@ function predict(
         ode_args, ode_kwargs
     )
     df = get_residuals(
-        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
-        ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
+        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat, kwargs...
     )
     return _prediction_frame(df.id, df.time, df.observable, df.y, df.fitted)
 end
@@ -1227,9 +1216,14 @@ end
 function _predict_posterior_population(
         res::FitResult, dm_new::DataModel;
         fitted_stat, constants_re::NamedTuple, marginal_draws::Int,
-        rng::AbstractRNG, ode_args::Tuple, ode_kwargs::NamedTuple, kwargs...
+        rng::AbstractRNG, ode_args::Tuple, ode_kwargs::NamedTuple,
+        mcmc_warmup::Union{Nothing, Int} = nothing, mcmc_draws = nothing, kwargs...
     )
-    θ_draws = _posterior_theta_draws(res, dm_new, marginal_draws, rng)
+    mcmc_draws === nothing ||
+        throw(ArgumentError("predict: the number of posterior draws is `marginal_draws`, not `mcmc_draws`."))
+    θ_draws = _posterior_theta_draws(
+        _with_posterior_warmup(res, mcmc_warmup), dm_new, marginal_draws, rng
+    )
     return _average_prediction_frames(
         get_residuals(
                 dm_new; params = NamedTuple(θ_d), residuals = [:raw],
@@ -1319,8 +1313,7 @@ function _predict_marginal(
                     ode_args, ode_kwargs
                 )
                 get_residuals(
-                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
-                    ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
+                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat, kwargs...
                 )
             end for s in 1:marginal_draws
     )

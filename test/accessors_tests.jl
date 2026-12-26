@@ -5,6 +5,7 @@ using MCMCChains
 using DataFrames
 using ComponentArrays
 using Turing
+using LinearAlgebra: I
 using Random
 using Statistics
 
@@ -73,6 +74,23 @@ end
         @test mean(z2) < 2
         @test draw1(1).η_1 != draw1(1; warm_start = false).η_1
     end
+
+    # One chain per batch after its burn-in gives the exact normal posterior, also with the
+    # Turing sampler of the fit, whose first state is its start, and from a prior draw.
+    for (res, kw) in (
+            (fx_mcem(), (;)), (fx_saem(), (; warm_start = false)),
+            (fx_saem(), (; warm_start = false, sampler = AdaptiveNoLimitsMH())),
+        )
+        df, θ = fx_re_df(), NL.get_params(res; scale = :untransformed)
+        psd = 1 / sqrt(1 / θ.ω^2 + 3 / θ.σ^2)
+        s = NL.sample_random_effects(res; n_samples = 3000, rng = Random.Xoshiro(2), kw...).η
+        for id in unique(df.ID)
+            x = s.η_1[s.ID .== id]
+            @test mean(x) ≈ psd^2 * sum(df.y[df.ID .== id] .- θ.a) / θ.σ^2 atol = 0.3 * psd
+            @test std(x) ≈ psd rtol = 0.2
+        end
+    end
+    @test nrow(NL.sample_random_effects(fx_saem(); sampler = NUTS(0.65), n_samples = 2, n_adapt = 10).η) == 12
 
     # get_random_effect_distribution rebuilds the fitted population distribution p(b | θ̂).
     d_re = NL.get_random_effect_distribution(fx_laplace(), :η)
@@ -385,4 +403,43 @@ end
     )
     @test NL.get_loglikelihood(mgc; constants_re = cre2) ≈
         NL.get_loglikelihood(rr; constants_re = cre2) atol = 1.0e-6
+
+    # Reference: modes from the normal equations (η_id of person 1 held at `c`), log-density of
+    # the data and joint one at these modes.
+    function mg_exact(df, θ, c)
+        ids, sites = unique(df.ID), unique(df.SITE)
+        Z = Float64.(hcat((df.ID .== i for i in ids)..., (df.SITE .== s for s in sites)...))
+        free = [ids .!= 1; trues(length(sites))]
+        b = c .* .!free
+        b[free] = (Z[:, free]' * Z[:, free] / θ.σ^2 + I) \ (Z[:, free]' * (df.y .- θ.a .- Z * b) / θ.σ^2)
+        ll = sum(logpdf.(Normal.(θ.a .+ Z * b, θ.σ), df.y))
+        marginal = logpdf(MvNormal(fill(θ.a, nrow(df)), θ.σ^2 * I + Z * Z'), df.y)
+        return (; id = b[eachindex(ids)], site = b[(end - length(sites) + 1):end], ll, joint = ll + sum(logpdf.(Normal(), b)), marginal)
+    end
+    θc = NL.get_params(mgc; scale = :untransformed)
+    ec = mg_exact(fx_mg_df(), θc, 2.0)
+    # the joint density takes the modes given the constants, not those of the fit
+    @test NL.complete_data_loglikelihood(mgc; constants_re = cre2) ≈ ec.joint atol = 1.0e-6
+    per = NL.complete_data_loglikelihood_per_individual(mgc; constants_re = cre2)
+    @test sum(per.complete_data_loglikelihood) ≈ ec.joint atol = 1.0e-6
+    # the result of reestimate_ebes keeps its constants; stored modes of the other batches,
+    # which belong to the constants of the fit, are not mixed in
+    for r in (rr, NL.reestimate_ebes(mgc; constants_re = cre2, individuals = [3]))
+        @test NL.get_random_effects(r).η_id[!, :η_id_1] ≈ ec.id atol = 1.0e-5
+        @test NL.get_random_effects(r).η_site[!, :η_site_1] ≈ ec.site atol = 1.0e-5
+        @test NL.get_loglikelihood(r) ≈ ec.ll atol = 1.0e-5
+    end
+
+    # Data without the level that the fit holds fixed: the constant is left out.
+    dfn = fx_mg_df()[fx_mg_df().ID .!= 1, :]
+    dn = DataModel(fx_mg_model(), dfn; primary_id = :ID, time_col = :t)
+    en = mg_exact(dfn, θc, 0.0)
+    for r in (mgc, NL.reestimate_ebes(dn, mgc))
+        @test NL.get_random_effects(dn, r).η_site[!, :η_site_1] ≈ en.site atol = 1.0e-5
+    end
+    @test NL.get_loglikelihood(dn, mgc) ≈ en.ll atol = 1.0e-5
+    @test NL.complete_data_loglikelihood(dn, mgc) ≈ en.joint atol = 1.0e-6
+    @test NL.get_marginal_likelihood(dn, mgc) ≈ en.marginal atol = 1.0e-6
+    @test nrow(NL.sample_random_effects(dn, mgc; n_samples = 2).η_id) == 6
+    @test haskey(NL.compute_shrinkage(mgc; dm = dn), :η_id)
 end

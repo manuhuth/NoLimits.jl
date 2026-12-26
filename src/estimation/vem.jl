@@ -154,7 +154,9 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   variational bias of the Gaussian family (binary toenail data: VEM ω = 3.52, MLE 4.00)
   and is consistent as the number of nodes grows. `:auto` refines when the model has at most
   50 free fixed-effect coordinates and at most 3 random effects per batch (each refinement
-  iteration costs one forward-mode pass over the fixed effects; network models skip it).
+  iteration costs one forward-mode pass over the fixed effects; network models skip it). A model
+  with a kink in a random-effect density (`Distributions.Laplace`) is not refined, with a warning:
+  the rule does not hold there. [`GHQuadrature`](@ref) splits its rule at the kink.
   The refinement uses the same `optimizer`, `optim_kwargs` and bounds as the joint fit,
   followed by a damped Newton finish (at most 50 fixed-effect coordinates; Hessian by
   forward differences of the gradient) within the remaining `maxiters`, whose
@@ -1769,6 +1771,13 @@ function _fit_model(
         method.refine === :auto && mb === nothing && p <= 50 &&
             maximum(nb[keep]; init = 0) <= 3
     )
+    # The rule of the refinement is centered at the mode and overstates the integral without
+    # limit where the mode is at a kink of the random-effect density and its scale goes to 0.
+    if do_refine && _re_kink_possible(dm) &&
+            any(bi -> !isempty(_re_batch_kinks(dm, batch_infos[bi], θu0, caches[1])), keep)
+        do_refine = false
+        @warn "VEM: the density of a random effect has a kink (`Distributions.Laplace`), at which the quadrature rule of the refinement does not hold. The fit is not refined and keeps the error of the variational approximation; GHQuadrature splits its rule at the kink and is more accurate for such a model."
+    end
     t0 = time()
     mb_ref[] = mb
     jkw = _minibatch_solve_kwargs(method.optim_kwargs, opt_use, mb, Returns(nothing))
@@ -2342,12 +2351,17 @@ Columns:
   in [`sample_random_effects`](@ref));
 - `coordinates`: one `(re, level, component)` named tuple per entry of `mean`: the random
   effect, its grouping level and the component index (`1` for a scalar random effect).
+
+`dm` must hold the data of the fit.
 """
 function get_variational_distributions(dm::DataModel, res::FitResult)
     notes = get_notes(res)
     (notes isa NamedTuple && haskey(notes, :variational_params)) ||
         error("get_variational_distributions requires a VEM fit result.")
-    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, NamedTuple(), dm))
+    constants_re = _res_constants_re(res, NamedTuple(), dm)
+    _has_fitted_q(dm, res, constants_re) ||
+        error("get_variational_distributions: the variational distributions were fitted to other data or constants_re than those of this DataModel and result (for example of reestimate_ebes); pass the DataModel and the result of the fit.")
+    _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     keep = notes.variational_batches
     qs = notes.variational_params
     (

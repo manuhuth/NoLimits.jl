@@ -67,6 +67,19 @@ end
     @test cov.interpolations[:ak] == AkimaInterpolation
 end
 
+@testset "SmoothedConstantInterpolation smooths at repeated rows" begin
+    smoothed(y, t) = NoLimits._dyn_interpolant(SmoothedConstantInterpolation, y, t)
+    # a dose row and an observation row at t = 1 and at t = 3
+    z = smoothed([1.0, 3.0, 3.0, 7.0, 7.0, 2.0], [0.0, 1.0, 1.0, 3.0, 3.0, 4.0])
+    @test z.([1.0, 3.0]) ≈ [(1.0 + 3.0) / 2, (3.0 + 7.0) / 2]    # halfway between the values
+    @test z.(0.0:0.1:4.0) == SmoothedConstantInterpolation([1.0, 3.0, 7.0, 2.0], [0.0, 1.0, 3.0, 4.0]).(0.0:0.1:4.0)
+    # two values at one time are a jump
+    jump = smoothed([1.0, 1.0, 5.0, 5.0], [0.0, 2.0, 2.0, 4.0])
+    @test jump.([1.9, 2.1]) == [1.0, 5.0]
+    # all rows at one time
+    @test smoothed([2.0, 2.0], [1.0, 1.0])(1.0) == 2.0
+end
+
 @testset "Covariates interpolation types (invalid)" begin
     @test_throws ErrorException DynamicCovariate(:a, interpolation = BSplineInterpolation)
     @test_throws ErrorException DynamicCovariate(:a, interpolation = BSplineApprox)

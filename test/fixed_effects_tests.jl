@@ -516,6 +516,32 @@ end
     @test isapprox(logprior(priors, θ), expected; rtol = 1.0e-8, atol = 1.0e-10)
     # prior names resolve at compile time (runtime Symbols inferred `Any`)
     @test isconcretetype(only(Base.return_types(logprior, Base.typesof(priors, θ))))
+
+    # A value on an edge of the support keeps its density and derivatives: `a` and `v` come back
+    # just outside it (exp(log(10.0)) > 10.0), the Dual of `b` compares as outside
+    prior_a, prior_b = truncated(Normal(5.0, 5.0), 0.1, 10.0), truncated(Normal(), -2.0, 2.0)
+    fe_e = @fixedEffects begin
+        a = RealNumber(10.0, scale = :log, prior = prior_a)
+        b = RealNumber(2.0, prior = prior_b)
+        v = RealVector([3.0, 0.5], scale = [:log, :log], lower = [1.0, 0.1], upper = [3.0, 2.1])
+    end
+    lp_t(t) = logprior(fe_e, get_inverse_transform(fe_e)(t))
+    θt = get_θ0_transformed(fe_e)
+    @test lp_t(θt) ≈ logpdf(prior_a, 10.0) + logpdf(prior_b, 2.0) - 2 * log(2.0)
+    @test collect(ForwardDiff.gradient(lp_t, θt)) ≈ [10.0 * (5.0 - 10.0) / 25, -2.0, 0.0, 0.0]
+    @test Matrix(ForwardDiff.hessian(lp_t, θt)) ≈ Diagonal([10.0 * (5.0 - 20.0) / 25, -1.0, 0.0, 0.0])
+    @test logprior(fe_e, ComponentArray(a = 10.1, b = 0.0, v = [3.0, 0.5])) == -Inf
+    @test logprior(fe_e, ComponentArray(a = 10.0, b = 0.0, v = [3.1, 0.5])) == -Inf
+    # no density at the edge, no density next to it
+    @test NoLimits._logprior_eval(Beta(2.0, 2.0), nextfloat(1.0)) == -Inf
+    p32 = truncated(Normal(5.0f0, 5.0f0), 0.1f0, 10.0f0)
+    @test NoLimits._logprior_eval(p32, nextfloat(10.0f0)) === logpdf(p32, prevfloat(10.0f0))
+    @test ForwardDiff.derivative(x -> NoLimits._logprior_eval(p32, x), 10.0f0) ≈ -0.2f0
+    # a finite density on the edge with a NaN derivative
+    for (pr, e, d) in ((Gamma(1.0, 2.0), 0.0, -0.5), (Chisq(2.0), 0.0, -0.5), (Beta(1.0, 3.0), 0.0, -2.0), (Beta(3.0, 1.0), 1.0, 2.0)), s in (1, -1)
+        @test ForwardDiff.derivative(x -> NoLimits._logprior_eval(pr, e + s * x), 0.0) ≈ s * d
+        @test ForwardDiff.gradient(x -> NoLimits._logprior_eval(product_distribution([pr, Normal()]), x), [e, 1.0]) ≈ [d, -1.0]
+    end
 end
 
 @testset "_param_spec for :logit RealNumber" begin

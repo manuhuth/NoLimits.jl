@@ -492,14 +492,14 @@ function _normalize_lie_structure(blocks, fix_eigenvalues, n::Int, name::Symbol)
     return blk, sort(unique(fixed))
 end
 
-# When `blocks` groups dimensions, the initial matrix must be block-diagonal so that its
-# recovered cross-block rotation coefficients are zero.
-function _validate_block_diagonal(v::AbstractMatrix, blk::Vector{Int}, name::Symbol)
+# When `blocks` groups dimensions, the initial matrix (or a constant) must be block-diagonal so
+# that its recovered cross-block rotation coefficients are zero.
+function _validate_block_diagonal(v::AbstractMatrix, blk::Vector{Int}, label::AbstractString)
     n = size(v, 1)
     scale = maximum(abs, v) + one(eltype(v))
     for i in 1:n, j in 1:n
         if blk[i] != blk[j] && abs(v[i, j]) > sqrt(eps(Float64)) * scale
-            error("RealLiePSDMatrix($(name)): `value` must be block-diagonal for the given `blocks`; entry ($(i),$(j)) couples different blocks but is $(v[i, j]).")
+            error("$(label) must be block-diagonal for the given `blocks`; entry ($(i),$(j)) couples different blocks but is $(v[i, j]).")
         end
     end
     return nothing
@@ -520,7 +520,7 @@ function RealLiePSDMatrix(
     v = _validated_psd_value(T.(value), name)
     lo, up = _normalize_eig_bounds(eigenvalue_lower, eigenvalue_upper, size(v, 1), name)
     blk, fixed = _normalize_lie_structure(blocks, fix_eigenvalues, size(v, 1), name)
-    blocks !== nothing && _validate_block_diagonal(v, blk, name)
+    blocks !== nothing && _validate_block_diagonal(v, blk, "RealLiePSDMatrix($(name)): `value`")
     return RealLiePSDMatrix{T, typeof(v)}(
         name, v, scale, prior, calculate_se, lo, up, blk, fixed
     )
@@ -963,7 +963,8 @@ maps the simplex to `k-1` unconstrained reals.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreak`: reparameterization. Must be in `PROBABILITY_SCALES`.
 - `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
-  distributions matching the length of the probability vector.
+  distributions matching the length of the probability vector. A prior that is not defined on the
+  simplex, such as a vector of `Beta` distributions, is restricted to it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.
@@ -1021,7 +1022,8 @@ stick-breaking transform, yielding `n*(n-1)` unconstrained reals.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreakrows`: reparameterization. Must be in `TRANSITION_SCALES`.
-- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size, restricted to transition
+  matrices, or `Priorless()`. [`MCMC`](@ref) needs `sampler = :bayesvem` for it, and [`VI`](@ref) rejects it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.
@@ -1090,7 +1092,8 @@ and is not an independent free parameter.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :lograterows`: reparameterization. Must be in `RATE_MATRIX_SCALES`.
-- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size, restricted to transition
+  matrices, or `Priorless()`. [`MCMC`](@ref) needs `sampler = :bayesvem` for it, and [`VI`](@ref) rejects it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.

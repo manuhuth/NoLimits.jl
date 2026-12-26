@@ -252,6 +252,25 @@ end
         @test ll(2.0) ≈ exact(2.0) atol = 1.0e-4
         @test ForwardDiff.derivative(ll, 2.0) ≈ ForwardDiff.derivative(exact, 2.0) atol = 1.0e-4
     end
+
+    # A slope in small units with a diagonal covariance, beside an effect with a bounded support:
+    # 1e-12 was added to its variance.
+    mv = @Model model begin
+        @randomEffects begin
+            b = RandomEffect(MvNormal([μ], Diagonal([ω^2])); column = :ID)
+            u = RandomEffect(Gamma(2.0, 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(b[1] * t + u, 0.5)
+        end
+    end
+    dmv = DataModel(mv, DataFrame(ID = df.ID, t = 1.0e6 .* ts, y = y .+ 0.8); primary_id = :ID, time_col = :t)
+    lv(ω) = NoLimits.ghq_marginal(dmv, ComponentArray([2.0e-6, ω], ax); level = 7)
+    exv(ω) = log(0.01 * sum(pdf(Gamma(2.0, 0.5), u) * pdf(MvNormal(2.0 .* ts .+ u, 0.25I + (1.0e6 * ω)^2 .* ts .* ts'), y .+ 0.8) for u in 0.005:0.01:20))
+    @test lv(3.0e-7) ≈ exv(3.0e-7) atol = 1.0e-3
+    @test 1.0e-6 * ForwardDiff.derivative(lv, 3.0e-7) ≈ 1.0e-6 * ForwardDiff.derivative(exv, 3.0e-7) atol = 1.0e-3
+    @test NoLimits._lower_chol_from_cov(MvNormal(Diagonal([1.0e-14, 4.0])).Σ) ≈ Diagonal([1.0e-7, 2.0]) rtol = 1.0e-12
+    @test isfinite(ForwardDiff.derivative(s -> NoLimits._lower_chol_from_cov(Diagonal([s^2, 1.0]))[1, 1], 0.0))
 end
 
 # Eight random effects per individual: the level-2 Smolyak rule puts weight -7 on the

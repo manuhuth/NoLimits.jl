@@ -87,6 +87,15 @@ end
         @test isapprox(got, data_ll + prior_ll; rtol = 1.0e-10)
     end
 
+    @testset "loglikelihood with one NamedTuple per individual and vector random effects" begin
+        dfv, θv = fx_mg_df(), get_θ0_untransformed(fx_mvn_dm())
+        ηs = [(; η_id = [0.1i, -0.2], η_site = [0.3, -0.1i]) for i in 1:4]
+        ref = sum(logpdf(Normal(θv.a + ηs[i].η_id[1] + ηs[i].η_site[2], θv.σ), y) for (i, y) in zip(dfv.ID, dfv.y))
+        for ser in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
+            @test loglikelihood(fx_mvn_dm(), θv, ηs; serialization = ser) ≈ ref rtol = 1.0e-12
+        end
+    end
+
     @testset "ForwardDiff gradient in θ" begin
         f = t -> complete_data_loglikelihood(
             dm, ComponentArray(t, getaxes(θ));

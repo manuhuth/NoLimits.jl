@@ -156,7 +156,8 @@ mutable struct Individual{S, C, CB, TS, RG, SA}
     tspan::TS
     re_groups::RG
     saveat::SA
-    # Dynamic-covariate knot times inside `tspan`; empty unless the DE reads one (#309).
+    # Dynamic-covariate knot times inside `tspan` if the DE reads one (#309), and the numbers that
+    # its equations compare with `t`.
     tstops::Vector{Float64}
     # Change times of the stepwise covariates in the DE: the closed form reads its matrix there again.
     knots::Vector{Float64}
@@ -824,6 +825,8 @@ end
 @light function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
     isempty(config.obs_cols) && return nothing
     _has_observed_markov_outcomes(model) || return nothing
+    # the probe has no ODE solution; the likelihood reports a wrong encoding
+    model.de.de === nothing || return nothing
     obs_probe = _probe_first_observation_distributions(
         model,
         df;
@@ -1631,7 +1634,13 @@ function _dyn_nodes(y, t)
 end
 
 # Spline/polynomial interpolants need distinct nodes; constant and linear ones keep all rows.
+# SmoothedConstantInterpolation smooths over at most half the distance to the next row, so a
+# repeated row would switch it off there: rows that repeat time and value are left out.
 function _dyn_interpolant(itp, y, t)
+    if itp === SmoothedConstantInterpolation
+        keep = [i for i in 1:length(t) if i == 1 || t[i] != t[i - 1] || !_same_cov_value(y[i], y[i - 1])]
+        return length(keep) > 1 ? itp(y[keep], t[keep]) : itp(y, t)
+    end
     itp in _DUP_TIME_UNSAFE_INTERPOLATIONS || return itp(y, t)
     yu, tu, _ = _dyn_nodes(y, t)
     return itp(yu, tu)
@@ -2383,7 +2392,7 @@ end
 function _build_individual(model, df, config, q, id, rows, bad_ids, bad_tmin, truncated_infusions)
     @nospecialize
     (; time_col, evid_col, obs_cols, t0) = config
-    (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, fdyn_q) = q
+    (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, de_times, fdyn_q) = q
     tvals = _get_col(df, time_col)[rows]
     _validate_dynamic_covariates(cov, df, rows, tvals, id)
     if evid_col === nothing
@@ -2457,6 +2466,8 @@ function _build_individual(model, df, config, q, id, rows, bad_ids, bad_tmin, tr
     # right-hand side; the adaptive controller only respects it if told (#309).
     tstops = isempty(de_dyn) ? Float64[] :
         Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
+    # not cut at the span: plots and simulations can be longer
+    isempty(de_times) || (tstops = sort!(unique!(vcat(tstops, de_times))))
     knots = _dyn_knots(cov, df, rows, tvals, de_dyn)
     re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
     cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
@@ -2640,7 +2651,9 @@ DataModel(model, df; kwargs...)
     bad_ids = Any[]
     bad_tmin = Dict{Any, Tuple{Float64, Float64, Symbol}}()
     truncated_infusions = Tuple{Any, Any, Any}[]
-    q = (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, fdyn_q)
+    de_times = Float64[]
+    model.de.de === nothing || foreach(ln -> _de_literal_times!(de_times, ln), get_de_lines(model.de.de))
+    q = (; cov, include_t, masked_obs, scored_outcomes, time_offsets, off_min, off_max, tqueries, de_dyn, de_times, fdyn_q)
     for (i, rows) in enumerate(groups)
         individuals[i], obs_groups[i] =
             _build_individual(model, df, config, q, keys_sorted[i], rows, bad_ids, bad_tmin, truncated_infusions)

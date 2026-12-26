@@ -9,6 +9,7 @@ using Random
 using Statistics
 using ForwardDiff
 using FiniteDifferences
+using ComponentArrays: ComponentArray, getaxes
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
 @testset "Copulas.jl interop" begin
@@ -49,6 +50,9 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         )
         @test NoLimits._re_marginals(d) === d.m
         @test NoLimits._re_mean(d) ≈ [0.2, -0.3]
+        # LHS starts of a Multistart keep the dependence (Kendall's tau is 0.6)
+        x = NoLimits._sample_param(:v, [0.0, 0.0], d, 400, :lhs, Xoshiro(1))
+        @test cor(first.(x), last.(x)) > 0.6
     end
 
     @testset "GHQ marginal loglik matches MC integration" begin
@@ -86,6 +90,37 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         re = NoLimits.get_random_effects(dm_cop, res).D
         @test nrow(re) == n
         @test all(isfinite, Matrix(re[:, [:D_1, :D_2]]))
+        @test isfinite(NoLimits.get_loglikelihood(dm_cop, res))
+    end
+
+    # `SaemixMH` took its first step sizes from `cov`, which a copula does not have, and from the
+    # `var` of the margins, which `LogitNormal` does not have.
+    @testset "SaemixMH: posterior of one person, SAEM fit" begin
+        fx_logit = @Model fx_cop begin
+            @randomEffects begin
+                D = RandomEffect(
+                    Copulas.SklarDist(
+                        Copulas.ClaytonCopula(2, 3.0),
+                        (Normal(mu1, 0.9), LogitNormal(mu2, 0.6))
+                    ); column = :ID
+                )
+            end
+        end
+        dm_logit = DataModel(fx_logit, df_re; primary_id = :ID, time_col = :t)
+        for (dm, margin) in ((dm_cop, Normal(-0.3, 0.6)), (dm_logit, LogitNormal(-0.3, 0.6)))
+            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+            _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+            s, _, _ = NoLimits._mcem_sample_batch(
+                dm, infos[1], θ0, cc, NoLimits.build_ll_cache(dm), NoLimits.SaemixMH(),
+                (n_samples = 10_000,), Xoshiro(1), [:D], true, nothing
+            )
+            # prior draws, weighted with the likelihood of this person
+            X = rand(Xoshiro(2), Copulas.SklarDist(Copulas.ClaytonCopula(2, 3.0), (Normal(0.2, 0.9), margin)), 100_000)
+            y = df_re.y[df_re.ID .== only(NoLimits.get_inds(infos[1]))]
+            w = [exp(sum(logpdf.(Normal(x[1] + 0.5 * x[2], 0.7), y))) for x in eachcol(X)]
+            @test vec(mean(s; dims = 2)) ≈ X * w ./ sum(w) atol = 0.05
+        end
+        res = fit_model(dm_cop, NoLimits.SAEM(; maxiters = 3, progress = false, louis = false); rng = Xoshiro(3))
         @test isfinite(NoLimits.get_loglikelihood(dm_cop, res))
     end
 
@@ -206,6 +241,91 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
             rng = Xoshiro(5)
         )
         @test cvres !== nothing
+    end
+    @testset "Gamma, Beta, t and truncated marginals have derivatives" begin
+        # The copula needs the marginal cdf, which Distributions has only for plain numbers in these families.
+        frank(u, v) = log(-3 * expm1(-3) * exp(-3 * (u + v)) / (expm1(-3) + expm1(-3 * u) * expm1(-3 * v))^2)
+        joint(ms, x) = sum(logpdf.(ms, x)) + frank(cdf.(ms, x)...)
+        fdm = FiniteDifferences.central_fdm(5, 1)
+        for (mk, v) in (
+                (p -> (Gamma(p[1], p[2]), Normal(0.2, 0.8)), [2.5, 0.4, 0.9, 0.5]),
+                (p -> (Beta(p[1], 3.0), TDist(p[2])), [2.0, 4.0, 0.3, -0.7]),
+                (p -> (1.0 + p[2] * Gamma(p[1], 0.4), -0.5 * Beta(2.0, p[1])), [2.5, 1.5, 2.4, -0.2]),
+                # a bound at Inf made the partials NaN
+                (p -> (truncated(Normal(p[1], p[2]), 0.0, Inf), Normal(0.2, 0.8)), [0.9, 0.6, 0.7, 0.1]),
+            )
+            f = w -> NoLimits._logpdf_ad(Copulas.SklarDist(Copulas.FrankCopula(2, 3.0), mk(w)), w[3:4])
+            g = w -> joint(mk(w), w[3:4])
+            @test f(v) ≈ g(v) rtol = 1.0e-10
+            @test ForwardDiff.gradient(f, v) ≈ FiniteDifferences.grad(fdm, g, v)[1] rtol = 1.0e-7
+            @test ForwardDiff.hessian(f, v) ≈ FiniteDifferences.jacobian(fdm, w -> ForwardDiff.gradient(f, w), v)[1] rtol = 1.0e-7
+        end
+        # The transport Q(Φ(z)) of the quadrature: dQ/dz = φ(z) / f(Q), the shape by differences.
+        for (mk, a) in ((a -> Gamma(a, 0.4), 2.5), (a -> Beta(a, 3.0), 2.0), (TDist, 4.0), (a -> 1.0 + (-0.5) * Gamma(a, 0.4), 2.5)), z in (-1.3, 0.7)
+            q = v -> NoLimits._marginal_transport(mk(v[1]), v[2])
+            x = quantile(mk(a), cdf(Normal(), z))
+            @test q([a, z]) ≈ x rtol = 1.0e-12
+            dq = ForwardDiff.gradient(q, [a, z])
+            @test dq[2] ≈ pdf(Normal(), z) / pdf(mk(a), x) rtol = 1.0e-10
+            @test dq[1] ≈ fdm(b -> quantile(mk(b), cdf(Normal(), z)), a) rtol = 1.0e-7
+            @test ForwardDiff.hessian(q, [a, z]) ≈ FiniteDifferences.jacobian(fdm, w -> ForwardDiff.gradient(q, w), [a, z])[1] rtol = 1.0e-7
+        end
+
+        fx_gam = @Model begin
+            @fixedEffects begin
+                a = RealNumber(3.0, scale = :log, prior = LogNormal(1.0, 0.5))
+                s = RealNumber(0.4, scale = :log, prior = LogNormal(-1.0, 0.5))
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @randomEffects begin
+                D = RandomEffect(
+                    Copulas.SklarDist(Copulas.FrankCopula(2, 3.0), (Normal(0.0, 0.8), Gamma(a, 0.3))); column = :ID
+                )
+            end
+            @formulas begin
+                y ~ Normal(D[1] + D[2] * t, s)
+            end
+        end
+        dm_gam = DataModel(fx_gam, df_re; primary_id = :ID, time_col = :t)
+        θg = NoLimits.get_params(dm_gam; scale = :untransformed)
+        ms = (Normal(0.0, 0.8), Gamma(θg.a, 0.3))
+        x1, x2 = -4:0.04:4, 0.01:0.02:6
+        prior = [exp(joint(ms, (u, v))) for u in x1, v in x2]
+        exact = sum(1:n) do i
+            di = df_re[df_re.ID .== i, :]
+            log(0.04 * 0.02 * sum(prior[j, k] * exp(sum(logpdf.(Normal.(x1[j] .+ x2[k] .* di.t, θg.s), di.y))) for j in eachindex(x1), k in eachindex(x2)))
+        end
+        @test NoLimits.ghq_marginal(dm_gam, θg; level = 15) ≈ exact atol = 1.0e-3
+        # Both marginals on the whole line, one with an estimated location and scale.
+        fx_t = @Model fx_gam begin
+            @fixedEffects begin
+                a = nothing
+                m = RealNumber(0.3)
+                b = RealNumber(0.5, scale = :log)
+            end
+            @randomEffects begin
+                D = RandomEffect(
+                    Copulas.SklarDist(Copulas.FrankCopula(2, 3.0), (Normal(0.0, 0.8), m + b * TDist(4.0))); column = :ID
+                )
+            end
+        end
+        dm_t = DataModel(fx_t, df_re; primary_id = :ID, time_col = :t)
+        for (dm, method, marginal) in (
+                (dm_gam, NoLimits.GHQuadrature(; level = 5), (dm, θ) -> NoLimits.ghq_marginal(dm, θ; level = 5)),
+                (dm_gam, NoLimits.Laplace(), NoLimits.laplace_marginal),
+                (dm_t, NoLimits.GHQuadrature(; level = 3), (dm, θ) -> NoLimits.ghq_marginal(dm, θ; level = 3)),
+            )
+            θ = NoLimits.get_params(dm; scale = :untransformed)
+            v, gr = NoLimits.objective_and_gradient(method, dm, θ)
+            @test v ≈ marginal(dm, θ) rtol = 1.0e-8
+            @test collect(gr) ≈ FiniteDifferences.grad(fdm, x -> marginal(dm, ComponentArray(x, getaxes(θ))), collect(θ))[1] rtol = 1.0e-4
+        end
+        res_g = fit_model(
+            dm_gam, NoLimits.MCMC(; turing_kwargs = (n_samples = 5, n_adapt = 4, progress = false)); rng = Xoshiro(3)
+        )
+        @test size(NoLimits.get_chain(res_g), 1) == 5
     end
     @testset "SklarDist outcome with discrete marginals (#484)" begin
         lp = NoLimits._fast_logpdf
@@ -391,6 +511,21 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         end
         ff = v -> lp(Copulas.SklarDist(Copulas.FGMCopula(2, v[1]), (Poisson(v[2]), P2)), [12, 12])
         @test ForwardDiff.gradient(ff, [0.5, 2.0]) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), ff, [0.5, 2.0])[1] rtol = 1.0e-8
+        # Margins off the whole numbers: a cell starts just below y, not at y - 1.
+        half = collect(0:0.5:3)
+        hm = (DiscreteNonParametric(half, [0.1, 0.2, 0.15, 0.25, 0.1, 0.15, 0.05]), DiscreteNonParametric(half, [0.3, 0.1, 0.2, 0.1, 0.1, 0.1, 0.1]))
+        cum(m, k) = sum(pdf.(m, half[1:k]); init = 0.0)
+        frank_cdf(u, v, θ) = -log1p(expm1(-θ * u) * expm1(-θ * v) / expm1(-θ)) / θ
+        frank_cell(i, j, θ) = sum((-1)^(a + b) * frank_cdf(cum(hm[1], i - a), cum(hm[2], j - b), θ) for a in 0:1, b in 0:1)
+        fh = θ -> Copulas.SklarDist(Copulas.FrankCopula(2, θ), hm)
+        @test all(isapprox(exp(lp(fh(5.0), [half[i], half[j]])), frank_cell(i, j, 5.0); rtol = 1.0e-10) for i in 1:7, j in 1:7)
+        @test ForwardDiff.derivative(θ -> lp(fh(θ), [0.5, 2.0]), 5.0) ≈
+            FiniteDifferences.central_fdm(5, 1)(θ -> log(frank_cell(2, 5, θ)), 5.0) rtol = 1.0e-8
+        @test lp(fh(5.0), [0.25, 1.0]) == -Inf
+        @test_throws r"whole numbers" lp(Copulas.SklarDist(Copulas.FrankCopula(2, 5.0), (0.5 * Poisson(2.0), Poisson(3.0))), [1.0, 2.0])
+        # a truncation bound between two counts
+        tr(lo, hi) = Copulas.SklarDist(Copulas.FrankCopula(2, 5.0), (truncated(Poisson(3.0), lo, hi), Poisson(2.0)))
+        @test all(isapprox(lp(tr(0.5, 6.5), y), lp(tr(1, 6), y); rtol = 1.0e-12) for y in ([1, 0], [3, 2], [6, 12]))
         # Classes without an accurate small-cell evaluator are rejected.
         for C in (Copulas.GumbelCopula(3, 2.0), Copulas.FrankCopula(3, 5.0), Copulas.PlackettCopula(5.0), Copulas.ClaytonCopula(3, -0.2))
             @test_throws ArgumentError lp(Copulas.SklarDist(C, ntuple(_ -> P2, length(C))), fill(1, length(C)))

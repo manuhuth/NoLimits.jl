@@ -547,6 +547,289 @@
 
 ### Bug fixes
 
+- Found in a review of the code that #755 did not change:
+  - Sums and comprehensions over two or more indices (`for i in a, j in b`) in model blocks used
+    only paired indices, so likelihoods and fits of such models were silently wrong and earlier
+    results of affected models should be recomputed; tuple targets and nested `for` clauses there no
+    longer crash.
+  - A `begin ... end` block in `@formulas` that depends on the row and assigns a name (e.g. `k = k *
+    w` or `k += t`) could be evaluated with the original value, inside the block and in calls beside
+    it such as `exp(k)`, giving silently wrong likelihoods.
+  - In `@formulas` and `@randomEffects`, a `begin ... end` block that assigned the name of a
+    parameter, covariate or other line (e.g. `cl = begin k = k * w; 2k end`) changed that name in
+    some of the other lines, which could give silently wrong likelihoods and gradients; this is now
+    an error that suggests `let k = ...`.
+  - `@initialDE` missed such names when they were changed with `+=`, `.=` or `v[i] = ...`, so other
+    initial values could be silently wrong; this is now the same error.
+  - A model-function call (neural network, soft tree or spline) in a `begin ... end` block of a
+    random-effect distribution that changes one of its inputs (e.g. `begin Age = Age / 70; NN([Age,
+    1.0], z)[1] end`) used the original covariate in `Laplace`, `FOCEI`, `SAEM` and `MCEM`, giving
+    silently wrong likelihoods, gradients and fits.
+  - Models with `exp.(v) .* t`, `v[end - 1] * t`, a `do` block or `try` in a row-dependent
+    `@formulas` expression no longer fail at the first likelihood.
+  - Indexed sums such as `sum(v[i] for i in 1:2)` are no longer rejected with 'Unknown symbol' in
+    `@DifferentialEquation`, also around broadcasts such as `sum(sum(exp.(v .* i)) for i in 1:2)`.
+  - In `@DifferentialEquation`, a comparison such as `t > k` inside `sum(k -> (t > k) * d, T)` used
+    the parameter `k` instead of the function argument when the model has a parameter of that name,
+    which silently moved the switching times.
+  - The warning about parameters whose derivative in a time comparison is 0 now also names a vector
+    that is compared element by element, as in `sum((t > q) * d for q in T)`.
+  - A `let` or generator that reuses a parameter name (`let k = k * w`) no longer fails with
+    `UndefVarError` in model blocks.
+  - A parameter or random effect named `_v` was silently overwritten by a covariate in `@formulas`;
+    `_v` and `_h` now work, and `prede`, `varying_covariates`, `constant_covariates_i` and
+    `sol_accessors` are rejected with a clear message.
+  - Model extensions (`@Model base begin ... end`) can now remove a differential-equation state with
+    `x = nothing`, and a removal that matches nothing is now an error instead of being ignored.
+  - Model extensions silently dropped the solver configuration of the base model; it is now kept.
+  - `fit_cv` with observation folds deleted the held-out rows of observed-state Markov outcomes and
+    of hidden Markov models built in a helper function, so the training fit joined rows that are not
+    consecutive and gave biased transition probabilities and wrong scores.
+  - `fit_cv` with observation folds could change the integration start or end of a model with a
+    differential equation by deleting a held-out row, for example a row before `t0`, which gave
+    wrong parameters and scores.
+  - `fit_cv` with observation folds stopped with an error for users whose `ConstantCovariate` is
+    recorded only on some rows of an individual.
+  - `fit_cv` with observation folds gave wrong estimates or a misleading message about missing
+    covariate values when an outcome column is also read as a covariate and the model needs its
+    held-out rows (Markov outcome, dynamic covariate, or a first observation before `t0` with a
+    differential equation); it now stops and asks for a copy of the column.
+  - `simulate_data` with `EnsembleThreads()` could silently lose draws of a vector outcome stored
+    over number placeholders, and integer placeholders made a vector or labelled outcome fail with a
+    conversion error.
+  - `simulate_data` overwrote data columns (for example grouping or covariate columns) that had the
+    name of a random effect; it now leaves them, does not attach that random effect, with a warning,
+    and refuses such a table as `random_effects`.
+  - `simulate_data` took the group labels as the random effects when it was given the output of
+    `get_random_effects` for a random effect that has the name of its numeric grouping column.
+  - `DataModel` could not be built for a model with a differential equation and an observed-state
+    Markov outcome.
+  - `compute_uq` of an `SAEM` or `MCEM` fit with a parameter at a limit of its scale
+    (`get_notes(res).at_limit`) computed the last probability of a `ProbabilityVector` or
+    `DiscreteTransitionMatrix` declared after that parameter from the wrong parameters, or stopped
+    with a `BoundsError`; this is repaired.
+  - Wald standard errors of `MLE`, `MAP`, `Pooled` and `PooledMap` fits with a
+    `Distributions.Laplace` outcome, also as a component of a `product_distribution`, were far too
+    large or `NaN`, because the Hessian holds no information about the location; these outcomes now
+    enter with their Fisher information, which assumes Laplace distributed errors also with `vcov =
+    :sandwich`, `:cr2` and `:cr3` (`compute_uq` warns there).
+  - `MCMC`, `VI` and `compute_uq(res; method = :mcmc_refit)` no longer warn that a joint prior such
+    as `product_distribution([...])` or `MvLogNormal` extends beyond the bounds of a `RealVector`
+    when it lies inside them.
+  - `MCMC`, `VI` and `method = :mcmc_refit` sampled a `ProbabilityVector` with a vector of
+    univariate priors (for example `Beta`) with entries that do not sum to 1; they now sample
+    probability vectors.
+  - `MCMC` and `VI` sampled the entries of a `DiscreteTransitionMatrix` or
+    `ContinuousTransitionMatrix` with a matrix-variate prior freely, so that the rows were not
+    valid; they now throw an `ArgumentError` that names the alternatives `MCMC(; sampler =
+    :bayesvem)`, `BayesVEM` and `MAP`.
+  - `MCMC` and `VI` did not work for a `RealDiagonalMatrix` with a matrix-variate prior such as
+    `InverseWishart` (`MCMC` stopped with an unrelated error); they now sample its diagonal.
+  - `BayesVEM` could report far too small posterior standard deviations in a converged fit without
+    any message when a prior ends inside the range of its parameter's scale (for example a
+    half-normal prior on the identity scale, or `Uniform(0, 1)` priors of a `RealDiagonalMatrix`);
+    it now warns when the mean of `q` is less than 4.5 standard deviations away from such an edge
+    along a coordinate, for all parameter types and forms of priors.
+  - `get_marginal_likelihood` and `get_loglikelihood_quadrature` with `MCIntegrator()` returned
+    `-Inf` without a warning for models with `Dirichlet` or `MvLogitNormal` random effects; they now
+    return the log-likelihood, and a batch in which no draw has any weight gives the warning about
+    the effective sample size.
+  - Copula outcomes (`SklarDist`) with `DiscreteNonParametric` marginals on values other than whole
+    numbers got the probability of the wrong cell or an error; they are now scored correctly, and
+    other discrete marginals off the whole numbers, such as `0.5 * Poisson(λ)`, are rejected with an
+    error.
+  - Copula outcomes with a discrete marginal truncated between two counts, such as
+    `truncated(Poisson(λ), 0.5, 6.5)`, were scored wrongly, with most copulas as impossible.
+  - A refit or `fit_cv` with `get_method(res)` of a `GHQuadrature(laplace_start = true)` fit stopped
+    with a `MethodError` for models with two or more random effects per batch.
+  - Models with a copula (`SklarDist`) that has `Gamma`, `Beta` or `TDist` marginals, as random
+    effect or as outcome, stopped in the methods that use ForwardDiff derivatives, such as
+    `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `MCMC` and `MLE`; they can now be fitted.
+  - Fits with a copula random effect that has a marginal such as `truncated(Normal(μ, σ), 0.0, Inf)`
+    with estimated parameters stayed at the start values with a warning in `Laplace` and
+    `GHQuadrature`, because the gradient was NaN; they now run.
+  - `GHQuadrature` stopped for copula random effects with a bounded marginal when only some of the
+    marginals had estimated parameters.
+  - The ODE solver stops at fixed times that an equation compares with `t` (`24.0 < t < 24.5`, also
+    with dots); before, it could step over a short window without a message when the states were at
+    rest, so that an input or effect in that window was ignored.
+  - Linear ODE models solved in closed form with a very large constant input (for example a
+    production in cells per litre) lost digits of their rate constants, so that likelihoods could be
+    wrong and fits could fail to converge.
+  - Derived signals that are not used are no longer evaluated, neither while the ODE is solved nor
+    when `@formulas` reads another signal; before, an undefined value such as `log10` of a state
+    slightly below 0 could make the likelihood `-Inf`.
+  - A dynamic covariate with the name of a function of Base, Distributions or NoLimits (`length`,
+    `mean`, `median`) was read as that function in `@DifferentialEquation`, mostly without a
+    message, and a `function_name` such as `:rate` or `:scale` failed in `@randomEffects`,
+    `@preDifferentialEquation`, `@initialDE` and `@DifferentialEquation`; now the name of the model
+    counts.
+  - ODE states named `vars`, `funs`, `p`, `sol` or `pc` could give an error or, next to a
+    vector-valued state, wrong values of derived signals.
+  - `SmoothedConstantInterpolation` did not smooth at times that stand on two rows with the same
+    value, for example a dose row and an observation row, so that the same data in long and in wide
+    format gave different fits.
+  - For users of the SciMLStructures interface: new values for the parameters of `build_de_params`
+    gave an error in the function returned by `canonicalize`, and `SciMLStructures.replace` gave an
+    error or a plain vector.
+  - After an `MCMC` fit, diagnostics called with another `DataModel` or with other `constants_re`
+    gave persons the random effects of other persons; random effects are now matched by the name of
+    the level, and a level that the fit did not have is an error.
+  - For `MCMC` fits with `constants_re`, the pinned levels were counted as estimates in
+    `compute_shrinkage` and in the random-effect plots, and `get_random_effects` ignored
+    `include_constants = false`.
+  - For ODE models, many plots ignored the `ode_args` and `ode_kwargs` of the fit, so persons could
+    be missing from a figure or values could differ from `get_residuals`.
+  - `get_residuals` and the residual plots rebuilt a plot cache made with `cache_obs_dists = false`
+    and thereby lost its `params`, `constants_re` and solver options; they now use the cache as it
+    is, and `ode_args` or `ode_kwargs` next to a cache are an error.
+  - A plot cache built for another `DataModel` was combined with the data of the fit or of the call
+    by the position of the persons; a call without `dm` now uses the data of the cache, and a call
+    with another `dm` is an error.
+  - For random-effects fits, a `params` override in a diagnostic on the fitted data kept the
+    empirical Bayes modes of the fitted parameters; the modes are now estimated again at the given
+    parameters.
+  - For `MCMC` and `VI` fits, `get_residuals`, `plot_fits` and `plot_observation_distributions`
+    ignored the `cache` argument without a message; they now warn.
+  - `predict` on an `MCMC` fit ignored `mcmc_warmup` and `mcmc_draws`; the warmup is now used, and
+    `mcmc_draws` is an error that points to `marginal_draws`.
+  - After a fit with `constants_re`, many diagnostics and accessors stopped on data without the
+    pinned level, among them `plot_fits`, `plot_vpc`, `get_random_effects`, `sample_random_effects`,
+    `get_loglikelihood`, `get_marginal_likelihood`, `complete_data_loglikelihood` and, after `MCMC`,
+    the random-effect plots; the absent level is now left out with a warning.
+  - `plot_dv_pred` and `plot_wres_pred` reported missing observations for `CAR1` outcomes and for t
+    outcomes with at most 2 degrees of freedom; both now work for `CAR1`, and for such t outcomes
+    `plot_dv_pred` works and `plot_wres_pred` says that the standard deviation is not finite.
+  - For models without an ODE, `plot_vpc` stopped when the first person had only event rows, and
+    `plot_fits` and `plot_fits_comparison` stopped when the empty panel of such a person was alone
+    in a row or column of the figure, for example with 3 persons; `plot_hidden_states` stopped in
+    the same way for a person without observed values.
+  - PIT values and quantile residuals of mixtures of censored distributions were not randomized at
+    the censoring bound.
+  - `plot_random_effect_distributions` labelled the levels of every grouping column with the name of
+    the primary ID column.
+  - The docstring of `plot_multistart_waterfall` described an outdated ranking score.
+  - `RealLiePSDMatrix` with `fix_eigenvalues`: in a block with two or more free eigenvalues, these
+    are now assigned to the dimensions by the closest eigenvector, as documented; before, they were
+    assigned in ascending order, so `eigenvalue_lower` and `eigenvalue_upper` could act on the wrong
+    eigenvalue and the names in `summarize` and `compute_uq` could belong to another dimension.
+  - `RealLiePSDMatrix` with `fix_eigenvalues`: a start value or a constant is no longer turned into
+    another matrix without a message, which could happen when the pinned and the other eigenvalues
+    belonged to swapped dimensions.
+  - `constants` for a `RealLiePSDMatrix` with `blocks` or `fix_eigenvalues` must now have the
+    declared blocks and pinned eigenvalues; before, any other matrix was replaced without a message
+    by one of the declared structure.
+  - `Multistart` with `sampling = :lhs` now keeps the dependence of multivariate log-normal and
+    copula distributions; before, their coordinates were drawn independently.
+  - `Multistart` now checks an explicit `theta_0_untransformed` as a single fit does; before, an
+    estimate at a bound, a start outside the bounds with `ignore_model_bounds = true`, or a value
+    that `constants` replaces stopped the run.
+  - `precision = Float32` no longer merges individuals or groups with large numeric IDs such as
+    201904001.0, which stopped the fit with a `BoundsError`.
+  - `SAEM` with its default sampler gave biased estimates, reported as converged, for `Dirichlet`
+    and `MvLogitNormal` random effects with informative data; `SaemixMH` (also the default of
+    `MCEM`) now moves such effects in their log-ratios, and results of these models change.
+  - `SAEM` and `MCEM` stopped with a `DomainError` for random effects with an `InverseGamma`
+    distribution.
+  - `SAEM` and `MCEM` with the default sampler evaluated the model at values that a positive or
+    bounded random effect (for example `Gamma`, `Weibull` or `LogitNormal`) cannot take, which gave
+    a false warning about a numeric error or stopped the fit.
+  - `SAEM` and `MCEM` with the default sampler stopped with an error for every random effect with a
+    copula distribution.
+  - `SAEM`, `MCEM` and `get_marginal_likelihood` could stop with a `BoundsError` for models that use
+    a `LatentClass` as an index; values outside the classes now count as zero likelihood, and an
+    index error with a valid class still stops.
+  - `MAP` and `PooledMap` with a log-scale parameter whose bound is not reproduced exactly by
+    `exp(log(x))`, such as 0.1, 3, 10 or 100, treated the prior as zero on that bound, so
+    `NLopt.LN_BOBYQA` could report convergence at a wrong point and a constant or start value on the
+    bound stopped with an error.
+  - After a `SAEM` or `MCEM` fit with `Turing.MH()` in the E-step, or with the keyword `sampler =
+    MH()`, every draw of `sample_random_effects` and of `fit_cv(...; seen_re_mode = :conditional)`
+    was the empirical Bayes mode, and `NUTS` and `HMC` stopped with an error; the draws now come
+    from one chain per batch, whose first `n_adapt` steps are discarded.
+  - `sample_random_effects(res; warm_start = false)` with `AdaptiveNoLimitsMH` or `Turing.MH` drew
+    nearly from the random-effect distribution instead of the distribution given the data; it now
+    runs one chain per batch and discards its first `n_adapt` steps.
+  - `sample_random_effect_draws(...; method = :mcmc)` returned the start of the chain, a draw from
+    the random-effect distribution, and the steps right after it as draws, which biased custom EM
+    estimators built on it; the first `n_adapt` steps are now discarded (`NUTS` was not affected).
+  - After a `VEM` or `BayesVEM` fit, `sample_random_effects(dm, res)` with other data of the same
+    layout returned draws for the persons of the fit; for other data or other `constants_re` it now
+    draws from the Laplace approximation, and `get_variational_distributions(dm, res)` stops with an
+    error for them.
+  - `complete_data_loglikelihood(res; constants_re = ...)` and
+    `complete_data_loglikelihood_per_individual` kept the modes of the fit for random effects that
+    share data with a fixed level, which gave a too low value for models with crossed or nested
+    random effects.
+  - The result of `reestimate_ebes(res; constants_re = ...)` did not keep these constants, so
+    `get_random_effects`, `get_loglikelihood` and `predict` ignored them or mixed them with those of
+    the fit; the result now carries them.
+  - For a fit with `constants_re`, `get_random_effects`, `get_loglikelihood`,
+    `get_marginal_likelihood`, `sample_random_effects`, `complete_data_loglikelihood` and
+    `compute_shrinkage` stopped with an error on data without one of the fixed levels; this constant
+    is now left out, as `predict` does.
+  - `loglikelihood(dm, θ, η)` and `conditional_loglikelihood(dm, θ, η)` with one `NamedTuple` per
+    individual stopped with an error for models with a vector-valued random effect.
+  - `SAEM` and `MCEM` estimated a too large standard deviation for a random effect in small units,
+    or much smaller than the other effects of the same `MvNormal`, `MvLogNormal` or `MvLogitNormal`
+    covariance matrix (`MCEM` with `converged = true`), because the closed-form update added at
+    least 1.5e-8, or 1e-8 times the mean variance, to every variance; it now adds at most 1e-6 of
+    each variance.
+  - `GHQuadrature` with a further random effect of bounded support in the batch, `VEM`, `BayesVEM`
+    and `get_marginal_likelihood` added 1e-12 to every variance of an `MvNormal` random effect with
+    a diagonal covariance, so that standard deviations of about 1e-5 or smaller gave wrong
+    likelihoods and estimates without a warning.
+  - `SAEM` and `MCEM` announced the transition matrix of multivariate hidden Markov outcomes, their
+    emission parameters and `Bernoulli` emissions of `ContinuousTimeDiscreteStatesHMM` as
+    closed-form updates but estimated them numerically, so that `lb`/`ub` were wrongly reported as
+    ignored, `SAEM` fits at such a bound were marked as not converged, and other hidden Markov
+    outcomes of the model lost their closed-form updates; now only the `Bernoulli` emission
+    parameters of `MVDiscreteTimeDiscreteStatesHMM` have a closed-form update, for which `lb`/`ub`
+    are ignored with a warning unless `builtin_stats = :none`, and the others are announced as
+    numerical.
+  - `MCEM` with `MCEM_IS` gave no warning when a few importance draws carried the whole weight of
+    one individual, for example in the tail of the `:prior` proposal, although this can move the
+    estimates; it now warns and names the individuals when the effective sample size of a batch is
+    below 10 in the last E-step.
+  - `mcem_q_objective_and_gradient` stopped with an error for all batches when
+    `sample_random_effect_draws` had returned no draws for one of them; it now returns `-Inf` with a
+    zero gradient for that batch, as documented.
+  - `VEM` with a `Distributions.Laplace` random effect could end at a scale near 0 with a far too
+    low objective on noisy data (marked as not converged), because the quadrature rule of its
+    refinement does not hold at the kink of the density; such models are now fitted without the
+    refinement, with a warning that points to `GHQuadrature`.
+  - Models with a hidden or observed Markov outcome beside a `CAR1` outcome, or with a recursion
+    over the rows (`recursion_start`, `recursion_update`), could be built and simulated, but every
+    fit stopped with an error; they can now be fitted, also with random effects that change within a
+    person.
+  - `FOCEI` and `FOCE`, and all gradient-based fits of hidden Markov models with `Poisson`
+    emissions, could not fit counts with a row of rate 0 (no exposure, or time 0): the gradient was
+    `NaN` and the fit returned its start values with a warning.
+  - A `Geometric` outcome with `p = 1` (mean 0, for example at time 0) and a count of 0 was scored
+    as impossible by all estimators, although its log-likelihood is 0.
+  - `get_residuals` and `predict` stopped with an error for `coarsed(...)` outcomes whose state
+    labels are not numbers, and `logscore` was `missing` without a message for observed-state Markov
+    models with such labels.
+  - The empirical Bayes modes of random effects that are large numbers (a standard deviation above
+    about 1e7 in the units of the data, for example cells per mL) were found only roughly or left at
+    their start value without a message, so `Laplace` and `FOCEI` could return wrong values and a
+    variance of zero with `converged = true`, and the empirical Bayes estimates of the other methods
+    were wrong as well; the search now also needs a small Newton decrement, which has no units, and
+    this includes modes on the edge of a bounded random effect.
+  - `Laplace` and `FOCEI` returned `-Inf`, or a wrong value with a `NaN` gradient, for a random
+    effect with a truncated `Exponential` or truncated `Distributions.Laplace` distribution as soon
+    as one person had no information on it, for example a placebo person with a random dose effect.
+  - `Laplace` and `GHQuadrature` now warn when an outcome is a censored, truncated, mixed or product
+    `Distributions.Laplace`, for which their values and estimates are inaccurate; before, no message
+    named the outcome or pointed to `SAEM` or `MCEM`.
+  - PIT values of censored outcomes took the density at the end of the support as a probability when
+    this end is not a censoring bound.
+  - The logarithm of a prior on the edge of its support, for example `Gamma(1, 2)` at 0, could have
+    a `NaN` derivative.
+  - `Poisson` outcomes with rate 0 and a negative derivative of the rate were scored as impossible
+    in gradients.
+  - In `@DifferentialEquation`, a loop variable or argument named `t` was taken for the time in
+    comparisons such as `sum((t > b) for t in T)`.
 - Found in the review of #755:
   - Mixtures of random effects: fits, `get_random_effects` and the functions after a fit use the most
     probable component of each level, and the sampled marginal log-likelihood (`Multistart`, `fit_cv`,

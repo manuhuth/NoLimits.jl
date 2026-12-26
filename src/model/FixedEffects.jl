@@ -837,6 +837,32 @@ function _logprior_eval(prior::Distribution, val)
     return logpdf(prior, val)
 end
 
+# An edge of the support can come back from the transformed scale just outside it
+# (`exp(log(10.0)) > 10.0`), and a Dual on the edge with an outward seed compares as outside
+# (`_edge_inside`); the density is 0 there. On the edge itself the derivative can be NaN
+# (`Gamma(1, 2)` at 0). Such a value is shifted just inside the edge, which keeps its derivative.
+_ad_finite(x::Real) = isfinite(x)
+_ad_finite(x::ForwardDiff.Dual) = _ad_finite(ForwardDiff.value(x)) && all(_ad_finite, ForwardDiff.partials(x).values)
+
+function _logprior_eval(prior::UnivariateDistribution, val::Real)
+    lp = logpdf(prior, val)
+    _ad_finite(lp) && return lp
+    x = float(_primal(val))
+    for (edge, s) in zip(_edge_support(prior), (-1, 1))
+        isfinite(edge) && isapprox(x, edge; rtol = 1000 * eps(typeof(x))) && _edge_density_finite(prior, edge) &&
+            return logpdf(prior, val - oftype(val, x - _edge_inside(oftype(x, edge), s)))
+    end
+    return lp
+end
+
+# The same for each element of a product of univariate priors.
+function _logprior_eval(prior::MultivariateDistribution, val::AbstractVector)
+    lp = logpdf(prior, val)
+    _ad_finite(lp) && return lp
+    ps = _element_priors(prior)
+    return ps === nothing ? lp : oftype(lp, sum(map(_logprior_eval, ps, val)))
+end
+
 # RealDiagonalMatrix stores only the diagonal; matrix-variate priors need the n x n form.
 function _logprior_eval(prior::MatrixDistribution, val::AbstractVector)
     return logpdf(prior, Matrix(Diagonal(val)))
@@ -845,8 +871,7 @@ end
 function _logprior_eval(prior::AbstractVector{<:Distribution}, val::AbstractVector)
     length(prior) == length(val) ||
         error("Prior length mismatch. Expected $(length(val)); got $(length(prior)).")
-    pd = product_distribution(prior)
-    return logpdf(pd, val)
+    return _logprior_eval(product_distribution(prior), val)
 end
 
 # A scalar named like a generated component (beta_1 of beta) would duplicate summary rows.

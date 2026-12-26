@@ -271,7 +271,8 @@ Configuration for Monte Carlo marginal log-likelihood integration used by
 - `n_samples::Int = 1000`: number of Monte Carlo samples.
 - `mode::Symbol = :turing`: integration mode.
   - `:turing` — uses MCMC (by default the native `AdaptiveNoLimitsMH()`, or a Turing
-    sampler) to fit a Gaussian proposal `q` to the posterior `p(b|y,θ)`, then draws fresh
+    sampler) to fit a Gaussian proposal `q` to the posterior `p(b|y,θ)` (in additive log-ratio
+    coordinates for `Dirichlet` and `MvLogitNormal` effects), then draws fresh
     IID samples from `q` and applies an IS correction. More accurate than `:prior` at the
     same sample count; default.
   - `:prior` — draws `b_r ~ p(b | θ)` from the prior and estimates
@@ -624,7 +625,7 @@ function Base.show(io::IO, ::MIME"text/plain", res::FitResult)
 end
 
 # Constants inherited from the fit. Pass `dm` when it may differ from the fitted data
-# (predict/plot on new data): levels that data lacks are dropped instead of throwing.
+# (accessors, predict, plots on new data): levels that data lacks are dropped instead of throwing.
 function _res_constants_re(
         res::FitResult, constants_re::NamedTuple,
         dm::Union{Nothing, DataModel} = nothing
@@ -1026,6 +1027,26 @@ function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
     return nothing
 end
 
+# The transform maps a covariance to one with the declared blocks and pinned eigenvalues, so
+# another constant would change without a message. Accepted are changes of up to 0.5 % of
+# √(M[i, i] M[j, j]), as rounding to three digits gives: relative to the largest entry, a small
+# variance next to a large one could be wrong by any factor. The term 1e-11 covers the rounding
+# of the transform, which is relative to the largest entry.
+function _check_lie_structure(name::Symbol, layout::LiePSDLayout, M::Matrix{Float64})
+    _validate_block_diagonal(M, layout.blocks, "constants.$(name)")
+    P = _liepsd_inverse_layout(_liepsd_forward_layout(M, layout), layout)
+    s = sqrt.(diag(M))
+    change, k = findmax(abs.(P .- M) ./ (s .* s' .+ 1.0e-11 * maximum(abs2, s)))
+    change <= 5.0e-3 && return nothing
+    pinned = [_lie_eig_inverse(v) for (i, v) in zip(layout.fixed_idx, layout.fixed_val) if i <= layout.n]
+    throw(
+        ArgumentError(
+            "constants.$(name) must have the declared blocks and the eigenvalues that `fix_eigenvalues` pins at the " *
+                "declared start ($(isempty(pinned) ? "none" : join(pinned, ", "))); with them its entry $(Tuple(k)) would be $(P[k]) instead of $(M[k])."
+        )
+    )
+end
+
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
     spec.kind in (:stickbreak, :stickbreakrows) &&
         return _check_simplex_value(spec, val, "constants.$(name)")
@@ -1034,6 +1055,7 @@ function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
         (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
             ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
         )
+        spec.lie === nothing || _check_lie_structure(name, spec.lie, Matrix{Float64}(M))
         return nothing
     end
     if spec.kind === :elementwise && spec.mask !== nothing
@@ -2049,7 +2071,7 @@ function get_laplace_random_effects(
     constants_re = _as_namedtuple(constants_re)
     (get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult) ||
         error("Laplace-style random-effects accessor requires a Laplace, FOCEI, VEM or GHQuadrature fit result.")
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return NamedTuple()
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
@@ -2383,7 +2405,7 @@ function get_random_effects(
         include_constants::Bool = true
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     if get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult
         return get_laplace_random_effects(
             dm, res; constants_re = constants_re, flatten = flatten,
@@ -2460,7 +2482,16 @@ function get_random_effects(
         # posterior means over all post-warmup draws (#473)
         θu = get_params(res; scale = :untransformed)
         η_vec = _mcmc_random_effects_means(res, dm, constants_re, θu)
-        return _pooled_re_dataframes(dm, η_vec; flatten = flatten)
+        out = _pooled_re_dataframes(dm, η_vec; flatten = flatten)
+        include_constants && return out
+        fixed = _chain_fixed_re(res, dm, constants_re)
+        cols = get_re_groups(get_random(get_model(dm)))
+        return NamedTuple{keys(out)}(
+            map(keys(out)) do re
+                df = out[re]
+                haskey(fixed, re) ? df[[!haskey(fixed[re], l) for l in df[!, getfield(cols, re)]], :] : df
+            end
+        )
     end
     error("Random-effects access not supported for this method.")
 end
@@ -2588,9 +2619,13 @@ end
 # and `constants_re` (before SAEM annealing): a DataModel other than the fitted one (by
 # content when the fit stores no DataModel), a `constants_re` other than the fit's, or
 # another batch layout.
-function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos, constants_re::NamedTuple)
+function _stored_eb_modes(
+        dm::DataModel, res::FitResult, batch_infos, constants_re::NamedTuple, θ = nothing
+    )
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
+    # overridden parameters have other modes
+    θ === nothing || θ == get_params(res; scale = :untransformed) || return nothing
     dm_fit = get_data_model(res)
     fp = _fit_kw(res, :data_fingerprint, nothing)
     if dm_fit === nothing
@@ -2679,7 +2714,7 @@ function _laplace_type_bstars(
         dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache,
         rng::AbstractRNG, batch_infos
     )
-    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
+    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re, θu)
     bstars === nothing || return bstars
     return _laplace_type_modes_fit(dm, res, θu, constants_re, ll_cache, rng)
 end
@@ -2739,7 +2774,7 @@ function _resolve_bstars_for_re(
     )
     # The stored EB modes were computed with the fit's constants_re; the batch layout
     # must match them, so inherit it when the caller passed none.
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     if get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult
         θu = θ === nothing ? get_params(res; scale = :untransformed) : θ
         ode_args = _fit_kw(res, :ode_args, ())
@@ -2764,7 +2799,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re, θu)
         if bstars === nothing
             ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
@@ -2788,7 +2823,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in, θu)
         if bstars === nothing
             _saem_opts = get_method(res) isa _SavedFittingMethod ? SAEM().saem :
                 get_method(res).saem
@@ -2978,6 +3013,20 @@ function _is_vem_fit(res::FitResult)
         haskey(r.notes, :variational_params)
 end
 
+# Whether `dm` holds the data of the fit: the same object or the same content.
+function _is_fitted_data(dm::DataModel, res::FitResult)
+    fp = _fit_kw(res, :data_fingerprint, nothing)
+    fp === nothing || return fp == _data_fingerprint(dm)
+    dm_fit = get_data_model(res)
+    return dm === dm_fit || (dm_fit !== nothing && _data_fingerprint(dm) == _data_fingerprint(dm_fit))
+end
+
+# A VEM fit whose variational q belong to `dm` and `constants_re`: they hold for the data and
+# constants of the fit only (`reestimate_ebes` with others takes them out of the notes).
+_has_fitted_q(dm::DataModel, res::FitResult, constants_re::NamedTuple) =
+    _is_vem_fit(res) && get_notes(res).variational_params !== nothing && _is_fitted_data(dm, res) &&
+    _same_constants_re(dm, constants_re, _fit_kw(res, :constants_re, NamedTuple()))
+
 # VEM path: draws from the fitted variational q of each batch, b = mean + scale ξ in the
 # centered space of Gaussian REs and through the prior transport otherwise. Batches of
 # weight zero do not enter the VEM objective, so their q is the unfitted start; they are
@@ -3029,8 +3078,9 @@ end
 
 # MCMC path: draw n_samples from the exact conditional p(b | y, θ̂) using
 # the same MCMC kernel that drives the E-step (Turing sampler for MCEM,
-# SaemixMH or Turing for SAEM). Each call to _mcem_sample_batch advances
-# the chain by one sweep and we record the state after every sweep.
+# SaemixMH or Turing for SAEM). One call of the sampler per batch runs the whole chain:
+# a call without warm start begins at a prior draw, and the first state that a Turing
+# sampler returns is its start, so in both cases n_adapt states are discarded.
 # Returns raw bstars_per_sample (Vector{Vector{Any}}) without the DataFrame conversion.
 # Used directly by fit_cv for CV evaluation.
 function _sample_mcmc_bstars_raw(
@@ -3040,32 +3090,30 @@ function _sample_mcmc_bstars_raw(
         warm_start::Bool
     )
     n_batches = length(batch_infos)
-    tkwargs = merge(base_turing_kwargs, (n_samples = 1, n_adapt = n_adapt))
-    haskey(tkwargs, :progress) || (tkwargs = merge(tkwargs, (progress = false,)))
-    haskey(tkwargs, :verbose) || (tkwargs = merge(tkwargs, (verbose = false,)))
+    native = sampler isa Union{SaemixMH, AdaptiveNoLimitsMH}
+    burn = !native ? max(n_adapt, 1) : warm_start ? 0 : n_adapt
+    tkwargs = merge(
+        (progress = false, verbose = false), base_turing_kwargs,
+        (n_samples = burn + n_samples, n_adapt = n_adapt)
+    )
     batch_rngs = _spawn_child_rngs(rng, n_batches)
-    # Every sampler takes a flat b as its start (the Turing ext converts it); a
-    # NamedTuple start is ignored by the native samplers, which then draw from the prior.
-    last_params = Any[warm_start ? Vector{Float64}(bstars[bi]) : nothing for bi in 1:n_batches]
-    bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
-    tkwargs_noadapt = merge(tkwargs, (n_adapt = 0,))
-    for s in 1:n_samples
-        sampled = Vector{Any}(undef, n_batches)
-        sweep_kwargs = s == 1 ? tkwargs : tkwargs_noadapt
-        for bi in 1:n_batches
-            info = batch_infos[bi]
-            if get_n_b(info) == 0
-                sampled[bi] = bstars[bi]
-                continue
-            end
-            samples_mat, lastp, lastb = _mcem_sample_batch(
-                _sampling_dm(dm), info, θu, const_cache, ll_cache_local, sampler, sweep_kwargs,
-                batch_rngs[bi], re_names, warm_start, last_params[bi]
-            )
-            last_params[bi] = lastp
-            sampled[bi] = size(samples_mat, 2) > 0 ? samples_mat[:, end] : copy(lastb)
+    bstars_per_sample = [Vector{Any}(undef, n_batches) for _ in 1:n_samples]
+    for (bi, info) in enumerate(batch_infos)
+        if get_n_b(info) == 0
+            foreach(sampled -> sampled[bi] = bstars[bi], bstars_per_sample)
+            continue
         end
-        bstars_per_sample[s] = sampled
+        # Every sampler takes a flat b as its start (the Turing ext converts it); a
+        # NamedTuple start is ignored by the native samplers, which then draw from the prior.
+        samples_mat, _, lastb = _mcem_sample_batch(
+            _sampling_dm(dm), info, θu, const_cache, ll_cache_local, sampler, tkwargs,
+            batch_rngs[bi], re_names, warm_start,
+            warm_start ? Vector{Float64}(bstars[bi]) : nothing
+        )
+        m = size(samples_mat, 2)     # states of zero prior density are left out
+        for s in 1:n_samples
+            bstars_per_sample[s][bi] = m == 0 ? copy(lastb) : samples_mat[:, max(m - n_samples + s, 1)]
+        end
     end
     return bstars_per_sample
 end
@@ -3077,10 +3125,10 @@ end
 function _sample_conditional_bstars(
         dm::DataModel, batch_infos, bstars, θu, const_cache,
         ll_cache, res::FitResult, n_samples::Int, rng::AbstractRNG;
-        constants_re::NamedTuple = _res_constants_re(res, NamedTuple())
+        constants_re::NamedTuple = _res_constants_re(res, NamedTuple(), dm)
     )
     lcl = ll_cache isa Vector ? ll_cache[1] : ll_cache
-    if _is_vem_fit(res) && get_likelihood_weights(dm) === nothing
+    if get_likelihood_weights(dm) === nothing && _has_fitted_q(dm, res, constants_re)
         return _sample_vem_bstars_raw(
             dm, batch_infos, bstars, θu, const_cache, lcl, res;
             n_samples = n_samples, rng = rng
@@ -3158,12 +3206,14 @@ conditional distribution, so the draws are consistent with the E-step:
   [`load_fit`](@ref). For a [`PlanarFlowFamily`](@ref) only the moment-matched Gaussian
   of ``q_i`` is stored, and the draws come from it. Batches of weight zero (DataModel
   weights) do not enter the VEM objective; they are drawn from the Laplace approximation
-  at ``\\hat{\\theta}``.
+  at ``\\hat{\\theta}``. So are all batches when `dm` holds other data than the fit or
+  `constants_re` differs from the fit's, because ``q_i`` belongs to the fitted data.
 - `MCEM`, `SAEM`: MCMC samples drawn from the exact conditional with the same
   sampler used in the E-step (Turing sampler for MCEM, `SaemixMH` or Turing
-  sampler for SAEM), seeded at the EBE mode. Each draw is the chain state after one call
-  of the sampler: one sweep for `SaemixMH`, a single Metropolis-within-Gibbs update for
-  `AdaptiveNoLimitsMH` (so its consecutive draws are strongly autocorrelated).
+  sampler for SAEM), one chain per batch, seeded at the EBE mode. The draws are its successive
+  states: one sweep for `SaemixMH`, a single Metropolis-within-Gibbs update for
+  `AdaptiveNoLimitsMH`, one transition for a Turing sampler (so consecutive draws of
+  `AdaptiveNoLimitsMH` and `Turing.MH` are strongly autocorrelated).
 
 The draws ignore `likelihood_weights` (see [`get_likelihood_weights`](@ref)): with them,
 `Laplace`/`GHQuadrature`/`VEM` fits draw from the Laplace approximation of the unweighted
@@ -3179,8 +3229,10 @@ jointly and split per individual.
 - `flatten::Bool = true`: expand vector random effects to individual columns.
 - `include_constants::Bool = true`: include constant random effects in the output.
 - `jitter::Real = 1e-8`: initial Cholesky jitter (Laplace approximation only).
-- `n_adapt::Int = 200`: MCMC adaptation steps for the first sweep (MCMC path only).
-- `warm_start::Bool = true`: seed the MCMC chain at the EB mode (MCMC path only).
+- `n_adapt::Int = 200`: burn-in steps discarded before the first draw, with a Turing sampler
+  or with `warm_start = false`; for `NUTS` also the number of adaptation steps (MCMC path only).
+- `warm_start::Bool = true`: seed the MCMC chain at the EB mode instead of a draw from the
+  random-effect distribution (MCMC path only).
 - `sampler = nothing`: override the MCMC sampler used for MCEM/SAEM. Defaults to
   the sampler stored on the fit method, or to `SaemixMH()` when the result was
   loaded from disk (where the original sampler is not serialized).
@@ -3210,14 +3262,14 @@ function sample_random_effects(
     constants_re = _as_namedtuple(constants_re)
     turing_kwargs = _as_namedtuple(turing_kwargs)
     n_samples >= 1 || error("n_samples must be >= 1.")
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
 
     bstars, batch_infos, θu, const_cache, ll_cache, constants_re = _resolve_bstars_for_re(
         dm, res, constants_re
     )
     isempty(batch_infos) && return NamedTuple()
 
-    if _is_vem_fit(res) && get_likelihood_weights(dm) === nothing
+    if get_likelihood_weights(dm) === nothing && _has_fitted_q(dm, res, constants_re)
         raw = _sample_vem_bstars_raw(
             dm, batch_infos, bstars, θu, const_cache,
             ll_cache isa Vector ? ll_cache[1] : ll_cache, res;
@@ -3328,13 +3380,17 @@ Supported methods: `Laplace`, `FOCEI`, `VEM`, `MCEM`, `SAEM`.
 - `ebe_rescue_max_rounds::Int`: refinement rounds for rescue (default: `8`).
 - `ebe_rescue_grad_tol`: gradient tolerance for the rescue pass (default: matches `ebe_grad_tol`).
 - `ebe_rescue_multistart_sampling::Symbol`: sampling for rescue (default: `:lhs`).
-- `constants_re::NamedTuple`: fix specific RE levels at given values (natural scale).
+- `constants_re::NamedTuple`: fix specific RE levels at given values (natural scale). The
+  returned result carries them in place of the fit's: accessors, `predict` and
+  [`get_marginal_likelihood`](@ref) then use them at the unchanged parameter estimates.
+  Take standard errors from the original fit.
 - `individuals`: `nothing` (all) or a vector of primary IDs. When provided, only batches
   containing at least one listed individual are re-optimized; co-batch individuals are
   always re-optimized. The remaining batches retain the `eb_modes` already stored in
   `res` when `dm` is the fit's own stored DataModel, and fall back to the population
   value (RE prior mean) on any other `dm`, where the stored modes have no positional
-  meaning.
+  meaning. With `constants_re` other than the fit's, the stored modes hold for no batch of
+  this DataModel, and all are re-optimized.
 - `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver (default: the
   fit's).
 - `rng::AbstractRNG`: random number generator.
@@ -3387,12 +3443,12 @@ function reestimate_ebes(
         ebe_rescue_grad_tol, ebe_rescue_multistart_sampling
     )
     θu = get_params(res; scale = :untransformed)
-    constants_re = _res_constants_re(res, constants_re, dm)
-    if get_result(res) isa SAEMResult
-        constants_re = _saem_anneal_constants_re(
-            dm, θu, _saem_anneal_names(res), constants_re
-        )
-    end
+    constants_re_in = _normalize_constants_re(dm, _res_constants_re(res, constants_re, dm))
+    # the stored modes of the other batches hold for the constants of the fit
+    same_constants = _same_constants_re(dm, constants_re_in, _fit_kw(res, :constants_re, NamedTuple()))
+    !same_constants && dm === get_data_model(res) && (individuals = nothing)
+    constants_re = get_result(res) isa SAEMResult ?
+        _saem_anneal_constants_re(dm, θu, _saem_anneal_names(res), constants_re_in) : constants_re_in
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
@@ -3455,17 +3511,17 @@ function reestimate_ebes(
     else
         bstars
     end
-    new_res = _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
-    # A stored fingerprint must describe `dm`, or `_stored_eb_modes` drops the new modes.
+    result = _with_eb_modes(get_result(res), new_eb_modes)
+    _is_vem_fit(res) && !_has_fitted_q(dm, res, constants_re_in) &&
+        (result = _with_result(result; notes = merge(result.notes, (; variational_params = nothing))))
+    # The new modes belong to `dm` and the constants; a stored fingerprint and the fit keyword
+    # must describe them, or `_stored_eb_modes` drops the modes.
     fkw = get_fit_kwargs(res)
-    if fkw isa NamedTuple && haskey(fkw, :data_fingerprint)
-        fkw = merge(fkw, (; data_fingerprint = _data_fingerprint(dm)))
-    elseif dm === get_data_model(res)
-        return new_res
-    end
-    # The new modes belong to `dm`; store it so the accessors reuse them (`_stored_eb_modes`).
+    fkw isa NamedTuple && haskey(fkw, :data_fingerprint) &&
+        (fkw = merge(fkw, (; data_fingerprint = _data_fingerprint(dm))))
+    same_constants || (fkw = merge(NamedTuple(fkw), (; constants_re = constants_re_in)))
     return FitResult(
-        get_method(res), get_result(new_res), get_summary(res), get_diagnostics(res), dm,
+        get_method(res), result, get_summary(res), get_diagnostics(res), dm,
         get_fit_args(res), fkw
     )
 end
@@ -3475,13 +3531,6 @@ function reestimate_ebes(res::FitResult; kwargs...)
     dm === nothing &&
         error("This fit result does not store a DataModel; call reestimate_ebes(dm, res) instead.")
     return reestimate_ebes(dm, res; kwargs...)
-end
-
-function _with_result(res::FitResult, new_result)
-    return FitResult(
-        get_method(res), new_result, get_summary(res), get_diagnostics(res),
-        get_data_model(res), get_fit_args(res), get_fit_kwargs(res)
-    )
 end
 
 """
@@ -3526,7 +3575,7 @@ function get_loglikelihood(
     constants_re = _as_namedtuple(constants_re)
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     θu = get_params(res; scale = :untransformed)
     _is_bayesvem_fit(res) &&
         error("get_loglikelihood is not defined for BayesVEM fits: they return a variational posterior and its lower bound (get_objective), not a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.")
@@ -3811,7 +3860,7 @@ function _quadrature_parts(
         )
     end
 
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     constants_re_in = constants_re
     θu = get_params(res; scale = :untransformed)
     # Upcast to Float64 if needed (SAEM stores Float32; Hessian computation requires Float64)
@@ -4011,7 +4060,7 @@ const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
 const _QUAD_AUTO_MAX_NODES = 10_000
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
-    cre = _res_constants_re(res, kw.constants_re)
+    cre = _res_constants_re(res, kw.constants_re, dm)
     # the same layout as the evaluation, with the annealed SAEM levels pinned (#578)
     if get_result(res) isa SAEMResult && hasproperty(res.result.notes, :anneal_to_fixed)
         θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
@@ -4083,7 +4132,7 @@ end
         end
     end
     if _base_method(get_method(res)) isa Union{Laplace, FOCEI} &&
-            _stored_eb_modes(dm, res, [s.info for s in c.batches], _res_constants_re(res, kw.constants_re)) !== nothing
+            _stored_eb_modes(dm, res, [s.info for s in c.batches], _res_constants_re(res, kw.constants_re, dm)) !== nothing
         bias = -get_objective(res) - c.offset - v
         abs(bias) > 1 && @warn "get_marginal_likelihood: the objective of this $(nameof(typeof(_base_method(get_method(res))))) fit is a log-likelihood $(round(abs(bias); digits = 1)) $(bias > 0 ? "above" : "below") the marginal log-likelihood; compare models with the marginal log-likelihood, not with the objective."
     end
@@ -4258,7 +4307,9 @@ function _cdll_terms(
         # From a fit result if given; otherwise compute the EBEs at θ (same machinery
         # get_random_effects uses to recompute modes), optimizer via `ebe_options`.
         nt = if res !== nothing
-            get_random_effects(dm, res; flatten = false)
+            # the posterior means of an MCMC fit do not move with the constants
+            cre = get_result(res) isa MCMCResult ? NamedTuple() : constants_re
+            get_random_effects(dm, res; constants_re = cre, flatten = false)
         else
             opts = ebe_options === nothing ? _default_ebe_options() : ebe_options
             ll_cache = build_ll_cache(
@@ -4359,9 +4410,13 @@ log-likelihood, not the random-effect prior.
   `predict(re_mode = :population)` uses. `LogitNormal` and `MvLogitNormal`, which have no
   analytic mean, use a fixed Gauss-Hermite quadrature; other distributions without a
   `mean` use a Monte Carlo estimate with a fixed seed;
-- `:ebe` — empirical-Bayes estimates. Taken from `res` when a fit result is given,
+- `:ebe` — empirical-Bayes estimates. Taken from `res` when a fit result is given
+  (recomputed when `dm` or `constants_re` differ from the fit's),
   otherwise computed at `θ` by maximizing each level's posterior mode; the EBE optimizer
   is set by `ebe_options::EBEOptions` (defaults to the `Laplace()` EBE settings).
+
+`constants_re` fixes random-effect levels at given values. Their prior density is part of the
+value, while the objective of a fit leaves it out.
 
 `individuals` restricts the sum to a subset (a single id or a vector); both the data and
 the prior terms are then taken only over the selected individuals and their levels.
@@ -4401,7 +4456,7 @@ function complete_data_loglikelihood(
         ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood(
@@ -4426,7 +4481,7 @@ function complete_data_loglikelihood_per_individual(
         ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood_per_individual(
@@ -5333,7 +5388,8 @@ function _not_forwarddiff_error(method, err)
         "$(name): the model's likelihood is not ForwardDiff-differentiable. Common " *
             "causes are an Rmath-backed distribution (NoncentralT, NoncentralF, " *
             "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an estimated " *
-            "parameter, or a `Float64(...)` conversion of an estimated parameter " *
+            "parameter, a copula with a marginal such as Chisq, InverseGamma or FDist, whose " *
+            "cdf has no derivatives, or a `Float64(...)` conversion of an estimated parameter " *
             "in the model. $(advice) The original error was: $(_brief_error_message(err))"
     )
 end
@@ -6350,7 +6406,11 @@ function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_
     try
         return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache, rf))
     catch err
-        _is_numeric_error(err) || rethrow(err)
+        if !_is_numeric_error(err)
+            err isa Union{BoundsError, KeyError} && !_nl_within_enzyme(nothing) &&
+                _rare(_class_outside)(dm, idx, θ, η_ind, cache)::Bool || rethrow(err)
+            return _lik_weight(dm.likelihood_weights, idx, _neg_inf_of(eltype(θ)))
+        end
         if !Threads.atomic_cas!(_WARNED_NUMERIC_ERROR, false, true)
             @warn "A numeric error ($(nameof(typeof(err)))) was raised while evaluating " *
                 "the likelihood; treating this point as -Inf. The error was: " *
@@ -6359,6 +6419,16 @@ function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_
                 "Warned once per fit."
         end
         return _lik_weight(dm.likelihood_weights, idx, _neg_inf_of(eltype(θ)))
+    end
+end
+# True when a `LatentClass` of the individual lies outside its classes 1:K, or outside the one class whose
+# component a quadrature integrates. Proposals and nodes can get there (prior mass below 1e-6), and a model
+# that uses the class as an index then stops.
+function _class_outside(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache)
+    dists = _own_re_dists(dm, idx, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
+    return any(Base.pairs(dists)) do (re, d)
+        classes = _is_latent_class(d) ? (1:ncomponents(d)) : _is_class_code(d) ? (mean(d),) : nothing
+        classes !== nothing && !all(z -> round(z) in classes, getproperty(η_ind, re))
     end
 end
 # -Inf as a `T` in Float32 fits, so return types stay concrete (#412); Float64 -Inf otherwise.
@@ -7355,6 +7425,18 @@ end
     return _car1_row(obs, obs_series, i, ar), (; rec, ar)
 end
 
+# State after the rows before `i_start`. A `CAR1` takes its row into the state in place, so
+# every pass over the rows starts from a new one. Not `nothing`, which would widen its type.
+function _row_state(
+        ::Type{T}, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i_start::Int
+    ) where {T, F}
+    st = (; rec = nothing, ar = nothing)
+    for i in 1:(i_start - 1)
+        _, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
+    end
+    return st
+end
+
 # Row loop of `_loglikelihood_individual` behind a function barrier: every
 # argument arrives concretely typed, so the formulas RGF call, the observation
 # field accesses, and the logpdf evaluations all dispatch statically.
@@ -7412,7 +7494,7 @@ function _loglikelihood_individual_rowwise(
     lay !== nothing && return convert(
         T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            dm, θ, η_ind, cache, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay.axs, lay.row_map, T_el
         )
     )::T_el
@@ -7420,7 +7502,7 @@ function _loglikelihood_individual_rowwise(
     return convert(
         T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            dm, θ, η_ind, cache, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay_any.axs, lay_any.row_map, T_el
         )
     )::T_el
@@ -7429,9 +7511,9 @@ end
 # Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
 # argument arrives concretely typed, so the per-row preDE, formulas and logpdf calls
 # dispatch statically (as in `_ll_rows_obs`, with the per-row η). HMM-free fast path;
-# the first HMM-producing row hands the remainder to `_loglikelihood_rows_hmm`.
+# the first HMM-producing row hands the remainder to `_ll_rows_hmm_rowwise`.
 function _ll_rows_obs_rowwise(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, obs_f::F,
+        dm::DataModel, θ, η_ind, cache::_LLCache, obs_f::F,
         sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
         row_map::Matrix{Int}, ::Type{T}
     ) where {F, SA, CC, OS, V, AX, T}
@@ -7448,7 +7530,7 @@ function _ll_rows_obs_rowwise(
         )
         obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         if _row_has_hmm_dist(obs, obs_series)
-            ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
+            ll_hmm = _ll_rows_hmm_rowwise(dm, θ, η_ind, cache, obs_f, sol_acc, const_cov, obs_series, vrows, axs, row_map, i, T)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
@@ -7459,7 +7541,7 @@ function _ll_rows_obs_rowwise(
 end
 
 # One HMM observation column of one row, specialized on the concrete `dist`/`y` types
-# (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
+# (a function barrier where they are not inferred). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
         dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_lost, ::Type{T_hmm}
@@ -7600,9 +7682,10 @@ function _ll_rows_hmm_adjoint(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}, behind::Bool = false
     ) where {F, C, SA, CC, OS, V, T}
-    obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
+    obs1, _ = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     col = _single_dt_hmm_col(obs1, obs_series)
-    col === nothing && return nothing
+    col === nothing && return T(NaN)
     return _ll_rows_hmm_adjoint_col(
         obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
         getproperty(obs1, typeof(col).parameters[1]), T, behind
@@ -7614,11 +7697,11 @@ function _ll_rows_hmm_adjoint_col(
         vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, behind::Bool
     ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
-    d1.Δt isa ForwardDiff.Dual && return nothing
+    d1.Δt isa ForwardDiff.Dual && return T(NaN)
     Q = d1.transition_matrix
     # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is
     # cheaper; it calls back with `behind` where it can differ from the Float64 filter.
-    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
+    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return T(NaN)
     K = d1.n_states
     n = length(vrows) - i_start + 1
     Δts = Vector{Float64}(undef, n)
@@ -7628,8 +7711,9 @@ function _ll_rows_hmm_adjoint_col(
     ems1 = d1.emission_dists
     Ems = Vector{typeof(ems1)}(undef, n)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for (t, i) in enumerate(rows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
@@ -7637,9 +7721,9 @@ function _ll_rows_hmm_adjoint_col(
             d isa _AdjCTHMM && d.transition_matrix === Q &&
                 d.Δt isa Real && !(d.Δt isa ForwardDiff.Dual) &&
                 d.propagation_mode === d1.propagation_mode && d.emission_dists isa typeof(ems1)
-        ) || return nothing
+        ) || return T(NaN)
         Δts[t] = Float64(d.Δt)
-        (isfinite(Δts[t]) && Δts[t] >= 0) || return nothing
+        (isfinite(Δts[t]) && Δts[t] >= 0) || return T(NaN)
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
     end
@@ -7689,15 +7773,16 @@ function _ll_rows_hmm_adjoint_col(
     ems1 = d1.emission_dists
     Ems = Vector{typeof(ems1)}(undef, n)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for (t, i) in enumerate(rows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
         (
             d isa _AdjDTHMM && d.transition_matrix isa M &&
                 d.emission_dists isa typeof(ems1)
-        ) || return nothing
+        ) || return T(NaN)
         Ps[t] = d.transition_matrix
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
@@ -7774,67 +7859,47 @@ function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
-    _rec_check(ctx.helpers, first(vrows))
-    # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
+    # Float64 too: one forward loop over collected rows instead of per-row HMM objects. NaN means
+    # that it does not apply: with `nothing`, Enzyme returned a gradient of zero.
     if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
-        r === nothing || return r
+        isnan(r) || return r
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for i in i_start:length(vrows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
         ok || break      # ll is -Inf
     end
     if T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[] && any(>(_hmm_lost_max(T)), last(fs))
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
-        r === nothing || return r
+        isnan(r) || return r
     end
     return ll
 end
 
-# HMM-capable continuation of the row loop, entered at the first row whose formulas
-# produce an HMM-family outcome distribution.
-function _loglikelihood_rows_hmm(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
-        sol_accessors, i_start::Int
-    )
-    model = get_model(dm)
-    ind = get_individuals(dm)[idx]
-    obs_rows = get_obs_rows(get_row_groups(dm))[idx]
-    const_cov = get_const_cov(ind)
-    obs_series = get_obs(get_series(ind))
-    vary_cache = cache.vary_cache === nothing ? nothing : cache.vary_cache[idx]
-    T_hmm = promote_type(eltype(θ), eltype(η_ind))
-    t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
-        nothing
-    if !_needs_rowwise_random_effects(dm, idx; obs_only = true)
-        # Row-constant formula context, hoisted like in `_loglikelihood_individual`.
-        pre = calculate_prede(model, θ, η_ind, const_cov)
+# HMM row loop for rowwise random effects, with the arguments of `_ll_rows_obs_rowwise`. The rows
+# before `i_start` only give the state.
+function _ll_rows_hmm_rowwise(
+        dm::DataModel, θ, η_ind, cache::_LLCache, obs_f::F, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, axs::AX, row_map::Matrix{Int}, i_start::Int, ::Type{T}
+    ) where {F, SA, CC, OS, V, AX, T}
+    fs = _hmm_filter_state(length(obs_series), T)
+    ll = zero(T)
+    st = nothing
+    for i in eachindex(vrows)
+        η_row = _row_re_gather(η_ind, axs, row_map, i)
         ctx = (;
-            fixed_effects = θ, random_effects = η_ind, prede = pre,
+            fixed_effects = θ, random_effects = η_row,
+            prede = calculate_prede(get_model(dm), θ, η_row, const_cov),
             helpers = cache.helpers, model_funs = cache.model_funs,
         )
-        sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-        vrows = vary_cache !== nothing ? vary_cache :
-            _build_vary_cache_individual(
-                get_vary(get_series(ind)), get_dyn(get_series(ind)), t_obs, length(obs_rows)
-            )
-        return _ll_rows_hmm(model.formulas.obs, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T_hmm)
-    end
-    # Rowwise random effects: per-row η selection and the dynamic formulas entry point.
-    fs = _hmm_filter_state(length(obs_series), T_hmm)
-    row_tmpl = _row_re_template(dm, idx, i_start, η_ind; obs_only = true)
-    ll = zero(T_hmm)
-    for i in i_start:length(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, t_obs) : vary_cache[i]
-        η_row = _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true)
-        obs = sol_accessors === nothing ?
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
+        i < i_start && continue
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
-        ok || return T_hmm(-Inf)
+        ok || return T(-Inf)
     end
     return ll
 end
@@ -8047,22 +8112,25 @@ _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
 
 # `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions, copula margins);
-# a saturated Dual Binomial is scored as there (#593), also inside a container (#604).
-# Every other distribution is plain `logpdf`.
+# a saturated Dual Binomial is scored as there (#593), also inside a container (#604), and so
+# is `y = 0` of a `Geometric`. Every other distribution is plain `logpdf`.
 @inline _outcome_logpdf(d, y) = logpdf(d, y)
-@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, _OutcomeContainer}, y)
+@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, Geometric, _OutcomeContainer}, y)
     v = _fast_logpdf(d, y)
     return v === nothing ? logpdf(d, y) : v
 end
+# At rate 0 (no exposure) the derivative of `logpdf` is 0 / 0, that of `-λ` is right.
+@inline _outcome_logpdf(d::Poisson{<:ForwardDiff.Dual}, y) =
+    iszero(y) && iszero(_primal(d.λ)) ? -d.λ : logpdf(d, y)
 
-# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Categorical and
+# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Poisson, Categorical and
 # MixtureModel (its weights, #604) through here (`_PROB_CHECKED_DISTS`). Float64 arguments
 # take the plain constructor; with Duals the argument check runs on the primal values (same
 # DomainError as Float64) and is skipped on the Duals, whose lexicographic order rejects a
 # saturated p = Dual(1.0, +ε).
 @inline _outcome_dist(D, args...) = D(args...)
 @inline function _outcome_dist(
-        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Categorical}},
+        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Poisson}, Type{Categorical}},
         args...
     )
     _any_dual(args...) || return D(args...)
@@ -8092,12 +8160,15 @@ struct _OutcomeCtor{D} end
 
 @inline function _fast_logpdf(dist::Poisson, y)
     λ = dist.λ
-    λ >= 0 || return -Inf
+    _primal(λ) >= 0 || return -Inf
     y < 0 && return -Inf
     y_int = floor(Int, y)
     y_int == y || return -Inf
     return _xlogy(y_int, λ) - λ - SpecialFunctions.logfactorial(y_int)
 end
+
+# `logpdf` adds `y * log(1 - p)`, which is NaN for `y = 0` at p = 1 (mean 0).
+@inline _fast_logpdf(dist::Geometric, y) = iszero(y) ? log(dist.p) : nothing
 
 @inline _fast_logpdf(dist::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, y::AbstractVector{<:Real}) =
     _logpdf_ad(dist, y)
@@ -8481,9 +8552,9 @@ function _loglikelihood_indices(
     θs = _twin_cast(cache, _symmetrize_psd_params(θ, get_fixed(get_model(dm))))
     # A shared NamedTuple η would otherwise be converted to a ComponentArray inside
     # EVERY `_loglikelihood_individual` call (measured 15× on simple models) —
-    # convert once up front. (Vector-of-NamedTuple elements are used once each, so
-    # they are left to the per-call guard.)
-    ηs = _twin_cast(cache, η isa NamedTuple ? ComponentArray(η) : η)
+    # convert once up front. So are the elements of a Vector of NamedTuples: `eltype` below
+    # needs their number type, which a NamedTuple with a vector entry does not give.
+    ηs = _twin_cast(cache, η isa NamedTuple ? ComponentArray(η) : eltype(η) <: NamedTuple ? map(ComponentArray, η) : η)
     cache_use = cache === nothing ?
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -8841,7 +8912,7 @@ end
     _check_re_correlation(dm_use, "compute_shrinkage")
 
     θ = get_params(res; scale = :untransformed)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm_use)
     re_names = get_re_names(get_random(get_model(dm_use)))
     dists_builder = create_random_effect_distribution(get_random(get_model(dm_use)))
     model_funs = get_model_funs(get_model(dm_use))

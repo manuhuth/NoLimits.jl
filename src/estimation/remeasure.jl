@@ -114,13 +114,17 @@ _transform_buffer_len(::AbstractREMeasure) = 0
 
 # Lower-Cholesky factor of a covariance. PDMat stores the pre-computed Cholesky —
 # extract it instead of recomputing (also the Dual-compatible route when `Σ.chol`
-# exists). Fallback: jittered Cholesky of the raw matrix; this path fails when θ
+# exists). A diagonal covariance (PDiagMat, ScalMat) has the SDs as factor; only a variance
+# of 0 gets the jitter, which is not small against the variance of an effect in small units.
+# Fallback: jittered Cholesky of the raw matrix; this path fails when θ
 # carries ForwardDiff.Dual tags and the covariance was built via PDMat (LAPACK) —
 # Phase 2 will add a custom Cholesky rule.
 function _lower_chol_from_cov(Σ)
     if Σ isa Distributions.PDMats.PDMat && isdefined(Σ, :chol)
         return Matrix(Σ.chol.L)
     end
+    isdiag(Σ) &&
+        return Matrix(Diagonal(map(v -> sqrt(iszero(_laplace_value(v)) ? v + 1.0e-12 : v), diag(Σ))))
     Σ_mat = Σ isa AbstractMatrix ? Σ : Matrix(Σ)
     return Matrix(cholesky(Symmetric(Σ_mat + 1.0e-12 * I)).L)
 end
@@ -206,12 +210,30 @@ Base.eltype(::CompositeRE{T}) where {T} = T
     u = clamp(u, floatmin(Float64), prevfloat(1.0))
     return Distributions.quantile(m, u)
 end
+# These families have a quantile for plain numbers only. Its partials follow from F(x) = u: every
+# step with the slope at the values makes one more order of them right.
+const _OwnQuantile = Union{Distributions.Gamma, Distributions.Beta, Distributions.TDist}
+function _marginal_transport(m::_OwnQuantile, z)
+    u = clamp(Distributions.cdf(Distributions.Normal(), z), floatmin(Float64), prevfloat(1.0))
+    T = promote_type(Distributions.partype(m), typeof(u))
+    T <: ForwardDiff.Dual || return Distributions.quantile(m, u)
+    m0 = Base.typename(typeof(m)).wrapper(map(_primal, Distributions.params(m))...; check_args = false)
+    x0 = Distributions.quantile(m0, _primal(u))
+    x, slope = convert(T, x0), Distributions.pdf(m0, x0)
+    slope > 0 || return x
+    for _ in 1:_dual_order(T)
+        r = exp(_cdf_log(m, x, Val(1))) - u
+        x -= (r - _primal(r)) / slope
+    end
+    return x
+end
+_marginal_transport(m::Distributions.AffineDistribution{<:Any, Distributions.Continuous, <:_OwnQuantile}, z) =
+    m.μ + m.σ * _marginal_transport(m.ρ, m.σ > 0 ? z : -z)
 
 # The random effect `dist` with the level info `info` has support ℝ^d.
 function _re_unbounded(dist, info)
     marg = _re_marginals(dist)
-    marg === nothing ||
-        return all(d -> Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf, marg)
+    marg === nothing || return all(d -> _re_unbounded(d, info), marg)
     # by value: a Dual scale times Inf has NaN partials, which ForwardDiff's == compares
     dist isa Distributions.ContinuousUnivariateDistribution &&
         return _laplace_value(Distributions.minimum(dist)) == -Inf && _laplace_value(Distributions.maximum(dist)) == Inf
@@ -650,16 +672,16 @@ function build_re_measure_from_batch(
                 has_npf = true
                 has_correction = true
                 let d = dist, ms = _re_marginals(dist)
-                    transport = z_k -> [
-                        _marginal_transport(ms[i], z_k[i])
-                            for i in eachindex(ms)
-                    ]
+                    # one number type for all marginals: only some may carry Duals of θ
+                    transport = z_k -> collect(
+                        promote(ntuple(i -> _marginal_transport(ms[i], z_k[i]), length(ms))...)
+                    )
                     push!(segment_fns, transport)
                     push!(
                         correction_fns,
                         z_k -> begin
                             η = transport(z_k)
-                            c = Distributions.logpdf(d, η) -
+                            c = _logpdf_ad(d, η) -
                                 sum(
                                 Distributions.logpdf(ms[i], η[i])
                                     for i in eachindex(ms)

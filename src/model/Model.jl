@@ -217,6 +217,10 @@ end
 function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::Vector{HelperDef})
     ex isa Symbol && return push!(smooth, ex)
     ex isa Expr || return smooth
+    if ex.head === :generator   # in `t > q for q in T`, `q` stands for `T`; not in `q in 1:length(T)`
+        specs = (s for a in ex.args[2:end] for s in (a.head === :filter ? a.args[2:end] : (a,)) if s.args[1] isa Symbol)
+        ex = _de_inline(ex, Dict{Symbol, Any}(s.args[1] => Meta.isexpr(s.args[2], :call) ? nothing : s.args[2] for s in specs))
+    end
     f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
     if ex.head === :comparison || f === :sign || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
         # not in a chain: `0 < t / λ < 1` also compares with 1
@@ -403,6 +407,20 @@ function _model_colliding_helpers(helpers_expr)
         (isdefined(Base, f) || isdefined(Distributions, f) || isdefined(@__MODULE__, f)) &&
             push!(names, f)
     end
+    return names
+end
+
+# The other names that a model calls as functions: dynamic covariates (`length(t)`) and the
+# `function_name` of a parameter. The blocks get these to put them before Base and NoLimits names.
+_model_function_names!(names, ex) = names
+function _model_function_names!(names, ex::Expr)
+    if ex.head === :kw && ex.args[1] === :function_name
+        ex.args[2] isa QuoteNode && push!(names, ex.args[2].value)
+    elseif ex.head === :(=) && ex.args[2] isa Expr && ex.args[2].head === :call &&
+            _macro_call_name(ex.args[2].args[1]) === :DynamicCovariate
+        push!(names, ex.args[1])
+    end
+    foreach(a -> _model_function_names!(names, a), ex.args)
     return names
 end
 
@@ -957,10 +975,14 @@ macro Model(block)
         _block_line_key(ln) for ex in (fixed_expr, cov_expr, random_expr, prede_expr)
             if ex !== nothing for ln in _block_body(ex).args
     )
+    funs = _model_function_names!(Set{Any}(), fixed_expr)
+    # a covariate only if an equation calls it with `t`, so that `max(x, 0.0)` stays the function of Base
+    timed = _de_collect_time_calls(de_expr, Set{Symbol}())
+    de_funs = union(funs, intersect(_model_function_names!(Set{Any}(), cov_expr), timed))
     random_block, prede_block, de_block, initial_block =
-        map((random_block, prede_block, de_block, initial_block)) do blk
+        map((random_block, prede_block, de_block, initial_block), (funs, funs, de_funs, funs)) do blk, called
         blk = _model_rename_helper_calls(blk, helper_clash)
-        blk isa Expr && blk.head == :macrocall ? Expr(:macrocall, blk.args..., declared) : blk
+        blk isa Expr && blk.head == :macrocall ? Expr(:macrocall, blk.args..., declared, called) : blk
     end
 
     helpers_var = gensym(:helpers)
@@ -1211,9 +1233,19 @@ end
 # A line `name = nothing` removes `name` from the merged block. The literal `nothing`
 # on a right-hand side parses to the Symbol `:nothing` (not the value `nothing`).
 function _is_removal(ln)
-    return ln isa Expr && ln.head == :(=) && length(ln.args) == 2 &&
-        (ln.args[2] === :nothing || ln.args[2] === nothing)
+    ln isa Expr || return false
+    rhs = ln.head == :(=) && length(ln.args) == 2 ? ln.args[2] :
+        ln.head == :call && length(ln.args) == 3 && ln.args[1] === :~ ? ln.args[3] : missing
+    return rhs === :nothing || rhs === nothing
 end
+
+# `x` also names the equation `D(x) ~ ...` and the elements `x[k]` of a vector state.
+function _removes(k, q)
+    name = q isa Tuple && q[1] === :D ? q[2] : q
+    return name === k || (name isa Tuple && name[1] === k)
+end
+
+_removal_error(ln, head) = error("`$(ln)` in @$(head) removes nothing: the base model has no entry of this name.")
 
 # Rebuild a `@head begin body end` macrocall from a body block.
 function _wrap_block(head::Symbol, body::Expr)
@@ -1225,7 +1257,7 @@ function _strip_removals(macrocall::Expr, head::Symbol)
     body = Expr(:block)
     for ln in _block_body(macrocall).args
         ln isa LineNumberNode && continue
-        _is_removal(ln) && continue
+        _is_removal(ln) && _removal_error(ln, head)
         push!(body.args, ln)
     end
     return _wrap_block(head, body)
@@ -1261,7 +1293,9 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
         ln isa LineNumberNode && continue
         if _is_removal(ln)
             k = _block_line_key(ln)
-            haskey(index, k) && (entries[index[k]] = (k, nothing))
+            ks = haskey(index, k) ? Any[k] : Any[q for q in keys(index) if _removes(k, q)]
+            isempty(ks) && _removal_error(ln, head)
+            foreach(q -> entries[index[q]] = (q, nothing), ks)
             continue
         end
         upsert!(ln)
@@ -1312,7 +1346,7 @@ function _extend_model(base, new_src::NamedTuple, mod::Module)
         merged === nothing || push!(combined.args, merged)
     end
     full = Expr(:macrocall, Symbol("@Model"), LineNumberNode(0, Symbol("@Model")), combined)
-    return Core.eval(mod, full)
+    return set_solver_config(Core.eval(mod, full), get_solver_config(base))
 end
 
 """
@@ -1320,7 +1354,8 @@ end
 
 Extension form of [`@Model`](@ref): build a new model from an existing `base` model,
 overriding only the sub-blocks supplied in the `begin ... end` body. Sub-blocks not
-mentioned are inherited verbatim from `base`.
+mentioned are inherited verbatim from `base`, as is its solver configuration
+([`set_solver_config`](@ref)).
 
 Within an overridden block, entries are merged **by name** (the left-hand side of each
 declaration):

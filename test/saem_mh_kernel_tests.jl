@@ -276,6 +276,72 @@ end
     end
     @test lastp.n_accept > 0.1 * lastp.n_total
     @test abs(sum(draws) / length(draws) - m1 / W) < 0.03
+
+    # Kernels 2 and 3 of SaemixMH, each alone: they changed single entries, which left the simplex,
+    # so that the chain never moved.
+    for kernels in ((; n_kern1 = 0, n_kern3 = 0), (; n_kern1 = 0, n_kern2 = 0))
+        s, st, _ = NoLimits._mcem_sample_batch(
+            dm_dir, infos_dir[1], θ_dir, cc_dir, cache_dir, SaemixMH(; kernels...),
+            (n_samples = 10_000,), MersenneTwister(3), [:η], true, nothing
+        )
+        @test st.n_accept > 0.1 * st.n_total
+        @test mean(s[1, :]) ≈ m1 / W atol = 0.03
+        @test all(≈(1), sum(s; dims = 1))
+    end
+
+    # A rare last entry, the reference of the log-ratios, while the data fix the others (η[1] = η[2]):
+    # η[3] ~ Beta(0.3, 4 + 3 - 1). Steps of single log-ratios left it where it started.
+    dm_rare = DataModel(model_dir, DataFrame(ID = 1, t = 0.0:2.0, y = 0.0); primary_id = :ID, time_col = :t)
+    _, infos_rare, cc_rare = NoLimits.build_re_batch_infos(dm_rare, NamedTuple())
+    θ_rare = copy(θ_dir)
+    θ_rare.α = [4.0, 3.0, 0.3]
+    θ_rare.σ = 1.0e-3
+    s, _, _ = NoLimits._mcem_sample_batch(
+        dm_rare, infos_rare[1], θ_rare, cc_rare, NoLimits.build_ll_cache(dm_rare),
+        SaemixMH(; n_kern1 = 0, n_kern3 = 0), (n_samples = 10_000,), MersenneTwister(3), [:η], true, nothing
+    )
+    @test mean(<(median(Beta(0.3, 6.0))), s[3, :]) ≈ 0.5 atol = 0.1
+end
+
+# `InverseGamma` raises an error outside its support, and the model takes the square root of the effect.
+# Proposals v <= 0 are rejected: in the block of both effects, and where two individuals share v.
+@testset "E-step proposals outside the support of a random effect" begin
+    model = @Model begin
+        @fixedEffects begin
+            ω = RealNumber(0.5, scale = :log)
+            α = RealNumber(3.0, scale = :log)
+            β = RealNumber(1.0, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+            v = RandomEffect(InverseGamma(α, β); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η, sqrt(v))
+        end
+    end
+    θ = get_θ0_untransformed(NoLimits.get_fixed(model))
+    y = [0.3, -0.4, 0.9, 0.1]
+    # exact posterior of log v: η integrated in closed form, then a sum over a grid
+    lv = range(-6.0, 6.0; length = 1201)
+    py(z, v) = pdf(MvNormal(zeros(length(z)), v * I + fill(0.25, length(z), length(z))), z)
+    for ID in ([1, 1, 1, 1], [1, 1, 2, 2])
+        w = [exp(u) * pdf(InverseGamma(3.0, 1.0), exp(u)) * prod(i -> py(y[ID .== i], exp(u)), unique(ID)) for u in lv]
+        dm = DataModel(model, DataFrame(; ID, SITE = "a", t = 0.0:3.0, y); primary_id = :ID, time_col = :t)
+        _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        cache = NoLimits.build_ll_cache(dm)
+        for sampler in (SaemixMH(n_kern1 = 0), AdaptiveNoLimitsMH())
+            NoLimits._WARNED_NUMERIC_ERROR[] = false
+            s, st, _ = @test_logs min_level = Base.CoreLogging.Warn NoLimits._mcem_sample_batch(
+                dm, only(infos), θ, cc, cache, sampler, (n_samples = 10_000,), MersenneTwister(1), [:η, :v], true, nothing
+            )
+            sampler isa SaemixMH && @test length(st.blocks) == (allequal(ID) ? 1 : 0)
+            @test mean(log, s[end, :]) ≈ sum(w .* lv) / sum(w) atol = 0.06
+        end
+    end
 end
 
 @testset "AdaptiveNoLimitsMH LogNormal RE" begin

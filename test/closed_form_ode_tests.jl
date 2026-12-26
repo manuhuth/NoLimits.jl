@@ -107,6 +107,15 @@ end
     @test NoLimits.loglikelihood(dm2_dense, θ2, ComponentArray(); cache = c2) ≈
         NoLimits.loglikelihood(dm2, θ2, ComponentArray()) rtol = 1.0e-12
 
+    # Beside a large input the rates keep their digits (cells per litre).
+    θ_cells = ComponentArray([0.5, 0.3, 2.0e13, 1.0], getaxes(θ2))
+    acc = NoLimits._simulate_sol_accessors(dm2, 1, θ_cells, ComponentArray())
+    @test acc.x1(2.0) ≈ exp(-1.0) rtol = 1.0e-13
+    @test acc.x2(2.0) ≈ 2.0e13 / 0.3 * (1 - exp(-0.6)) + 0.5 * exp(-0.6) rtol = 1.0e-13
+    # for a part of the system without leaving the domain of the other equations
+    half(u, _, _) = [2.0e13 - 0.3 * u[1], sqrt(1.0e9 - u[1])]
+    @test NoLimits._cf_system(half, nothing, 1:1, 2, Float64, 0.0)[1][1] ≈ -0.3 rtol = 1.0e-8
+
     df = _cf_diag2_df()
     cf_plan(m) = get_closed_form_plan(DataModel(m, df; primary_id = :ID, time_col = :t))
     ineligible(m) = !cf_plan(m).eligible
@@ -210,6 +219,11 @@ end
     for (A, x0, Δ) in ((chain8, ones(8), 29.0), ([-3.0e5 0.02 0.5; 1.0e5 -0.02 0; 2.0e5 0 -0.5], [1.0, 0.0, 0.0], 20.0))
         b = [1.0; zeros(length(x0) - 1)]
         @test NoLimits._cf_propagate(:newton, A, b, x0, Δ) ≈ NoLimits._cf_propagate(:linear, A, b, x0, Δ) rtol = 1.0e-9
+        # cells instead of 1e13 cells: a large input leaves the rates and their derivatives their digits
+        x(mode, U) = s -> NoLimits._cf_propagate(mode, A .* exp(s), U .* b, U .* x0, Δ) ./ U
+        for mode in (:newton, :linear), g in (f -> f(0.0), f -> ForwardDiff.derivative(f, 0.0))
+            @test g(x(mode, 2.0e13)) ≈ g(x(mode, 1.0)) rtol = 1.0e-7
+        end
     end
     # eigenvalues that differ by up to 1e10 (a far start can lead there): determinant, and the
     # trace of the system in which the first two states have merged

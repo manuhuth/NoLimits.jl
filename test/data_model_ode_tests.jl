@@ -612,9 +612,10 @@ end
             a = RealNumber(0.25)
             σ = RealNumber(0.35)
             ζ = NNParameters(chain; function_name = :NN2, calculate_se = false)
-            Γ = SoftTreeParameters(2, 2; function_name = :ST2, calculate_se = false)
+            # names that Base or Distributions also define, as the covariate `length`
+            Γ = SoftTreeParameters(2, 2; function_name = :rate, calculate_se = false)
             sp = SplineParameters(
-                knots; function_name = :SP2, degree = 2, calculate_se = false
+                knots; function_name = :scale, degree = 2, calculate_se = false
             )
         end
 
@@ -622,30 +623,32 @@ end
             t = Covariate()
             x = ConstantCovariateVector([:Age, :BMI]; constant_on = :ID)
             w = DynamicCovariate(; interpolation = CubicSpline)
-            z = DynamicCovariate(; interpolation = LinearInterpolation)
+            length = DynamicCovariate(; interpolation = LinearInterpolation)
+            max = DynamicCovariate(; interpolation = LinearInterpolation)
         end
 
         @randomEffects begin
-            η_id = RandomEffect(Normal(0.0, 1.0); column = :ID)
+            η_id = RandomEffect(Normal(scale(x.Age / 100, sp), 1.0); column = :ID)
             η_site = RandomEffect(Normal(0.0, 1.0); column = :SITE)
             η_year = RandomEffect(Normal(0.0, 1.0); column = :YEAR)
         end
 
         @preDifferentialEquation begin
-            pre = NN2([x.Age, x.BMI], ζ)[1] + ST2([x.Age, x.BMI], Γ)[1] +
-                SP2(x.BMI / 50, sp) + η_id
+            pre = NN2([x.Age, x.BMI], ζ)[1] + rate([x.Age, x.BMI], Γ)[1] +
+                scale(x.BMI / 50, sp) + η_id
         end
 
         @DifferentialEquation begin
-            D(x1) ~ -a * x1 + pre + w(t) + z(t) + η_site + η_year
+            # `max` is no covariate here: no equation calls it with `t`
+            D(x1) ~ -a * max(x1, 0.0) + pre + w(t) + length(t) + η_site + η_year
         end
 
         @initialDE begin
-            x1 = 1.0
+            x1 = 1.0 + scale(x.BMI / 50, sp)
         end
 
         @formulas begin
-            y ~ Normal(x1(t) + z(t), σ)
+            y ~ Normal(x1(t) + length(t) + 0.0 * max(t), σ)
         end
     end
 
@@ -657,7 +660,8 @@ end
         Age = [35.0, 35.0, 35.0, 45.0, 45.0, 45.0],
         BMI = [22.0, 22.0, 22.0, 28.0, 28.0, 28.0],
         w = [0.2, 0.45, 0.6, 0.1, 0.3, 0.4],
-        z = [0.1, 0.15, 0.2, 0.05, 0.1, 0.15],
+        length = [0.1, 0.15, 0.2, 0.05, 0.1, 0.15],
+        max = [30.0, 31.0, 29.0, 30.0, 31.0, 29.0],
         y = [1.0, 0.98, 0.95, 1.05, 1.02, 1.0]
     )
 
@@ -701,6 +705,7 @@ end
 
     ind = get_individual(dm, 1)
     θ = get_θ0_untransformed(model_saveat.fixed.fixed)
+    θ.sp .= 1.0:length(θ.sp)
     η = ComponentArray((η_id = 0.05, η_site = -0.02, η_year = 0.01))
     const_covariates_i = ind.const_cov
 
@@ -717,6 +722,14 @@ end
     compiled = get_de_compiler(model_saveat.de.de)(pc)
 
     u0 = calculate_initial_state(model_saveat, θ, η, const_covariates_i)
+    # Every block calls `length`, `rate` and `scale` of the model.
+    funs = get_model_funs(model_saveat)
+    sp(v) = funs.scale(v, θ.sp)
+    re_dists = create_random_effect_distribution(model_saveat.random.random)(θ, const_covariates_i, funs, NamedTuple())
+    @test mean(re_dists.η_id) ≈ sp(0.35)
+    @test pre.pre ≈ funs.NN2([35.0, 22.0], θ.ζ)[1] + funs.rate([35.0, 22.0], θ.Γ)[1] + sp(0.44) + 0.05
+    @test u0 ≈ [1.0 + sp(0.44)]
+    @test get_de_f(model_saveat.de.de)([2.0], compiled, 0.25) ≈ [-0.25 * 2.0 + pre.pre + w_ref(0.25) + 0.125 - 0.02 + 0.01]
     prob = ODEProblem(get_de_f!(model_saveat.de.de), u0, ind.tspan, compiled)
     sol = solve(prob, Tsit5(); saveat = ind.saveat, save_everystep = false, dense = false)
     sol_accessors = get_de_accessors_builder(model_saveat.de.de)(sol, compiled)

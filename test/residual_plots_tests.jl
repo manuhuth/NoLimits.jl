@@ -536,13 +536,19 @@ end
         end
         @formulas begin
             ycau ~ Cauchy(a, 1.0)
+            yt ~ a + TDist(2.0)
         end
     end
-    df = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), ycau = [0.1, -0.4, 1.2, 0.3, -2.0, 0.5])
+    df = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), ycau = [0.1, -0.4, 1.2, 0.3, -2.0, 0.5], yt = [0.1, -0.4, 1.2, 0.3, -2.0, 0.5])
     res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.MLE(; optim_kwargs = (maxiters = 1,)))
     @test_throws r"no finite mean" plot_dv_pred(res)
     @test_throws r"no finite mean" plot_dv_ipred(res)
     @test_throws r"no finite mean" plot_wres_pred(res)
+    # a t outcome with 2 degrees of freedom has a mean but no finite standard deviation
+    @test length(_gof_points(plot_dv_pred(res; observable = :yt))) == 6
+    @test_throws r"no finite standard deviation" plot_wres_pred(res; observable = :yt)
+    car = CAR1(0.0, 0.5, 1.0, 0.0; noise = 0.3)
+    @test std(car) == sqrt(var(car))
 end
 
 @testset "predict re_mode (population/ebe/reestimate/marginal)" begin
@@ -1040,4 +1046,149 @@ end
     fig_empty = _ext._plot_residuals_df(rdf_empty; metric = :logscore)
     @test isempty(axes_of(fig_empty))
     @test labels_of(fig_empty) == ["No residual data to plot."]
+end
+
+@testset "MCMC random effects are matched by level, not by position" begin
+    res = fx_mcmc_re()
+    model = fx_re_prior_model()
+    mk(d) = DataModel(model, d; primary_id = :ID, time_col = :t)
+    df = fx_re_df()
+    own = get_random_effects(res).η
+    sub = get_random_effects(mk(df[df.ID .>= 3, :]), res).η
+    @test sub.η_1 ≈ own.η_1[3:6]
+    pinned = get_random_effects(res; constants_re = (; η = Dict(1 => -4.0))).η
+    @test pinned.η_1 ≈ [-4.0; own.η_1[2:6]]
+    @test_throws r"not a level of the fit" get_random_effects(mk(DataFrames.transform(df, :ID => ByRow(i -> i + 100) => :ID)), res)
+
+    fit_pin = fit_model(
+        fx_re_prior_dm(), NoLimits.MCMC(; turing_kwargs = (n_samples = 20, n_adapt = 10, progress = false));
+        constants_re = (; η = Dict(3 => 0.7)), rng = Xoshiro(2)
+    )
+    @test get_random_effects(fit_pin; include_constants = false).η.ID == [1, 2, 4, 5, 6]
+    @test get_random_effects(fit_pin).η.η_1[3] == 0.7
+    # a level pinned by the fit keeps its value when the call pins another one
+    g = get_random_effects(fit_pin; constants_re = (; η = Dict(1 => -4.0))).η.η_1
+    @test g[[1, 3]] == [-4.0, 0.7]
+
+    # the population distribution needs no level of the fit
+    curves(fig) = [
+        pl[1][] for ax in fig.content if ax isa CairoMakie.Makie.Axis
+            for pl in ax.scene.plots if pl isa CairoMakie.Makie.Lines
+    ]
+    dm_new = mk(DataFrames.transform(df, :ID => ByRow(i -> i + 100) => :ID))
+    own_pdf = curves(plot_random_effects_pdf(res))
+    @test !isempty(own_pdf) && curves(plot_random_effects_pdf(res; dm = dm_new)) == own_pdf
+    no3 = mk(df[df.ID .!= 3, :])
+    @test plot_random_effects_pdf(fit_pin; dm = no3) !== nothing
+    @test plot_random_effect_pit(fit_pin; dm = no3) !== nothing
+end
+
+@testset "diagnostics use the solver options of the fit" begin
+    # a numerical solve: the closed form of the fixture does not depend on tolerances
+    model = set_solver_config(fx_ode_model(); saveat_mode = :saveat, closed_form = :off)
+    df = DataFrames.transform(fx_ode_df(), :t => (t -> 8 .* t) => :t)
+    res = fit_model(
+        DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Laplace(; optim_kwargs = (maxiters = 2,));
+        ode_kwargs = (; adaptive = false, dt = 8.0)
+    )
+    rdf = get_residuals(res; residuals = [:raw])
+    default = get_residuals(res; residuals = [:raw], ode_kwargs = NamedTuple())
+    @test maximum(abs.(rdf.fitted .- default.fitted)) > 1.0e-3
+    ipred = _gof_points(plot_dv_ipred(res))
+    ref = sort(collect(zip(Float64.(rdf.y), Float64.(rdf.fitted))))
+    @test maximum(abs(a[2] - b[2]) for (a, b) in zip(ipred, ref)) < 1.0e-5
+    pts = [
+        Float64(p[2]) for ax in plot_residuals(res; residual = :raw).content if ax isa CairoMakie.Makie.Axis
+            for pl in ax.scene.plots if pl isa CairoMakie.Makie.Scatter for p in pl[1][]
+    ]
+    @test sort(pts) ≈ sort(Float64.(rdf.res_raw)) atol = 1.0e-5
+
+    # a cache keeps the solutions it was built with
+    fitted(x; kwargs...) = get_residuals(x; residuals = [:raw], kwargs...).fitted
+    @test fitted(get_data_model(res); cache = build_plot_cache(res)) ≈ rdf.fitted
+    other = build_plot_cache(res; ode_kwargs = NamedTuple())
+    @test fitted(res; cache = other) ≈ default.fitted
+    @test_throws r"ode_kwargs cannot be combined with cache" fitted(res; cache = other, ode_kwargs = (; dt = 1.0))
+end
+
+@testset "plot cache keeps its parameters and its data" begin
+    res = fx_laplace()
+    p = get_params(res; scale = :untransformed)
+    a = p.a + 3
+    df = fx_re_df()
+    # closed form posterior mode of η at the overridden a
+    η = [p.ω^2 * sum(g.y .- a) / (3 * p.ω^2 + p.σ^2) for g in groupby(df, :ID)]
+    ref = a .+ repeat(η, inner = 3)
+    @test get_residuals(res; params = (a = a,), residuals = [:raw]).fitted ≈ ref atol = 1.0e-5
+    cache = build_plot_cache(res; params = (a = a,))
+    @test get_residuals(res; cache = cache, residuals = [:raw]).fitted ≈ ref atol = 1.0e-5
+    @test get_residuals(fx_re_dm(); cache = cache, residuals = [:raw]).fitted ≈ ref atol = 1.0e-5
+
+    other = DataFrames.transform(df, :ID => ByRow(i -> i + 10) => :ID, :y => ByRow(y -> y + 10) => :y)
+    dm_other = DataModel(fx_re_model(), other; primary_id = :ID, time_col = :t)
+    out = get_residuals(res; cache = build_plot_cache(res; dm = dm_other), residuals = [:raw])
+    @test out.id == other.ID
+    @test out.y == other.y
+    @test_throws r"dm cannot be combined with cache" get_residuals(dm_other; cache = cache)
+    @test_throws r"dm cannot be combined with cache" plot_residuals(dm_other; cache = cache)
+end
+
+@testset "posterior-draw fits: cache and predict keywords are not silently ignored" begin
+    res = fx_mcmc()
+    cache = build_plot_cache(res; params = (a = 21.0,), mcmc_draws = 3)
+    @test_logs (:warn, r"does not use") match_mode = :any get_residuals(res; cache = cache, mcmc_draws = 3)
+    w = size(NoLimits.get_chain(res), 1) - 1
+    df = fx_nore_df()
+    last_draw = get_residuals(res; mcmc_warmup = w, residuals = [:raw])
+    @test NoLimits.predict(res, df; mcmc_warmup = w).prediction ≈ last_draw.fitted
+    @test_throws ArgumentError NoLimits.predict(res, df; mcmc_draws = 1)
+end
+
+@testset "data without the level pinned by the fit, and persons without observations" begin
+    res = fx_constre_laplace()
+    df = fx_constre_df()
+    dm = DataModel(fx_constre_model(), df[df.ID .!= :B, :]; primary_id = :ID, time_col = :t)
+    @test nrow(get_random_effects(dm, res).η) == 2
+    @test plot_fits(res; dm = dm) !== nothing
+    @test plot_vpc(res; dm = dm, n_simulations = 3) !== nothing
+    @test get_laplace_random_effects(dm, res).η.ID == [:A, :C]
+    @test nrow(sample_random_effects(dm, res; n_samples = 2, rng = Xoshiro(1)).η) == 4
+    p = get_params(res; scale = :untransformed)
+    ll_B = sum(logpdf.(Normal(p.a, p.σ), df.y[df.ID .== :B]))   # its random effect is fixed at 0
+    @test get_loglikelihood(dm, res) ≈ get_loglikelihood(res) - ll_B
+    @test get_marginal_likelihood(dm, res) ≈ get_marginal_likelihood(res) - ll_B
+    per = complete_data_loglikelihood_per_individual(res; individuals = [:A, :C])
+    @test complete_data_loglikelihood_per_individual(dm, res).complete_data_loglikelihood ≈ per.complete_data_loglikelihood
+    @test complete_data_loglikelihood(dm, res) ≈ sum(per.complete_data_loglikelihood)
+
+    # three persons: the one without observations has a facet column of its own
+    ev = DataFrames.transform(filter(:ID => <=(3), fx_re_df()), :ID => ByRow(i -> i == 1 ? 1 : 0) => :EVID)
+    ev.y = [i == 1 ? missing : y for (i, y) in zip(ev.ID, ev.y)]
+    ev.AMT .= 0.0
+    ev.RATE .= 0.0
+    ev.CMT .= 1
+    dm_ev = DataModel(fx_re_model(), ev; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT)
+    @test plot_fits(fx_laplace(); dm = dm_ev) !== nothing
+    @test plot_fits_comparison([fx_laplace(), fx_laplace()]; dm = dm_ev) !== nothing
+    @test plot_vpc(fx_laplace(); dm = dm_ev, n_simulations = 3) !== nothing
+end
+
+@testset "PIT is randomized at the bound of a mixture of censored distributions" begin
+    parts = [Normal(0.0, 1.0), Normal(1.0, 1.0)]
+    d = MixtureModel([censored(c; lower = 0.0) for c in parts], [0.5, 0.5])
+    mass = sum(cdf.(parts, 0.0)) / 2
+    rng = Xoshiro(1)
+    pit = [NoLimits._pit_from_dist(d, 0.0; rng = rng) for _ in 1:4000]
+    @test all(0 .<= pit .<= mass)
+    @test sum(pit) / length(pit) ≈ mass / 2 atol = 0.01
+    # the end of the support that is not a censoring bound has no mass
+    d0 = MixtureModel([censored(Normal(-1.0, 1.0); upper = 0.0), censored(Exponential(1.0); upper = 5.0)], [0.5, 0.5])
+    @test NoLimits._pit_mass(d0, 0.0) ≈ cdf(Normal(), -1.0) / 2
+    @test NoLimits._pit_from_dist(censored(Uniform(0.0, 1.0); lower = 0.3), 1.0; rng = rng) == 1.0
+end
+
+@testset "random-effect panels name the grouping column of the effect" begin
+    fig = plot_random_effect_distributions(fx_mg_laplace(); re_names = :η_site)
+    titles = [string(l.text[]) for l in fig.content if l isa CairoMakie.Makie.Label]
+    @test any(contains("SITE="), titles) && !any(contains("ID="), titles)
 end

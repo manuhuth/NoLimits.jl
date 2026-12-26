@@ -844,6 +844,9 @@ end
         cb = (state, args...) -> (calls[] += 1; calls[] == 1 && error("first call"); false)
         n2 = get_notes(fit_model(dm, GHQuadrature(level = 2, laplace_start = true, optim_kwargs = (; callback = cb, maxiters = 2)))).laplace_start
         @test !n2.used && isnan(n2.laplace_objective) && n2.laplace_iterations === missing
+        # a refit with the level that :auto stores for batches of two or more effects
+        mt = GHQuadrature(level = NoLimits._GHQTensorLevel(2), laplace_start = true)
+        @test get_objective(fit_model(dm, mt)) ≈ get_objective(r1) rtol = 1.0e-10
     end
 
     @testset "NelderMead outer optimizer" begin

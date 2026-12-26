@@ -29,14 +29,6 @@ function _resolve_re_names(dm::DataModel, re_names)
     return re_list
 end
 
-function _fit_constants_re(res::FitResult)
-    if hasproperty(res, :fit_kwargs)
-        kw = get_fit_kwargs(res)
-        return haskey(kw, :constants_re) ? getfield(kw, :constants_re) : NamedTuple()
-    end
-    return NamedTuple()
-end
-
 function _filter_re_without_covariates(res::FitResult, re_list)
     usage = get_re_covariate_usage(res)
     out = Symbol[]
@@ -93,7 +85,7 @@ end
 
 function _ebe_by_level(dm::DataModel, res::FitResult, re::Symbol)
     # Skip fixed levels from constants_re to avoid empty bstars for those levels.
-    constants_re = _fit_constants_re(res)
+    constants_re = _res_constants_re(res, NamedTuple(), dm)
     re_df = get_random_effects(
         dm, res; constants_re = constants_re, flatten = true, include_constants = false
     )
@@ -134,7 +126,7 @@ end
 function _ebe_by_level_mcmc(
         dm::DataModel, res::FitResult, re::Symbol, mcmc_draws::Int, rng::AbstractRNG
     )
-    constants_re = _fit_constants_re(res)
+    constants_re = _res_constants_re(res, NamedTuple(), dm)
     θ_draws, η_draws, _ = _posterior_drawn_params(
         res, dm, constants_re, NamedTuple(), mcmc_draws, rng
     )
@@ -152,7 +144,9 @@ function _ebe_by_level_mcmc(
         end
     end
     out = Dict{Any, Vector{Float64}}()
+    fixed = _chain_fixed_re(res, dm, constants_re)
     for (lvl, s) in sums
+        haskey(fixed, re) && haskey(fixed[re], lvl) && continue
         out[lvl] = s ./ counts[lvl]
     end
     dim = isempty(out) ? 1 : length(first(values(out)))

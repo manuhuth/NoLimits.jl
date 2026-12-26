@@ -190,6 +190,7 @@ function _plot_fits_comparison_impl(
     for i in inds
         ind = get_individuals(dm_ref)[i]
         obs_rows = get_obs_rows(get_row_groups(dm_ref))[i]
+        isempty(obs_rows) && continue
         x_obs = _get_x_values(dm_ref, ind, obs_rows, x_axis_feature)
         y_obs = getfield(get_obs(get_series(ind)), obs_name)
         panel = _individual_panel(dm_ref, i)
@@ -498,7 +499,7 @@ function plot_dv_pred(
     specs = map(panels_spec) do (m, label)
         dv, pred, _ = _collect_pred_series(
             dm, obs_name, θ, η_pred;
-            marginal = m, n_marginals = n_marginals, fn = "plot_dv_pred"
+            marginal = m, n_marginals = n_marginals, fn = "plot_dv_pred", need_sigma = false, ode = _fit_ode_options(res)
         )
         isempty(dv) &&
             error("No non-missing observations found for observable :$(label).")
@@ -554,7 +555,7 @@ function plot_dv_ipred(
     dm = _get_dm(res, dm)
     obs_name = _get_observable(dm, observable)
     θ = get_params(res; scale = :untransformed)
-    constants_re = _res_constants_re(res, NamedTuple())
+    constants_re = _res_constants_re(res, NamedTuple(), dm)
     mcmc_draws >= 1 || error("mcmc_draws must be >= 1.")
     η_ebe = _default_random_effects(res, dm, constants_re, θ, rng, mcmc_draws)
 
@@ -564,7 +565,7 @@ function plot_dv_ipred(
     specs = map(panels_spec) do (m, label)
         dv, ipred = _collect_ipred_series(
             dm, obs_name, θ, η_ebe;
-            marginal = m, n_marginals = n_marginals, fn = "plot_dv_ipred"
+            marginal = m, n_marginals = n_marginals, fn = "plot_dv_ipred", ode = _fit_ode_options(res)
         )
         isempty(dv) &&
             error("No non-missing observations found for observable :$(label).")
@@ -623,7 +624,7 @@ function plot_wres_pred(
     specs = map(panels_spec) do (m, label)
         dv, pred, sigma = _collect_pred_series(
             dm, obs_name, θ, η_pred;
-            marginal = m, n_marginals = n_marginals, fn = "plot_wres_pred"
+            marginal = m, n_marginals = n_marginals, fn = "plot_wres_pred", ode = _fit_ode_options(res)
         )
         isempty(dv) &&
             error("No non-missing observations found for observable :$(label).")

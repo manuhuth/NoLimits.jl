@@ -12,7 +12,22 @@ using NoLimits.ForwardDiff: Dual
 using Distributions: Distributions, ContinuousUnivariateDistribution,
     DiscreteUnivariateDistribution
 
-NoLimits._re_marginals(d::SklarDist) = d.m
+# without truncation bounds at ±Inf, which make partials NaN
+NoLimits._re_marginals(d::SklarDist) = map(NoLimits._trunc_finite, d.m)
+
+# `logpdf` of Copulas for Duals: with these marginals, and with the cdf of NoLimits for the
+# families that have none.
+function NoLimits._logpdf_ad(d::SklarDist, x::AbstractVector{<:Real})
+    own = any(m -> m isa Union{NoLimits._OwnCdf, Distributions.Truncated}, d.m) &&
+        (NoLimits._has_dual(d) || any(v -> v isa Dual, x))
+    own && length(x) == length(d) || return Distributions.logpdf(d, x)
+    ms, xs = NoLimits._re_marginals(d), ntuple(i -> x[i], Val(length(d.m)))
+    lp = sum(map(Distributions.logpdf, ms, xs))
+    isfinite(lp) || return lp
+    return lp + Distributions.logpdf(d.C, collect(promote(map(_margin_cdf, ms, xs)...)))
+end
+_margin_cdf(m, x) = clamp(Distributions.cdf(m, x), 0, 1)
+_margin_cdf(m::NoLimits._OwnCdf, x) = exp(NoLimits._cdf_log(m, x, Val(1)))
 
 # Copulas' logpdf adds marginal logpdfs to the copula log-density, which is a density
 # only for continuous margins. With discrete margins the likelihood is the copula mass
@@ -35,6 +50,10 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
         throw(ArgumentError("SklarDist outcomes with discrete marginals need θ >= 0 for a ClaytonCopula in more than two dimensions (got θ = $(_primal(C.G.θ))). $_DISCRETE_SUPPORTED"))
     length(y) == length(ms) ||
         throw(DimensionMismatch("SklarDist of length $(length(ms)) evaluated at a vector of length $(length(y))"))
+    if !all(_whole_support, ms)
+        cells = map(_whole_cell, ms, Tuple(y))
+        return NoLimits._fast_logpdf(SklarDist(C, map(first, cells)), [last(c) for c in cells])
+    end
     all(i -> Distributions.insupport(ms[i], y[i]), eachindex(ms)) || return -Inf
     # Under independence the cell mass is the product of the pmfs; the inclusion-exclusion
     # sum of cdf products cancels for cells in the upper tails.
@@ -64,6 +83,22 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
         (lp === nothing || !isfinite(_primal(lp))) || return lp
     end
     return log(max(p, zero(p)))
+end
+
+# The cells are built in steps of 1. A copula does not change when a margin is relabelled in
+# increasing order, so a DiscreteNonParametric on any other grid is scored on 1, 2, ....
+_whole_support(m) = true
+_whole_support(m::Union{Distributions.DiscreteNonParametric, Distributions.Dirac}) = all(isinteger, Distributions.support(m))
+_whole_support(m::NoLimits._OutcomeContainer) = all(_whole_support, NoLimits._outcome_parts(m))
+_whole_support(m::NoLimits._DiscreteAffine) = isinteger(m.μ) && isinteger(m.σ) && _whole_support(m.ρ)
+_whole_support(m::Distributions.Censored) = _whole_support(m.uncensored) &&
+    all(b -> b === nothing || isinf(b) || isinteger(b), (m.lower, m.upper))
+function _whole_cell(m, y)
+    _whole_support(m) && return m, y
+    m isa Distributions.DiscreteNonParametric ||
+        throw(ArgumentError("SklarDist outcomes with discrete marginals need marginals on whole numbers or of type DiscreteNonParametric; got $(nameof(typeof(m))) with other values. Rescale the outcome to whole numbers."))
+    return Distributions.Categorical(Distributions.probs(m); check_args = false),
+        something(findfirst(==(y), Distributions.support(m)), 0)
 end
 
 const _DISCRETE_SUPPORTED = "Supported with discrete marginals: IndependentCopula, a bivariate GaussianCopula, bivariate Archimedean copulas (for example ClaytonCopula, GumbelCopula, FrankCopula, JoeCopula, AMHCopula, BB3Copula), FGMCopula and ClaytonCopula with θ >= 0 in any dimension."
@@ -557,7 +592,7 @@ _discrete_pdf(m::Distributions.MixtureModel, j) = NoLimits._has_dual(m) ?
 # Poisson, Binomial or NegativeBinomial have no Dual methods.
 # ponytail: O(y) per margin, switch to cdf once those have Dual rules.
 function _discrete_cdf(m, k)
-    lo = minimum(m)
+    lo = ceil(minimum(m))          # a truncation bound need not be whole
     isfinite(lo) || return Distributions.cdf(m, k)
     k < lo && return float(zero(Distributions.partype(m)))
     return sum(j -> _discrete_pdf(m, j), lo:floor(Int, k))
@@ -567,8 +602,8 @@ end
 # decrease and fall below 1e-20 of the sum, or after 10^6 terms; _cell_bounds checks it.
 function _discrete_ccdf(m, k)
     isfinite(minimum(m)) || return Distributions.ccdf(m, k)
-    j0 = max(floor(Int, k) + 1, minimum(m))
-    hi = maximum(m)
+    j0 = max(floor(Int, k) + 1, ceil(minimum(m)))
+    hi = floor(maximum(m))
     s = float(zero(Distributions.partype(m)))
     prev = Inf
     for j in j0:(isfinite(hi) ? min(Int(hi), j0 + 10^6) : j0 + 10^6)

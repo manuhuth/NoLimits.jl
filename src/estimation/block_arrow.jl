@@ -409,6 +409,21 @@ function _ba_grad_hess(
     return fval, grad, Hs
 end
 
+# Newton direction from the blocks `Hs` of a structured batch. Not definite: the bounded step of the
+# dense path (a growing shift can end in other modes); its cost is cubic in the batch, so batches
+# with more than `max_dim` effects keep the shift.
+function _ba_newton_direction(st::_BAStructure, Hs, g::Vector{Float64}, max_dim::Int)
+    large = length(g) > max_dim
+    F = large ? _ba_factor_jittered(st, Hs) : _ba_factor(st, Hs)
+    F === nothing || return _ba_solve(st, F, g)
+    large && return nothing
+    H = zeros(length(g), length(g))
+    for k in eachindex(Hs)
+        @views H[st.maps[k], st.maps[k]] .+= Hs[k]
+    end
+    return _newton_direction(H, g)
+end
+
 # Damped Newton ascent of `_newton_exact_loop` / `_newton_inner_loop` on a structured
 # batch: same tests, backtracking and fallback signal, with the step from the Schur solve.
 function _ba_newton_solve(
@@ -427,20 +442,9 @@ function _ba_newton_solve(
     for _ in 1:(newton.maxiters)
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
-        gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
-        # not definite: the bounded step of the dense path (a growing shift can end in other modes);
-        # its cost is cubic in the batch, so batches with more than `max_dim` effects keep the shift
-        large = length(b) > newton.max_dim
-        F = large ? _ba_factor_jittered(st, Hs) : _ba_factor(st, Hs)
-        Δ = if F !== nothing
-            _ba_solve(st, F, g)
-        elseif !large
-            H = zeros(length(b), length(b))
-            for k in eachindex(Hs)
-                @views H[st.maps[k], st.maps[k]] .+= Hs[k]
-            end
-            _newton_direction(H, g)
-        end
+        Δ = _ba_newton_direction(st, Hs, g, newton.max_dim)
+        gn <= newton.g_abstol && _newton_at_mode(newton.g_abstol, g, Δ, fval) &&
+            return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
         Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
@@ -456,8 +460,9 @@ function _ba_newton_solve(
                 gn_try = maximum(abs, g_try)
                 # full step at the mode up to solver noise in log f (see `_newton_exact_loop`)
                 isfinite(f_try) && f_try >= fval - 1.0e-8 * (1 + abs(fval)) &&
-                    gn_try <= newton.g_abstol &&
-                    return _NewtonSol(b_try, f_try, gn_try, true, exact ? H_try : nothing)
+                    gn_try <= newton.g_abstol && _newton_at_mode(
+                    newton.g_abstol, g_try, _ba_newton_direction(st, H_try, g_try, newton.max_dim), f_try
+                ) && return _NewtonSol(b_try, f_try, gn_try, true, exact ? H_try : nothing)
             else
                 f_try = _ba_logf(st, dm, θ, b_try, const_cache, cache, pool, ctxs)
             end
@@ -473,7 +478,7 @@ function _ba_newton_solve(
             end
             α /= 2
         end
-        accepted || return _NewtonSol(b, fval, gn, false)
+        accepted || return _newton_stalled(newton, b, fval, gn, slope)
     end
     gn = maximum(abs, g)
     return _NewtonSol(b, fval, isfinite(gn) ? gn : Inf, false)

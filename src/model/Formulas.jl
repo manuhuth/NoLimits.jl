@@ -386,10 +386,10 @@ function _formulas_rewrite_all(ex, fun_syms::Set{Symbol})
     end
 end
 
-# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value:
+# Built through `_outcome_dist` so a Dual probability (or Poisson rate) is range-checked on its primal value:
 # `X(...)`, `Distributions.X(...)`, `X.(...)` and `map`/`broadcast(X, ...)` (#593). Calls
 # with keyword arguments keep the user's `check_args`.
-const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Categorical, :MixtureModel)
+const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Poisson, :Categorical, :MixtureModel)
 
 _is_prob_ctor(f) = f isa Symbol ? f in _PROB_CHECKED_DISTS :
     f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode &&
@@ -592,6 +592,17 @@ function _formulas_hoistable(det_names, det_exprs, obs_exprs, blocked::Set{Symbo
     return hoisted, hoisted_obs
 end
 
+# A block that assigns names must run in order: a call lifted out of it would miss the assignment.
+_hoist_local_block(ex::Expr) = ex.head == :block && !isempty(_nl_assigned_syms!(Set{Symbol}(), ex))
+# So would a call beside the block that reads such a name. It is taken out of the expression only if
+# it holds all or none of the uses of each name (`assigned`: name => number of its uses).
+_hoist_assigned(ex) = Dict(s => _expr_count(ex, s) for s in _nl_assigned_syms!(Set{Symbol}(), ex))
+_hoist_movable(ex, assigned) = all(((s, n),) -> _expr_count(ex, s) in (0, n), assigned)
+
+# `begin`/`end` of an index expression mean nothing outside it.
+_hoist_index_kw(ex) = ex === :end || ex === :begin ||
+    ex isa Expr && ex.head != :ref && any(_hoist_index_kw, ex.args)
+
 # Scope-aware lifting of row-invariant subexpressions (calls, comprehensions, array and
 # tuple literals) out of a per-row node. `bound` holds the names bound by enclosing
 # generators/lambdas, which must not leave their scope. `Val` calls stay in place: lifting
@@ -616,13 +627,14 @@ function _hoist_binders(ex::Expr)
     return out
 end
 
-function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs, memo, taken)
+function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs, memo, taken, assigned = _hoist_assigned(ex))
     ex isa Expr || return ex
-    # `for`/`let`/function definitions and macro calls stay untouched
-    ex.head in (:for, :let, :function, :macrocall, :quote, :$, :local, :global) && return ex
+    # `for`/`let`/function definitions, `do`, `try` and macro calls stay untouched
+    ex.head in (:for, :let, :function, :do, :try, :macrocall, :quote, :$, :local, :global) && return ex
+    _hoist_local_block(ex) && return ex
     if ex.head in _HOIST_LIFT_HEADS && !(ex.head == :call && ex.args[1] === :Val)
         s = _hoist_collect!(Set{Symbol}(), ex)
-        if isdisjoint(s, blocked) && isdisjoint(s, bound)
+        if isdisjoint(s, blocked) && isdisjoint(s, bound) && _hoist_movable(ex, assigned)
             return get!(memo, ex) do
                 k = length(names) + 1
                 n = Symbol("__nl_hoist_", k)
@@ -637,15 +649,18 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
             end
         end
     end
+    lift(a) = _hoist_lift(a, blocked, bound, names, exprs, memo, taken, assigned)
     # Only the condition always runs: a call lifted out of a branch would lose its guard.
-    ex.head in (:if, :&&, :||) && return Expr(
-        ex.head, _hoist_lift(ex.args[1], blocked, bound, names, exprs, memo, taken), ex.args[2:end]...
-    )
+    ex.head in (:if, :&&, :||) && return Expr(ex.head, lift(ex.args[1]), ex.args[2:end]...)
+    ex.head == :ref &&
+        return Expr(:ref, lift(ex.args[1]), (_hoist_index_kw(a) ? a : lift(a) for a in ex.args[2:end])...)
+    # the argument tuple of a broadcast is syntax: lifted, `f.(args)` would read `f.name`
+    _macro_is_broadcast(ex) && return Expr(:., ex.args[1], Expr(:tuple, map(lift, ex.args[2].args)...))
     inner = ex.head in (:->, :generator) ? union(bound, _hoist_binders(ex)) : bound
     out = Any[]
     for (i, a) in enumerate(ex.args)
         keep = (ex.head == :call && i == 1) || (ex.head in (:->, :(=)) && i == 1)
-        push!(out, keep ? a : _hoist_lift(a, blocked, inner, names, exprs, memo, taken))
+        push!(out, keep ? a : _hoist_lift(a, blocked, inner, names, exprs, memo, taken, assigned))
     end
     return Expr(ex.head, out...)
 end
@@ -705,10 +720,11 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     memo = Dict{Expr, Expr}()
     whits = Dict{Symbol, Int}()
     hit(ex) = (length(ex.args) == 3 && ex.args[3] isa Symbol && (whits[ex.args[3]] = get(whits, ex.args[3], 0) + 1); nothing)
-    function rw(ex)
+    function rw(ex, assigned = _hoist_assigned(ex))
         ex isa Expr || return ex
-        ex.head in _ROWBATCH_SCOPE_HEADS && return ex
-        if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
+        (ex.head in _ROWBATCH_SCOPE_HEADS || _hoist_local_block(ex)) && return ex
+        if _is_mf_call(ex) && _hoist_movable(ex, assigned) &&
+                !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
             haskey(memo, ex) && (hit(ex); return memo[ex])
             args = ex.args[2:end]
             sa = _hoist_collect!(Set{Symbol}(), Expr(:tuple, args...))
@@ -727,7 +743,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
                 end
             end
         end
-        return Expr(ex.head, map(rw, ex.args)...)
+        return Expr(ex.head, map(a -> rw(a, assigned), ex.args)...)
     end
     orig_det = copy(det_exprs)
     orig_all = vcat(orig_det, obs_exprs)
@@ -958,7 +974,10 @@ function _formulas_build_formulas_expr(
     # Locals of the generated function; a model name equal to one rebinds it.
     reserved = sort(
         [
-            s for s in (:fixed_effects, :random_effects, :helpers, :model_funs)
+            s for s in (
+                    :fixed_effects, :random_effects, :helpers, :model_funs, :prede,
+                    :varying_covariates, :constant_covariates_i, :sol_accessors,
+                )
                 if s in var_syms || s in prop_syms
         ]
     )
@@ -1036,11 +1055,11 @@ function _formulas_build_formulas_expr(
     for s in implicit_var
         push!(
             binds, quote
-                local _v = getproperty(varying_covariates, $(QuoteNode(s)))
-                if _v isa Function
-                    $(s) = _v(t)
+                local __nl_val__ = getproperty(varying_covariates, $(QuoteNode(s)))
+                if __nl_val__ isa Function
+                    $(s) = __nl_val__(t)
                 else
-                    $(s) = _v
+                    $(s) = __nl_val__
                 end
             end
         )
@@ -1117,11 +1136,11 @@ function _formulas_build_formulas_expr(
                 if (n = _hoist_bind_name(b)) === nothing || !(n in hoist_used) || n in rest_used
         ]
         hoist_bind = [
-            :($(n) = getproperty(_h, $(QuoteNode(n)))) for n in store_names
+            :($(n) = getproperty(__nl_hv__, $(QuoteNode(n)))) for n in store_names
         ]
         hoist_stmt = :(
             if haskey(prede, :__hoisted)
-                _h = getproperty(prede, :__hoisted)
+                __nl_hv__ = getproperty(prede, :__hoisted)
                 $(hoist_bind...)
             else
                 $(hbinds...)
@@ -1434,6 +1453,9 @@ As in `@randomEffects`, `NormalizingPlanarFlow(ψ)` is rewritten to the generate
 `NPF_ψ(ψ)` model function, so a flow can be used directly as an outcome distribution.
 The flow is multivariate, so the observation column must hold vectors.
 
+A right-hand side can be a `begin ... end` block. The names it assigns must not be names that
+another line of `@formulas` uses or defines.
+
 The `@formulas` block is required in every `@Model`.
 """
 macro formulas(block)
@@ -1444,6 +1466,7 @@ macro formulas(block)
     det_exprs = _rewrite_npf_calls.(det_exprs)
     obs_exprs = _rewrite_npf_calls.(obs_exprs)
     all_exprs = vcat(det_exprs, obs_exprs)
+    _nl_check_locals("@formulas", vcat(det_names, obs_names), all_exprs)
     det_set = Set(det_names)
 
     call_heads = Set{Symbol}()

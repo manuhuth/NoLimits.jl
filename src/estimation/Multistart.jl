@@ -178,33 +178,16 @@ end
 function _lhs_draws_array(dist, n::Int, rng::AbstractRNG, size_hint)
     total = length(size_hint)
     dist isa MultivariateDistribution && length(dist) != total && return nothing
+    dist isa Distributions.MvLogNormal &&
+        return Any[exp.(x) for x in _lhs_draws_array(dist.normal, n, rng, size_hint)]
+    # Other joint distributions (copulas, say) would lose their dependence coordinate by coordinate.
+    dist isa Distributions.AbstractMvNormal || return nothing
     # Stratify standard-normal scores and map them through the Cholesky factor, so the
     # correlation is kept.
-    if dist isa Distributions.AbstractMvNormal && length(dist) == total
-        L = cholesky(Symmetric(Matrix(cov(dist)))).L
-        z = [_lhs_draws_univariate(Normal(), n, rng) for _ in 1:total]
-        μ = mean(dist)
-        return Any[reshape(μ .+ L * [z[j][i] for j in 1:total], size(size_hint)) for i in 1:n]
-    end
-    m1 = _laplace_marginal_mvnormal(dist, 1)
-    m1 === nothing && return nothing
-    draws = [Vector{Any}(undef, n) for _ in 1:total]
-    for j in 1:total
-        mj = _laplace_marginal_mvnormal(dist, j)
-        mj === nothing && return nothing
-        dj = _lhs_draws_univariate(mj, n, rng)
-        dj === nothing && return nothing
-        draws[j] = dj
-    end
-    out = Vector{Any}(undef, n)
-    for i in 1:n
-        v = similar(size_hint)
-        for j in 1:total
-            v[j] = draws[j][i]
-        end
-        out[i] = reshape(v, size(size_hint))
-    end
-    return out
+    L = cholesky(Symmetric(Matrix(cov(dist)))).L
+    z = [_lhs_draws_univariate(Normal(), n, rng) for _ in 1:total]
+    μ = mean(dist)
+    return Any[reshape(μ .+ L * [z[j][i] for j in 1:total], size(size_hint)) for i in 1:n]
 end
 
 # NaN compares false against both bounds, so the finiteness test is what keeps a NaN or
@@ -983,15 +966,13 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     if theta_0_user !== nothing
         # Sampled starts are bounds- and finiteness-checked in `_multistart_initials`;
-        # the explicit one goes through the same gate rather than a second path (#229).
-        bounds = get_bounds_untransformed(get_fixed(get_model(dm)))
-        for name in get_names(get_fixed(get_model(dm)))
-            hasproperty(theta_0_user, name) || continue
-            _check_bounds(
-                name, getproperty(theta_0_user, name),
-                getproperty(bounds[1], name), getproperty(bounds[2], name)
-            )
-        end
+        # the explicit one goes through the gate of a single fit (#229).
+        bm = _base_method(method)
+        _validate_theta_0(
+            dm, theta_0_user;
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
+            constant = keys(constants)
+        )
         starts = vcat([theta_0_user], starts)
         @info "Multistart: explicit theta_0_untransformed kept as start 1."
     end

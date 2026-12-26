@@ -93,31 +93,22 @@ another right-hand side of the block uses.
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.
 """
-macro initialDE(block, declared = ())
+macro initialDE(block, declared = (), called = ())
     names, exprs = _parse_initialde(block)
     call_syms = Set{Symbol}()
     var_syms = Set{Symbol}()
     prop_syms = Set{Symbol}()
     # Names bound inside a right-hand side (`begin w = a + 0.2; 2w end`) are locals,
-    # as in @preDifferentialEquation (#549). They share the builder's scope, so a local
-    # must not be a name another right-hand side reads.
+    # as in @preDifferentialEquation (#549).
     frees = Set{Symbol}[]
-    locals = Set{Symbol}[]
     for ex in exprs
-        bound = Set{Symbol}()
-        free = _nl_collect_free_syms!(Set{Symbol}(), ex, bound)
+        free = _nl_collect_free_syms!(Set{Symbol}(), ex)
         push!(frees, free)
-        push!(locals, bound)
         union!(call_syms, intersect!(_macro_collect_call_symbols(ex, Set{Symbol}()), free))
         union!(var_syms, intersect!(_macro_collect_var_symbols(ex, Set{Symbol}()), free))
         union!(prop_syms, intersect!(_macro_collect_property_bases(ex, Set{Symbol}()), free))
     end
-    for (i, loc) in enumerate(locals), (j, free) in enumerate(frees)
-        i == j && continue
-        clash = sort!(collect(intersect(loc, free)))
-        isempty(clash) ||
-            error("@initialDE: the right-hand side of `$(names[i])` assigns the local name(s) $(join(string.(clash), ", ")), which the right-hand side of `$(names[j])` also uses. Rename the local.")
-    end
+    _nl_check_locals("@initialDE", names, exprs, frees)
 
     delete!(var_syms, :fixed_effects)
     delete!(var_syms, :random_effects)
@@ -136,7 +127,7 @@ macro initialDE(block, declared = ())
         [
             s
                 for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || s in caller_funs
+                if s in called || !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || s in caller_funs
         ]
     )
     var_syms = _macro_filter_var_syms(var_syms)
@@ -196,18 +187,10 @@ function get_initialde_builder(
     )
     ordered_exprs = [expr_by_name[s] for s in state_names]
 
-    call_syms = Set(i.ir.call_syms)
+    fun_syms = Set(i.ir.call_syms)
     var_syms = Set(i.ir.var_syms)
     prop_syms = Set(i.ir.prop_syms)
     globals = Dict{Symbol, Expr}(g.args[3].value => g for g in i.ir.globals)
-
-    fun_syms = Set(
-        [
-            s
-                for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || haskey(globals, s)
-        ]
-    )
 
     # `sym in prop_syms` is decidable at generation time — emit the chosen branch
     # directly. (The old code carried the membership test into the generated function

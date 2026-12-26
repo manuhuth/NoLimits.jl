@@ -220,6 +220,81 @@ end
     @test get_uq_vcov(uq_ad) == get_uq_vcov(uq)
 end
 
+# The log-likelihood of a Laplace outcome is piecewise linear in its location, so its Hessian holds nothing about
+# (a, c). The information of the model is X'X / b² for them and one per observation for log b.
+@testset "Wald UQ with a Distributions.Laplace outcome" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.5, prior = Normal(0.0, 1.0))
+            c = RealNumber(-0.2, prior = Normal(0.0, 1.0))
+            b = RealNumber(0.4, scale = :log, prior = LogNormal(0.0, 1.0))
+        end
+        @formulas begin
+            y ~ Distributions.Laplace(a + c * t, b)
+            z ~ Normal(a, 0.5)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    df = DataFrame(ID = repeat(1:12; inner = 4), t = repeat(0.0:3.0, 12), w = repeat(1.0:3.0; inner = 16))
+    df.y = Vector{Union{Missing, Float64}}(1.0 .- 0.3 .* df.t .+ rand(rng, Distributions.Laplace(0.0, 0.4), 48))
+    df.z = 1.0 .+ 0.5 .* randn(rng, 48)
+    df.y[[3, 17]] .= missing
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    rows(i) = findall(==(i), df.ID)
+    x(j) = [1.0, df.t[j]]
+    function info(θ, js)     # information in (a, c, log b)
+        on = filter(j -> !ismissing(df.y[j]), js)
+        return cat(sum(x(j) * x(j)' for j in on) ./ θ.b^2 + [length(js) / 0.25 0.0; 0.0 0.0], length(on); dims = (1, 2))
+    end
+    function score(θ, j)     # gradient of the negative log-likelihood of row j
+        g = [(θ.a - df.z[j]) / 0.25, 0.0, 0.0]
+        ismissing(df.y[j]) && return g
+        r = df.y[j] - (θ.a + θ.c * df.t[j])     # the fit passes through some rows: at r = 0 AD takes the slope 1 for abs
+        return g .+ [-copysign(1.0, r) / θ.b .* x(j); 1 - abs(r) / θ.b]
+    end
+    vcov_t(res; kw...) = get_uq_vcov(compute_uq(res; n_draws = 30, kw...); scale = :transformed)
+    # the priors have curvature 1 in a, c and log b
+    for (method, prior) in ((NoLimits.MLE(), 0.0), (NoLimits.MAP(), 1.0))
+        res = fit_model(dm, method)
+        @test vcov_t(res) ≈ inv(info(get_params(res; scale = :untransformed), 1:48) + prior * I) rtol = 1.0e-6
+    end
+    # robust covariances use the same Hessian, and warn that it assumes Laplace distributed errors
+    res = fit_model(dm, NoLimits.MLE())
+    θ = get_params(res; scale = :untransformed)
+    G = reduce(hcat, [sum(score(θ, j) for j in rows(i)) for i in 1:12])
+    Hi = inv(info(θ, 1:48))
+    Vs = @test_logs (:warn, r"errors are Laplace distributed") match_mode = :any vcov_t(res; vcov = :sandwich)
+    @test Vs ≈ Hi * G * G' * Hi rtol = 1.0e-6
+    @test vcov_t(res; vcov = :cr2) ≈ first(NoLimits._wald_leverage_sandwich(G, [info(θ, rows(i)) for i in 1:12], :cr2)) rtol = 1.0e-6
+    # weights of the individuals
+    resw = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t, weights = :w), NoLimits.MLE())
+    θ = get_params(resw; scale = :untransformed)
+    w(i) = df.w[first(rows(i))]
+    Gw = reduce(hcat, [w(i) .* sum(score(θ, j) for j in rows(i)) for i in 1:12])
+    Hw = inv(sum(w(i) .* info(θ, rows(i)) for i in 1:12))
+    @test vcov_t(resw) ≈ Hw * Gw * Gw' * Hw rtol = 1.0e-6
+    # the same outcomes as one vector, whose first component is missing in two rows
+    model_v = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            c = RealNumber(-0.2)
+            b = RealNumber(0.4, scale = :log)
+        end
+        @formulas begin
+            u ~ product_distribution([Distributions.Laplace(a + c * t, b), Normal(a, 0.5)])
+        end
+    end
+    df.u = [Union{Missing, Float64}[y, z] for (y, z) in zip(df.y, df.z)]
+    resv = fit_model(DataModel(model_v, df; primary_id = :ID, time_col = :t), NoLimits.MLE())
+    @test vcov_t(resv) ≈ inv(info(get_params(resv; scale = :untransformed), 1:48)) rtol = 1.0e-6
+end
+
 @testset "UQ chain for MCMC" begin
     res = fit_model(
         _UQ_NORE_P_DM,
@@ -1839,6 +1914,17 @@ end
         end
         @test all(isfinite, get_uq_estimates(u; as_component = false))
     end
+    # `a` at a limit of its scale is held, as after an SAEM or MCEM fit: q_3 is still 1 - q_1 - q_2
+    act = collect(2:7)
+    u = NoLimits._finalize_wald_uqresult(
+        fe, θt, θu, free, act, nm[act], NoLimits._natural_kinds_for_free(fe, free)[act],
+        x -> itr(ComponentArray([θt.a; x], getaxes(θt))), Matrix(0.01I, 6, 6), :forwarddiff, :hessian,
+        false, 100, 0.95, Xoshiro(1), :saem, NamedTuple(); method = NoLimits.SAEM()
+    )
+    @test get_uq_parameter_names(u; scale = :natural) == [nm[act]; :q_3]
+    @test last(get_uq_estimates(u; as_component = false)) ≈ 0.3
+    D = get_uq_draws(u; scale = :natural)
+    @test D[:, 7] ≈ 1 .- D[:, 5] .- D[:, 6]
 end
 
 # Issue #250 finding 7: non-finite Wald moments must not reach range/quantile/Makie.

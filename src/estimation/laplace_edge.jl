@@ -280,7 +280,8 @@ function _edge_logint(a, b, β)
         isinf(b) && return a * (2β - a) / 2 + _logerfcx(A / sqrt(2)) - log(2)
         # log Φc(A) + log(1 - Φc(B)/Φc(A))
         lA = _logerfcx(A / sqrt(2))
-        lr = _logerfcx(B / sqrt(2)) - lA - (B - A) * (B + A) / 2
+        # b - a, not B - A: a large β rounds the length away
+        lr = _logerfcx(B / sqrt(2)) - lA - (b - a) * (B + A) / 2
         return a * (2β - a) / 2 + lA - log(2) + log(-expm1(lr))
     elseif B <= 0
         return _edge_logint(-b, -a, -β)
@@ -503,16 +504,16 @@ function _edge_far(g, C, b, e, coords)
     return true
 end
 
-# -H factorizes and no Cholesky pivot is zero up to rounding (16·nb·eps of the largest
-# diagonal entry). Additive Exponential REs make log f linear along a direction of b, so P = -H is
-# exactly singular and the one-sided formula has no value (#598).
+# -H factorizes and no Cholesky pivot is zero up to rounding (16·nb·eps of its diagonal entry:
+# the ratio does not depend on the units of b). Additive Exponential REs make log f linear along
+# a direction of b, so P = -H is exactly singular and the one-sided formula has no value (#598).
 function _edge_full_rank(H::AbstractMatrix)
     P = -_scalar_value.(H)
     all(isfinite, P) || return false
     C = cholesky(Symmetric(P); check = false)
     issuccess(C) || return false
-    tol = 16 * size(P, 1) * eps(Float64) * maximum(abs, diag(P))
-    return all(j -> C.U[j, j]^2 > tol, axes(P, 1))
+    tol = 16 * size(P, 1) * eps(Float64)
+    return all(j -> C.U[j, j]^2 > tol * P[j, j], axes(P, 1))
 end
 
 # -H singular up to rounding, and not indefinite.
@@ -820,7 +821,9 @@ function _edge_pin(
             end
         end
         free = findall(==(0), act)
-        (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
+        gf = g[free]
+        maximum(abs, gf; init = 0.0) <= tight &&
+            (isempty(free) || _newton_at_mode(tight, gf, _newton_direction(H[free, free], gf), fval)) && break
         Δ = Float64[]
         while true
             chol, _ = _laplace_cholesky_negH(
@@ -970,13 +973,26 @@ function _edge_pin_solved(
     bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
     g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
     all(isfinite, g) || return nothing
-    r = _edge_pin_kinks(
-        f, bc, g, lo, hi, Float64(grad_tol), ll_cache.re_kink ? _edge_kinks(dm, info, tctx) : nothing,
-        _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
-    )
-    r === nothing && return nothing
-    r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
-    return r
+    kinks = ll_cache.re_kink ? _edge_kinks(dm, info, tctx) : nothing
+    gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    not_worse(fa, fb) = fa >= fb - 1.0e-8 * (1 + abs(fb))
+    # The size of a slope depends on the units and does not say whether the mode is on the edge.
+    # Start on each edge that a slope points to and where log f is not lower; if that fails, on
+    # all edges that a slope points to.
+    be = copy(bc)
+    fe = f(be)
+    for j in eachindex(lo)
+        e = g[j] < 0 ? lo[j] : hi[j]
+        (g[j] == 0 || !isfinite(e) || be[j] == e) && continue
+        be[j] = e
+        f_try = f(be)
+        not_worse(f_try, fe) ? (fe = f_try) : (be[j] = bc[j])
+    end
+    for (b0, g0) in ((be, nothing), (bc, sign.(g) .* Inf))
+        r = _edge_pin_kinks(f, b0, g0, lo, hi, Float64(grad_tol), kinks, gnorm)
+        r !== nothing && not_worse(r.logf, logf_b) && return r
+    end
+    return nothing
 end
 
 # After an interior solve that ended within `_RE_KINK_TOL` of the location of a Laplace random
@@ -1020,7 +1036,11 @@ function _edge_kink_finish(
     )
     isfinite(logf_b) || return nothing
     r = nothing
-    if bounds !== nothing && (g_norm > grad_tol || _edge_reached(b, bounds))
+    # in large units a point far from the mode can pass `grad_tol`
+    if bounds !== nothing && (
+            g_norm > grad_tol || _edge_reached(b, bounds) ||
+                g_norm * _laplace_prior_spread(dm, info, θ_val, ll_cache, tctx) > 1.0e-2
+        )
         r = Base.invokelatest(
             _edge_pin_solved,
             cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, bounds, b, logf_b, grad_tol

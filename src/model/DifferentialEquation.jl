@@ -894,7 +894,10 @@ struct DETunable{T, A, B} <: AbstractVector{T}
     mode::Symbol
 end
 
-DETunable(θ, η, mode::Symbol) = DETunable{eltype(θ), typeof(θ), typeof(η)}(θ, η, mode)
+# `η` of a model without random effects is an empty `Vector{Any}`
+_de_param_eltype(θ, η) = isempty(η) ? eltype(θ) : promote_type(eltype(θ), eltype(η))
+DEParams(θ, η, static, compiled) = DEParams{_de_param_eltype(θ, η), typeof(static)}(θ, η, static, compiled)
+DETunable(θ, η, mode::Symbol) = DETunable{_de_param_eltype(θ, η), typeof(θ), typeof(η)}(θ, η, mode)
 
 Functors.@leaf DEStaticContext
 Functors.@leaf DEParams
@@ -914,7 +917,6 @@ end
 Base.propertynames(::DEParams) = (:θ, :η, :static, :compiled, :vars, :funs)
 
 Base.IndexStyle(::Type{<:DEParams}) = IndexLinear()
-Base.eltype(p::DEParams) = eltype(p.θ)
 Base.size(p::DEParams) = (length(p.θ) + length(p.η),)
 Base.length(p::DEParams) = length(p.θ) + length(p.η)
 Base.axes(p::DEParams) = (Base.OneTo(length(p)),)
@@ -1217,7 +1219,7 @@ function build_de_params(
     )
     tunable in (:θ, :η, :both) || error("tunable must be :θ, :η, or :both.")
     compiled = _de_build_compiled(θ, random_effects, static)
-    return DEParams{eltype(θ), typeof(static)}(θ, random_effects, static, compiled)
+    return DEParams(θ, random_effects, static, compiled)
 end
 
 isscimlstructure(::DEParams) = true
@@ -1252,6 +1254,8 @@ function canonicalize(::SciMLStructures.Tunable, p::DEParams)
     end
     return vals, repack, false
 end
+# without it the method for arrays returns the plain vector
+SciMLStructures.replace(s::SciMLStructures.Tunable, p::DEParams, v::AbstractArray) = canonicalize(s, p)[2](v)
 
 # All non-Tunable portions are empty for DEParams: one shared body, but one
 # method per concrete portion type — a Union in the portion argument combined
@@ -1313,7 +1317,7 @@ function _de_rewrite_symbol(ex, state_map::Dict{Symbol, Int}, var_syms::Set{Symb
     if haskey(state_map, ex)
         return ex
     elseif ex in var_syms
-        return Expr(:., :vars, QuoteNode(ex))
+        return Expr(:., :__de_vars__, QuoteNode(ex))
     end
     return ex
 end
@@ -1330,10 +1334,10 @@ function _de_rewrite_all(
                 for arg in ex.args[2:end]
         ]
         if f isa Symbol && f in fun_syms
-            return Expr(:call, Expr(:., :funs, QuoteNode(f)), new_args...)
+            return Expr(:call, Expr(:., :__de_funs__, QuoteNode(f)), new_args...)
         elseif _de_dotted_call_base(f) in fun_syms
             # DynamicCovariateVector component, e.g. `w.a(t)`.
-            return Expr(:call, Expr(:., Expr(:., :funs, QuoteNode(f.args[1])), f.args[2]), new_args...)
+            return Expr(:call, Expr(:., Expr(:., :__de_funs__, QuoteNode(f.args[1])), f.args[2]), new_args...)
         elseif f isa Expr && _de_dotted_call_base(f) === nothing
             # Expression head, e.g. a lambda `(v -> v * k)(1.0)` (#427).
             f = _de_rewrite_all(f, state_map, var_syms, fun_syms)
@@ -1343,11 +1347,20 @@ function _de_rewrite_all(
         # Rewrite the body only; parameters shadow model variables.
         inner = setdiff(var_syms, _macro_scope_bound(ex))
         return Expr(:->, ex.args[1], _de_rewrite_all(ex.args[2], state_map, inner, fun_syms))
+    elseif ex.head == :generator
+        # Loop variables shadow model variables and states, not in the iterators.
+        bound = _macro_scope_bound(ex)
+        inner = setdiff(var_syms, bound)
+        states = filter(p -> !(p.first in bound), state_map)
+        spec(a) = a.head == :filter ?
+            Expr(:filter, _de_rewrite_all(a.args[1], states, inner, fun_syms), map(spec, a.args[2:end])...) :
+            Expr(:(=), a.args[1], _de_rewrite_all(a.args[2], state_map, var_syms, fun_syms))
+        return Expr(:generator, _de_rewrite_all(ex.args[1], states, inner, fun_syms), map(spec, ex.args[2:end])...)
     elseif ex.head == :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head == :tuple
         # broadcast call `f.(args...)`: rewrite the arguments; `f` is a function
         f = ex.args[1]
-        f_new = f isa Symbol && f in fun_syms ? Expr(:., :funs, QuoteNode(f)) :
+        f_new = f isa Symbol && f in fun_syms ? Expr(:., :__de_funs__, QuoteNode(f)) :
             f isa Expr ? _de_rewrite_all(f, state_map, var_syms, fun_syms) : f
         args = map(a -> _de_rewrite_all(a, state_map, var_syms, fun_syms), ex.args[2].args)
         return Expr(:., f_new, Expr(:tuple, args...))
@@ -1457,13 +1470,22 @@ _de_new_switch(n::Int) = _DESwitchState(fill(Int8(-1), n), fill(NaN, n))
 end
 
 _de_tau_name(k::Int) = Symbol("__de_tau_", k)
-_de_side_name(k::Int) = Symbol("__de_side_", k)
+_de_side_name(k::Int) = Symbol("__de_side_", k)     # t > τ
+_de_from_name(k::Int) = Symbol("__de_from_", k)     # t >= τ, another value only where a signal is read at t = τ
 
 const _DE_LATER, _DE_EARLIER = (:>, :>=, :≥), (:<, :<=, :≤)
-_de_is_comparison(ex) = ex.head === :call && length(ex.args) == 3 && ex.args[1] in (_DE_LATER..., _DE_EARLIER...)
+const _DE_ORDER = (_DE_LATER..., _DE_EARLIER...)
+const _DE_ORDER_DOTS = (_DE_ORDER..., Symbol.(".", _DE_ORDER)...)
+_de_is_comparison(ex, ops = _DE_ORDER) = ex.head === :call && length(ex.args) == 3 && ex.args[1] in ops
 
 function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
     ex isa Expr || return ex
+    # loop variables and arguments hide parameters of the same name
+    if ex.head in (:->, :generator)
+        bound = _macro_scope_bound(ex)
+        :t in bound && return ex   # `t` is not the time in here
+        var_syms = setdiff(var_syms, bound)
+    end
     if ex.head === :comparison && :t in ex.args   # T1 < t < T2
         c = ex.args
         ex = foldl((l, r) -> Expr(:&&, l, r), [Expr(:call, c[i + 1], c[i], c[i + 2]) for i in 1:2:(length(c) - 2)])
@@ -1476,7 +1498,8 @@ function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
         if tau !== nothing
             k = findfirst(==(tau), table)
             k === nothing && (push!(table, tau); k = length(table))
-            return later ? _de_side_name(k) : Expr(:call, :!, _de_side_name(k))
+            s = later == (op in (:>, :<)) ? _de_side_name(k) : _de_from_name(k)
+            return later ? s : Expr(:call, :!, s)
         end
     end
     return Expr(ex.head, (_de_extract_switches!(a, var_syms, fun_syms, table) for a in ex.args)...)
@@ -1487,6 +1510,20 @@ function _de_compares_time(ex)
     ex isa Expr || return false
     (ex.head === :comparison || _de_is_comparison(ex)) && :t in ex.args && return true
     return any(_de_compares_time, ex.args)
+end
+
+# Numbers compared with `t` (`24.0 < t < 24.5`, also with dots): the solver has to stop there, or
+# it can step over a short window.
+function _de_literal_times!(out::Vector{Float64}, ex)
+    ex isa Expr || return out
+    if ex.head === :comparison || _de_is_comparison(ex, _DE_ORDER_DOTS)
+        a = ex.head === :comparison ? ex.args : ex.args[[2, 1, 3]]
+        for i in 2:2:(length(a) - 1), (x, y) in ((a[i - 1], a[i + 1]), (a[i + 1], a[i - 1]))
+            x === :t && y isa Real && push!(out, y)
+        end
+    end
+    foreach(x -> _de_literal_times!(out, x), ex.args)
+    return out
 end
 
 @inline _de_switch_vars(f, p::AbstractVector) = _vars_from_flat(p, _flat_rhs_layout(f))
@@ -1584,14 +1621,16 @@ _de_join_callbacks(s, cb) = SciMLBase.CallbackSet(s, cb)
 end
 @inline _de_sqrt(x) = _de_below_zero(x) ? zero(sqrt(one(x))) : sqrt(x)
 @inline _de_log(x) = _de_below_zero(x) ? zero(log(one(x))) + log(floatmin(Float64)) : log(x)
+# in a signal that the formulas read: -Inf, as for a log in `@formulas`
+@inline _de_log_read(x) = _de_below_zero(x) ? zero(log(one(x))) - Inf : log(x)
 
-function _de_guard_powers(ex, names::Set{Symbol})
+function _de_guard_powers(ex, names::Set{Symbol}, logf = _de_log)
     ex isa Expr || return ex
-    a = Any[_de_guard_powers(x, names) for x in ex.args]
+    a = Any[_de_guard_powers(x, names, logf) for x in ex.args]
     if ex.head === :call && length(a) >= 2 && any(s -> _de_mentions(ex.args[2], s), names)
         length(a) == 3 && a[1] === :^ && !(a[3] isa Integer) && return Expr(:call, _de_pow, a[2], a[3])
         length(a) == 2 && a[1] === :sqrt && return Expr(:call, _de_sqrt, a[2])
-        length(a) == 2 && a[1] === :log && return Expr(:call, _de_log, a[2])
+        length(a) == 2 && a[1] === :log && return Expr(:call, logf, a[2])
     end
     return Expr(ex.head, a...)
 end
@@ -1613,27 +1652,8 @@ function _de_collect_dotted_call_bases(ex, out::Set{Symbol})
     return out
 end
 
-# Symbols used inside index expressions (`x[N]`, `x[1:(N - 1)]`); `_macro_collect_var_symbols`
-# only descends into the indexed object. `end`/`begin` are index keywords.
-function _de_collect_index_symbols(ex, out::Set{Symbol})
-    ex isa Expr || return out
-    if ex.head == :ref
-        for arg in ex.args[2:end]
-            _macro_collect_var_symbols(arg, out)
-            _de_collect_index_symbols(arg, out)
-        end
-        _de_collect_index_symbols(ex.args[1], out)
-        return out
-    end
-    for arg in ex.args
-        _de_collect_index_symbols(arg, out)
-    end
-    return out
-end
-
-# Broadcast calls `f.(args...)`: `f` is a function (collected as a call), the arguments
-# hold variables.
-function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, var_syms::Set{Symbol}, fns::Set{Symbol})
+# Broadcast calls `f.(args...)`: `f` is a function, collected as a call.
+function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, fns::Set{Symbol})
     ex isa Expr || return nothing
     if ex.head == :. && length(ex.args) == 2 && ex.args[2] isa Expr && ex.args[2].head == :tuple
         f = ex.args[1]
@@ -1641,13 +1661,10 @@ function _de_collect_dotcalls(ex, call_syms::Set{Symbol}, var_syms::Set{Symbol},
             push!(call_syms, f)
             push!(fns, f)
         end
-        for a in ex.args[2].args
-            _macro_collect_var_symbols(a, var_syms)
-            _de_collect_dotcalls(a, call_syms, var_syms, fns)
-        end
+        foreach(a -> _de_collect_dotcalls(a, call_syms, fns), ex.args[2].args)
         return nothing
     end
-    foreach(a -> _de_collect_dotcalls(a, call_syms, var_syms, fns), ex.args)
+    foreach(a -> _de_collect_dotcalls(a, call_syms, fns), ex.args)
     return nothing
 end
 
@@ -1718,6 +1735,18 @@ function _de_replace_signal_calls(ex, names::Set{Symbol})
         end
     end
     return Expr(ex.head, map(arg -> _de_replace_signal_calls(arg, names), ex.args)...)
+end
+
+# Assignments of the signals that `needed` reads, directly or through another signal. The others can
+# be undefined where the solver steps, the closed form reads its matrix or a formula reads a signal.
+function _de_signal_assigns(names, exprs, needed)
+    needed, out = Any[needed...], Expr[]
+    for i in reverse(eachindex(names))
+        any(ex -> _de_mentions(ex, names[i]), needed) || continue
+        push!(needed, exprs[i])
+        pushfirst!(out, :($(names[i]) = $(exprs[i])))
+    end
+    return out
 end
 
 function _de_rewrite_small_vectors(ex)
@@ -1911,7 +1940,7 @@ slices of states (`x[2:end]`) are views.
 
 Must be paired with `@initialDE` when used inside `@Model`.
 """
-macro DifferentialEquation(block, declared = ())
+macro DifferentialEquation(block, declared = (), called = ())
     RuntimeGeneratedFunctions.init(__module__)
     mod = @__MODULE__
     state_names, rhs_exprs, signal_names, signal_exprs, line_exprs = _parse_de(block)
@@ -1955,8 +1984,7 @@ macro DifferentialEquation(block, declared = ())
         _macro_collect_property_bases(ex, prop_syms)
         _de_collect_time_calls(ex, time_call_syms)
         _de_collect_dotted_call_bases(ex, dotted_bases)
-        _de_collect_index_symbols(ex, var_syms)
-        _de_collect_dotcalls(ex, call_syms, var_syms, dotcall_fns)
+        _de_collect_dotcalls(ex, call_syms, dotcall_fns)
     end
     # `f.(args)`: `f` is a function, not a variable
     setdiff!(var_syms, dotcall_fns)
@@ -1979,7 +2007,8 @@ macro DifferentialEquation(block, declared = ())
                 for s in call_syms
                 # A dotted base (`w.a(t)`) is kept unless it is a module, so a dynamic
                 # covariate wins over a same-named global (#427).
-                if !(s in dotted_bases ? _de_is_module(__module__, s) : (isdefined(Base, s) || isdefined(@__MODULE__, s)))
+                if s in called ||
+                !(s in dotted_bases ? _de_is_module(__module__, s) : (isdefined(Base, s) || isdefined(@__MODULE__, s)))
         ]
     )
     var_syms = _macro_filter_var_syms(var_syms)
@@ -2023,6 +2052,7 @@ macro DifferentialEquation(block, declared = ())
 
     guarded = union(state_set, signal_set)
     rhs_fast = [_de_guard_powers(ex, guarded) for ex in rhs_fast]
+    signal_read = [_de_guard_powers(ex, guarded, _de_log_read) for ex in signal_fast]
     signal_fast = [_de_guard_powers(ex, guarded) for ex in signal_fast]
 
     compile_vars = [
@@ -2077,11 +2107,11 @@ macro DifferentialEquation(block, declared = ())
     # (evaluated from the original vars; no statement when nothing is hoisted).
     hoist_stmts = isempty(hoisted) ? Any[] : Any[
             :(
-                vars = NamedTuple{$(Expr(:tuple, QuoteNode.(vcat(kept_vars, first.(hoisted)))...))}(
+                __de_vars__ = NamedTuple{$(Expr(:tuple, QuoteNode.(vcat(kept_vars, first.(hoisted)))...))}(
                     $(
                         Expr(
                             :tuple,
-                            (Expr(:., :vars, QuoteNode(s)) for s in kept_vars)...,
+                            (Expr(:., :__de_vars__, QuoteNode(s)) for s in kept_vars)...,
                             (
                                 _de_rewrite_all(h, state_map, var_syms_no_states, fun_syms)
                                 for h in last.(hoisted)
@@ -2101,49 +2131,46 @@ macro DifferentialEquation(block, declared = ())
             helper_functions = p.helpers
             model_funs = p.model_funs
             preDE = p.preDE
-            vars = $vars_nt
+            __de_vars__ = $vars_nt
             $(hoist_stmts...)
-            funs = $funs_nt
-            return (vars = vars, funs = funs)
+            return (vars = __de_vars__, funs = $funs_nt)
         end
     )
 
     # `__de_layout__` is the state layout of the compiled context (`nothing` when all
     # states are scalar, which reduces every bind/write below to `u[i]` / `du[i] = ...`).
-    layout_bind = :(__de_layout__ = _de_states(p))
+    # The states and signals become local variables with their own names: all others are `__de_...`.
+    layout_bind = :(__de_layout__ = _de_states(__de_p__))
     side_binds = [
-        :($(_de_side_name(k)) = $(_de_switch_on)(funs.__de_switch__, $k, t, $(Expr(:., :vars, QuoteNode(_de_tau_name(k))))))
+        :($(_de_from_name(k)) = $(_de_side_name(k)) = $(_de_switch_on)(__de_funs__.__de_switch__, $k, t, $(Expr(:., :__de_vars__, QuoteNode(_de_tau_name(k))))))
             for k in eachindex(switches)
     ]
     # signals read after the solve compare values
     side_sol_binds = [
-        :($(_de_side_name(k)) = $(_primal)(t) > $(_primal)($(Expr(:., :vars, QuoteNode(_de_tau_name(k))))))
-            for k in eachindex(switches)
+        :($name = $op($(_primal)(t), $(_primal)($(Expr(:., :__de_vars__, QuoteNode(_de_tau_name(k)))))))
+            for k in eachindex(switches) for (name, op) in ((_de_side_name(k), :>), (_de_from_name(k), :>=))
     ]
     state_binds = [
         :($(state_names[i]) = _de_state_get(__de_u__, __de_layout__, $(Val(state_names[i])), $i))
             for i in eachindex(state_names)
     ]
-    signal_assigns = [
-        :($(signal_names[i]) = $(signal_fast[i]))
-            for i in eachindex(signal_names)
-    ]
+    signal_assigns = _de_signal_assigns(signal_names, signal_fast, rhs_fast)
     du_assigns = [_de_du_assign(state_names[i], i, rhs_fast[i]) for i in eachindex(state_names)]
     has_segments = any(_de_is_segments, rhs_fast)
     # out-of-place: element-wise models write into a fresh buffer with the same code
     f_expr = has_segments ?
-        Expr(:block, :(__de_du__ = _de_oop_buffer(__de_u__, p)), du_assigns..., :__de_du__) :
+        Expr(:block, :(__de_du__ = _de_oop_buffer(__de_u__, __de_p__)), du_assigns..., :__de_du__) :
         Expr(:call, :_de_oop_du, :__de_u__, :__de_layout__, rhs_fast...)
 
     f!_expr = :(
         function (
                 __de_du__::AbstractVector,
                 __de_u__::AbstractVector,
-                p,
+                __de_p__,
                 t,
             )
-            vars = p.vars
-            funs = p.funs
+            __de_vars__ = __de_p__.vars
+            __de_funs__ = __de_p__.funs
             $(layout_bind)
             $(state_binds...)
             $(side_binds...)
@@ -2154,9 +2181,9 @@ macro DifferentialEquation(block, declared = ())
     )
 
     f_expr = :(
-        function (__de_u__::AbstractVector, p, t)
-            vars = p.vars
-            funs = p.funs
+        function (__de_u__::AbstractVector, __de_p__, t)
+            __de_vars__ = __de_p__.vars
+            __de_funs__ = __de_p__.funs
             $(layout_bind)
             $(state_binds...)
             $(side_binds...)
@@ -2168,19 +2195,19 @@ macro DifferentialEquation(block, declared = ())
     state_sol_binds = [
         :(
                 $(state_names[i]) = $(_de_state_at)(
-                    sol, $(_de_acc_index)($(_de_states)(pc), $(Val(state_names[i])), $i), t
+                    __de_sol__, $(_de_acc_index)($(_de_states)(__de_pc__), $(Val(state_names[i])), $i), t
                 )
             )
             for i in eachindex(state_names)
     ]
     signal_fn_exprs = [
         :(
-                function (sol, pc, t)
-                    vars = pc.vars
-                    funs = pc.funs
+                function (__de_sol__, __de_pc__, t)
+                    __de_vars__ = __de_pc__.vars
+                    __de_funs__ = __de_pc__.funs
                     $(state_sol_binds...)
                     $(side_sol_binds...)
-                    $(signal_assigns[1:i]...)
+                    $(_de_signal_assigns(signal_names, signal_read, signal_names[i:i])...)
                     return $(signal_names[i])
             end
             ) for i in eachindex(signal_names)

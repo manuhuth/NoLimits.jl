@@ -92,6 +92,11 @@ end
     res = fit_model(dm, NoLimits.MLE(optim_kwargs = (; iterations = 2)))
     @test plot_hidden_states(res) isa CairoMakie.Figure
     @test plot_hidden_states(res; figure_layout = :vector) isa Vector{CairoMakie.Figure}
+
+    # a person without observed values gets a warning and no panel
+    dm3 = DataModel(model, vcat(df, DataFrame(ID = 3, t = [0.0, 1.0], y = missing)); primary_id = :ID, time_col = :t)
+    fig3 = @test_logs (:warn, r"No non-missing observations") match_mode = :any plot_hidden_states(dm3)
+    @test length(_hm_axes(fig3)) == 2
 end
 
 @testset "HMM plots on AlgebraOfGraphics" begin

@@ -241,7 +241,7 @@ NamedTuple(θ_mcem)
 ```
 
 ```text
-(a = 1.0352223622524954, σ = 0.5151884418073654, ω = 0.44579367509692697)
+(a = 0.7997903412815812, σ = 0.5042292749510806, ω = 0.5237329212700768)
 ```
 
 ### Check Against the Built-in Fitter
@@ -270,7 +270,7 @@ axislegend(ax)
 fig1
 ```
 
-![Monte-Carlo EM parameter trajectories climbing from the deliberately wrong start to the built-in MCEM estimates (dashed); the residual jitter is Monte-Carlo noise in the Metropolis-Hastings E-step.](figures/md1/p_mcem.png)
+![Monte-Carlo EM parameter trajectories moving from the deliberately wrong start towards the built-in MCEM estimates (dashed); the residual jitter is Monte-Carlo noise in the Metropolis-Hastings E-step.](figures/md1/p_mcem.png)
 
 ## Part 3: Closed-Form-Posterior EM
 
@@ -445,8 +445,9 @@ The Part 1 linear model is also linear in its random effect with Gaussian noise,
 Monte-Carlo EM approximates it by sampling the posterior (a noisy path), while the closed-form EM
 evaluates it exactly (a smooth, deterministic path). Run from the same off-truth start, the
 closed-form EM reaches the `σ` of the built-in MCEM (0.491), and the Metropolis-Hastings EM ends
-near it (0.515 after 20 iterations). For `a` and `ω` the three estimates differ by up to 0.13 and
-0.07, which is of the order of their Wald standard errors (0.10 and 0.08, Part 5).
+near it (0.504 after 20 iterations). In `a`, which starts at 0, both are still on the way: 0.80 after
+20 and 0.92 after 25 iterations, against 1.05 for the built-in MCEM. EM moves `a` slowly here,
+because the random effect is centered at zero and not at `a`.
 
 ```julia
 θ_cf_lin, hist_cf_lin = closed_form_em(dm; θ_start=θ_start, n_iter=25)
@@ -455,7 +456,7 @@ near it (0.515 after 20 iterations). For `a` and `ω` the three estimates differ
 ```
 
 ```text
-(mh_mcem = (a = 1.0352223622524954, σ = 0.5151884418073654, ω = 0.44579367509692697), closed_form = (a = 0.9172692779416081, σ = 0.4913403745161131, ω = 0.5132001275701016), builtin_mcem = (a = 1.0481604470735653, σ = 0.49054694627081474, ω = 0.49051814522473836))
+(mh_mcem = (a = 0.7997903412815812, σ = 0.5042292749510806, ω = 0.5237329212700768), closed_form = (a = 0.9172692779416081, σ = 0.4913403745161131, ω = 0.5132001275701016), builtin_mcem = (a = 1.0481604470735653, σ = 0.49054694627081474, ω = 0.49051814522473836))
 ```
 
 ```julia
@@ -470,7 +471,7 @@ axislegend(ax3)
 fig3
 ```
 
-![The two hand-written EMs on the same model: the closed-form E-step gives a deterministic, smooth path, while the Metropolis-Hastings E-step jitters slightly above it; the closed-form path reaches the built-in MCEM estimate (dashed).](figures/md1/p_compare.png)
+![The two hand-written EMs on the same model: the closed-form E-step gives a deterministic, smooth path, while the Metropolis-Hastings E-step jitters around it; the closed-form path reaches the built-in MCEM estimate (dashed).](figures/md1/p_compare.png)
 
 ## Part 5: Embedding, Fine-Grained
 
@@ -642,7 +643,7 @@ p_embed
   `empirical_bayes_covariance` give an exact, sampling-free E-step whenever that posterior is
   Gaussian. On a shared linear-Gaussian model the two agree, the closed-form path being
   deterministic and the Monte-Carlo one noisy.
-- Both hand-written EMs move from a deliberately wrong start to estimates close to the built-in ones, and their
+- Both hand-written EMs move from a deliberately wrong start towards the built-in estimates, and their
   parameters are ordinary natural-scale `ComponentArray`s.
 - `build_fit_result` turns an estimate into the same `FitResult` the built-in fitters return, so
   a custom method inherits every accessor, plot, and transform; `kind=:frequentist_re` selects the

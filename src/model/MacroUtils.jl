@@ -92,6 +92,86 @@ function _macro_scope_bound(ex::Expr)
     return bound
 end
 
+# Each part of a `let` or generator with the names bound around it: binding values see the
+# earlier bindings only, iterators none of the generator's own names.
+function _nl_scoped_parts(ex::Expr)
+    bound = _macro_scope_bound(ex)
+    parts = Tuple{Any, Set{Symbol}}[]
+    if ex.head == :generator
+        push!(parts, (ex.args[1], bound))
+        for a in ex.args[2:end]
+            filtered = a isa Expr && a.head == :filter
+            filtered && push!(parts, (a.args[1], bound))
+            foreach(s -> push!(parts, (s.args[2], Set{Symbol}())), filtered ? a.args[2:end] : (a,))
+        end
+    else
+        spec = ex.args[1]
+        seen = Set{Symbol}()
+        for b in (spec isa Expr && spec.head == :block ? spec.args : (spec,))
+            if b isa Expr && b.head == :(=)
+                lhs = b.args[1]
+                if _nl_is_call(lhs)   # local function: its name and arguments are bound in the body
+                    push!(seen, _nl_unwhere(lhs).args[1])
+                    args = _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(lhs))
+                    push!(parts, (b.args[2], union(seen, args)))
+                else
+                    push!(parts, (b.args[2], copy(seen)))
+                    _nl_collect_bound_syms!(seen, lhs)
+                end
+            else
+                _nl_collect_bound_syms!(seen, b)
+            end
+        end
+        push!(parts, (ex.args[2], bound))
+    end
+    return parts
+end
+
+# Names that `ex` assigns in the scope around it (`begin` opens none) with `=`, `+=`, `.=` and the
+# like, also in loops, `let` bodies and closures: these reach an outer variable of the same name.
+function _nl_assigned_syms!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    if ex.head in (:let, :for, :generator)
+        for (part, own) in _nl_scoped_parts(ex.head == :for ? Expr(:let, ex.args...) : ex)
+            union!(out, setdiff!(_nl_assigned_syms!(Set{Symbol}(), part), own))
+        end
+        return out
+    elseif ex.head in (:->, :function) || ex.head == :(=) && _nl_is_call(ex.args[1])
+        sig = ex.args[1]
+        _nl_is_call(sig) && _nl_collect_bound_syms!(out, _nl_unwhere(sig).args[1])
+        own = _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(sig))
+        return union!(out, setdiff!(_nl_assigned_syms!(Set{Symbol}(), ex.args[2]), own))
+    elseif ex.head == :tuple   # keys of a named tuple are no variables
+        foreach(a -> _nl_assigned_syms!(out, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
+        return out
+    elseif endswith(string(ex.head), "=")
+        lhs = ex.args[1]
+        while lhs isa Expr && lhs.head in (:ref, :.)   # `v[i] = ` changes `v`
+            lhs = lhs.args[1]
+        end
+        _nl_collect_bound_syms!(out, lhs)
+    end
+    foreach(a -> _nl_assigned_syms!(out, a), ex.args)
+    return out
+end
+
+# The right-hand sides of a block run in one function, so a name that one of them assigns must not
+# be one that another uses (`used[j]`, by default with the name that line j defines).
+function _nl_check_locals(
+        block, names, exprs,
+        used = [push!(_nl_collect_free_syms!(Set{Symbol}(), ex), n) for (n, ex) in zip(names, exprs)]
+    )
+    for (i, ex) in enumerate(exprs)
+        assigned = _nl_assigned_syms!(Set{Symbol}(), ex)
+        for (j, syms) in enumerate(used)
+            clash = sort!(collect(intersect(assigned, syms)))
+            i == j || isempty(clash) ||
+                error("$(block): the right-hand side of `$(names[i])` assigns the local name(s) $(join(clash, ", ")), which the line of `$(names[j])` also uses. Use `let $(clash[1]) = ...` instead.")
+        end
+    end
+    return nothing
+end
+
 function _macro_collect_var_symbols(ex, out::Set{Symbol})
     ex isa Symbol && return (push!(out, ex); out)
     ex isa Expr || return out
@@ -104,7 +184,12 @@ function _macro_collect_var_symbols(ex, out::Set{Symbol})
             _macro_collect_var_symbols(arg, out)
         end
         return out
-    elseif ex.head in (:->, :function, :let, :generator)
+    elseif ex.head in (:let, :generator)
+        for (part, local_names) in _nl_scoped_parts(ex)
+            union!(out, setdiff!(_macro_collect_var_symbols(part, Set{Symbol}()), local_names))
+        end
+        return out
+    elseif ex.head in (:->, :function)
         inner = Set{Symbol}()
         foreach(arg -> _macro_collect_var_symbols(arg, inner), ex.args)
         return union!(out, setdiff!(inner, _macro_scope_bound(ex)))
@@ -215,32 +300,42 @@ function _rewrite_npf_calls(ex)
 end
 
 # RuntimeGeneratedFunctions turns a generator body into an opaque closure but cannot handle an
-# `if` filter. Lower a filtered generator as Julia does, to
+# `if` filter, and pairs the iterators of several clauses like `zip`. Lower such generators, and
+# those with a tuple target, as Julia does, to
 # `Base.Generator(((x, y),) -> body, Iterators.filter(((x, y),) -> c, Iterators.product(A, B)))`
-# (no `product` for one clause; a comprehension becomes `collect`). Its closures are then
-# ordinary call arguments, which RuntimeGeneratedFunctions converts. Nested `for` clauses
-# (`:flatten`) are left as written.
-_nl_is_filtered_generator(ex) = ex isa Expr && ex.head == :generator && length(ex.args) == 2 &&
-    ex.args[2] isa Expr && ex.args[2].head == :filter
+# (no `product` for one clause, `Iterators.flatten` for nested `for` clauses; a comprehension
+# becomes `collect`). Its closures are then ordinary call arguments, which
+# RuntimeGeneratedFunctions converts.
+function _nl_needs_lowering(ex)
+    ex isa Expr || return false
+    ex.head == :flatten && return true
+    ex.head == :generator || return false
+    length(ex.args) > 2 && return true
+    spec = ex.args[2]
+    return spec.head == :filter || (spec.args[1] isa Expr && spec.args[1].head == :tuple)
+end
 
 _rewrite_filtered_generators(ex) = ex
 function _rewrite_filtered_generators(ex::Expr)
-    ex.head == :flatten && return ex
     args = map(_rewrite_filtered_generators, ex.args)
-    if ex.head in (:comprehension, :typed_comprehension) && _nl_is_filtered_generator(ex.args[end])
+    iters_mod = Expr(:., :Base, QuoteNode(:Iterators))
+    if ex.head in (:comprehension, :typed_comprehension) && _nl_needs_lowering(ex.args[end])
         return Expr(:call, Expr(:., :Base, QuoteNode(:collect)), args...)
-    elseif _nl_is_filtered_generator(ex)
-        cond = args[2].args[1]
-        specs = args[2].args[2:end]
-        iters_mod = Expr(:., :Base, QuoteNode(:Iterators))
+    elseif ex.head == :flatten
+        return Expr(:call, Expr(:., iters_mod, QuoteNode(:flatten)), args...)
+    elseif _nl_needs_lowering(ex)
+        filtered = ex.args[2].head == :filter
+        specs = filtered ? args[2].args[2:end] : args[2:end]
         if length(specs) == 1
             lhs, iter = specs[1].args
         else
             lhs = Expr(:tuple, (sp.args[1] for sp in specs)...)
             iter = Expr(:call, Expr(:., iters_mod, QuoteNode(:product)), (sp.args[2] for sp in specs)...)
         end
-        kept = Expr(:call, Expr(:., iters_mod, QuoteNode(:filter)), _nl_iteration_lambda(lhs, cond), iter)
-        return Expr(:call, Expr(:., :Base, QuoteNode(:Generator)), _nl_iteration_lambda(lhs, args[1]), kept)
+        filtered && (
+            iter = Expr(:call, Expr(:., iters_mod, QuoteNode(:filter)), _nl_iteration_lambda(lhs, args[2].args[1]), iter)
+        )
+        return Expr(:call, Expr(:., :Base, QuoteNode(:Generator)), _nl_iteration_lambda(lhs, args[1]), iter)
     end
     return Expr(ex.head, args...)
 end

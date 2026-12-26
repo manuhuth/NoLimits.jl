@@ -66,12 +66,21 @@ end
 _prior_exceeds_bounds(pr::UnivariateDistribution, lo::Real, hi::Real) =
     minimum(pr) < lo || maximum(pr) > hi
 function _prior_exceeds_bounds(
-        pr::AbstractVector{<:UnivariateDistribution}, lo::AbstractVector, hi::AbstractVector
+        pr::AbstractVector{<:Distribution}, lo::AbstractVector, hi::AbstractVector
     )
     return any(map(_prior_exceeds_bounds, pr, lo, hi))
 end
-# Support of a joint prior (e.g. MvNormal) is not checkable per coordinate; assume unbounded.
-_prior_exceeds_bounds(pr, lo, hi) = true
+function _prior_exceeds_bounds(pr::MultivariateDistribution, lo, hi)
+    a, b = try
+        minimum(pr), maximum(pr)
+    catch err
+        err isa MethodError || rethrow()
+        return true     # Distributions.jl knows no extrema (e.g. MvTDist): assume an unbounded support
+    end
+    return any(a .< lo) || any(b .> hi)
+end
+# a matrix prior belongs to a RealDiagonalMatrix here, whose entries are positive (`_RestrictedPrior`)
+_prior_exceeds_bounds(::Union{MvLogNormal, MatrixDistribution}, lo, hi) = any(>(0), lo) || any(isfinite, hi)
 
 # The `:parameters` section as an iterations x parameters x chains array, with columns
 # named by `_chain_param_names`. `Array(chain)` would append the chains row-wise, and the
@@ -221,6 +230,7 @@ function build_fit_result(
         throw(ArgumentError("build_fit_result: `n_adapt` must be ≥ 0. Got: $(n_adapt)"))
     n_adapt < size(chain, 1) ||
         throw(ArgumentError("build_fit_result: `n_adapt` = $(n_adapt) discards every one of the $(size(chain, 1)) draws in `chain`; it must be smaller."))
+    notes = _mcmc_notes(dm, notes, fit_kwargs)
     result = MCMCResult(chain, sampler, n_samples, notes, observed)
     summary = FitSummary(
         _mcmc_objective(chain, n_adapt), missing,
@@ -390,15 +400,29 @@ function _structured_lie_logprior(p::_StructuredLiePrior, z::AbstractVector)
     return lp + _liepsd_log_volume(z, p.layout)
 end
 
+# Turing would draw some priors off the set of their parameter: a vector of univariate priors of a
+# ProbabilityVector gives entries that do not sum to 1, a matrix prior of a RealDiagonalMatrix a full
+# matrix. The parameter is then sampled from `base`, a distribution on its set, and the prior enters
+# through the correction. The target is that of BayesVEM: the density of the prior at the parameter, with
+# respect to the first k - 1 probabilities or to the diagonal entries.
+struct _RestrictedPrior{D, B}
+    prior::D
+    base::B
+end
+
 # The prior each free fixed effect gets in the Turing model; structured Lie blocks get a
 # `_StructuredLiePrior` centred at the free coordinates of their initial value.
 function _turing_priors(fe::FixedEffects, free_names)
     priors = get_priors(fe)
     spec_map = _spec_map(fe)
-    θ0_t = get_θ0_transformed(fe)
+    θ0, θ0_t = get_θ0_untransformed(fe), get_θ0_transformed(fe)
     vals = map(Tuple(free_names)) do n
         pr = _turing_prior(getfield(priors, n), n)
-        spec = spec_map[n]
+        spec, v = spec_map[n], getproperty(θ0, n)
+        spec.kind === :stickbreak && !(pr isa Union{Dirichlet, MvLogitNormal}) &&
+            return _RestrictedPrior(pr, Dirichlet(ones(length(v))))
+        pr isa MatrixDistribution && v isa AbstractVector &&
+            return _RestrictedPrior(pr, product_distribution([LogNormal(log(x), 1.0) for x in v]))
         (spec.kind === :lie && spec.lie !== nothing && pr isa MatrixDistribution) || return pr
         _check_liepsd_rotation_domain(spec.lie, n)
         z0 = collect(Float64, getproperty(θ0_t, n))
@@ -407,11 +431,29 @@ function _turing_priors(fe::FixedEffects, free_names)
     return NamedTuple{Tuple(free_names)}(vals)
 end
 
+# Turing would also draw every entry of a transition matrix freely, unless the prior is a distribution
+# on transition matrices, which Distributions.jl does not have. BayesVEM and its sampler stay on them.
+function _check_transition_matrix_priors(fe::FixedEffects, free_names, label::AbstractString)
+    priors, spec_map = get_priors(fe), _spec_map(fe)
+    for n in free_names
+        kind = spec_map[n].kind
+        kind in (:stickbreakrows, :lograterows) || continue
+        total = kind === :stickbreakrows ? 1 : 0
+        all(s -> isapprox(s, total; atol = 1.0e-8), sum(rand(Random.Xoshiro(0), getfield(priors, n)); dims = 2)) ||
+            throw(ArgumentError("$(label): draws from the prior of $(n) are not transition matrices (rows that sum to $(total)), and $(label) would sample all entries of $(n) freely. Use MCMC(; sampler = :bayesvem) or BayesVEM, which need random effects, or MAP."))
+    end
+    return nothing
+end
+
 # Hooks used by the generated Turing model: the distribution of the `~` statement, the
 # log-density correction added on top of it, and the natural-scale parameter value.
 _mcmc_sampling_dist(p) = p
-_mcmc_sampling_dist(p::_StructuredLiePrior) = p.base
+_mcmc_sampling_dist(p::Union{_StructuredLiePrior, _RestrictedPrior}) = p.base
 _mcmc_prior_correction(p, x) = false
+function _mcmc_prior_correction(p::_RestrictedPrior, x)
+    lb = logpdf(p.base, x)
+    return isfinite(lb) ? _logprior_eval(p.prior, x) - lb : lb
+end
 function _mcmc_prior_correction(p::_StructuredLiePrior, z)
     lb = logpdf(p.base, z)
     isfinite(lb) || return lb  # outside the rotation domain: -Inf, not Inf - Inf

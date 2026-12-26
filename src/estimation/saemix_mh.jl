@@ -36,7 +36,8 @@ Random effects that belong to the same individuals (for example several scalar r
 grouped by the same column) form one vector, as the individual parameters of a subject in
 saemix: kernel 1 also proposes all of them at once from their priors, and the blocks of
 kernel 3 run across them. Kernel 2 moves one coordinate at a time. Simplex-valued random
-effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
+effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector; kernels 2 and 3 move them in
+their additive log-ratios.
 
 Normal random effects of two grouping levels that enter the model only as a sum
 (`η_site + η_id`) are also moved against each other: each sweep ends with one exact draw of the shift between
@@ -72,9 +73,10 @@ eliminating interpreter and compilation overhead.
 - `rw_init::Float64 = 0.5`: saemix initial RW scale multiplier.
 - `cold_start_sweeps::Int = 50`: burn-in sweeps run, and discarded, each time an existing
   chain is replaced by a new one started from a prior draw. This happens with
-  `warm_start = false` (SAEM, MCEM, `sample_random_effects`) at every E-step after the
+  `warm_start = false` (SAEM, MCEM) at every E-step after the
   first, so each of these E-steps costs `cold_start_sweeps` sweeps more than with the
   default `warm_start = true`, which keeps the chains and runs no burn-in.
+  `sample_random_effects` runs one chain, whose burn-in is its keyword `n_adapt`.
 
 Backward-compatible aliases:
 
@@ -315,9 +317,9 @@ function _saemixmh_level_plp!(
         end
         r = lv.range
         if lv.is_scalar
-            level_plp[k] = logpdf(dist, b[first(r)])
+            level_plp[k] = _amh_logpdf(dist, b[first(r)])
         else
-            level_plp[k] = logpdf(dist, view(b, r))
+            level_plp[k] = _amh_logpdf(dist, view(b, r))
         end
     end
     return level_plp
@@ -433,6 +435,12 @@ function _saemixmh_init_domega2(
             # (proposal is in z-space for those types); identity for MvNormal.
             V_dist = if lv.re_type == :MvLogNormal || lv.re_type == :MvLogitNormal
                 cov(dist.normal)
+            elseif lv.re_type == :Dirichlet
+                # Gamma(α_j) variables divided by their sum: Var[log G_j] = trigamma(α_j)
+                Diagonal(SpecialFunctions.trigamma.(dist.alpha))
+            elseif _re_marginals(dist) !== nothing
+                # a copula has no `cov`, and some margins (`LogitNormal`) have no `var`
+                Diagonal([_saemixmh_zspace_std(m, lv.re_type)^2 for m in _re_marginals(dist)])
             else
                 cov(dist)
             end
@@ -454,7 +462,7 @@ function _saemixmh_build_blocks(levels::Vector{_SaemixMHLevel}, domega2)
     order = Vector{Int}[]
     for (k, lv) in enumerate(levels)
         # one entry cannot move alone on a simplex: these levels keep their own kernels
-        lv.re_type in (:MvLogitNormal, :Dirichlet) && continue
+        lv.re_type in _SIMPLEX_RE_TYPES && continue
         g = get!(groups, lv.group_pos) do
             push!(order, Int[])
             last(order)
@@ -738,6 +746,35 @@ function _saemixmh_adapt!(
     return
 end
 
+# Random-walk step of the coordinates `coords` of level `lv` in the bijected space, with the scales in
+# column `col` of `domega2`. Writes the proposal to `b_prop` and returns its log-Jacobian correction.
+# A simplex walks in its additive log-ratios, as none of its entries can move alone. The step of the last
+# entry, their reference, shifts all of them: a rare last entry hardly moves by steps of single ratios.
+function _saemixmh_walk!(
+        b_prop::Vector{Float64}, b::Vector{Float64}, lv::_SaemixMHLevel, coords,
+        domega2::Matrix{Float64}, col::Int, rng::AbstractRNG
+    )
+    r = lv.range
+    if lv.re_type in _SIMPLEX_RE_TYPES
+        z_curr = _amh_bij_forward(Val(:MvLogitNormal), view(b, r))
+        z_prop = copy(z_curr)
+        for d in coords
+            δ = domega2[d, col] * randn(rng)
+            d == lv.dim ? (z_prop .-= δ) : (z_prop[d] += δ)
+        end
+        b_prop[r] = _amh_bij_inverse(Val(:MvLogitNormal), z_prop)
+        return _amh_bij_log_jac(Val(:MvLogitNormal), z_prop, z_curr)
+    end
+    log_jac = 0.0
+    for d in coords
+        z_curr_d = _amh_bij_forward(lv.re_type, b[r[d]])
+        z_prop_d = z_curr_d + domega2[d, col] * randn(rng)
+        b_prop[r[d]] = _amh_bij_inverse(lv.re_type, z_prop_d)
+        log_jac += _amh_bij_log_jac(lv.re_type, z_prop_d, z_curr_d)
+    end
+    return log_jac
+end
+
 # ---------------------------------------------------------------------------
 # Kernel 2: per-dimension adaptive random-walk MH (full log-joint acceptance)
 # ---------------------------------------------------------------------------
@@ -783,16 +820,14 @@ function _saemixmh_kern2!(
             # Per-dimension coordinate-wise proposal (in bijected z-space)
             for d in 1:(lv.dim)
                 copyto!(b_prop, b)
-                z_curr_d = _amh_bij_forward(lv.re_type, b[r[d]])
-                z_prop_d = z_curr_d + domega2_k[d, 1] * randn(rng)
-                b_prop[r[d]] = _amh_bij_inverse(lv.re_type, z_prop_d)
-                log_jac_d = _amh_bij_log_jac(lv.re_type, z_prop_d, z_curr_d)
+                log_jac_d = _saemixmh_walk!(b_prop, b, lv, d, domega2_k, 1, rng)
 
-                # New prior lp for this level (using b_prop)
+                # New prior lp for this level (using b_prop). Where it is not finite, the proposal is
+                # rejected without the model, which need not be defined there.
                 new_plp = if lv.is_scalar
-                    logpdf(dist, b_prop[first(r)])
+                    _amh_logpdf(dist, b_prop[first(r)])
                 else
-                    logpdf(dist, view(b_prop, r))
+                    _amh_logpdf(dist, view(b_prop, r))
                 end
 
                 # Full log-joint ratio; fast path avoids temporary vector allocation
@@ -803,7 +838,7 @@ function _saemixmh_kern2!(
                     pos = lv.group_pos[1]
                     i = get_inds(batch_info)[pos]
                     η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
+                    ll_new = isfinite(new_plp) ? _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i)) : -Inf
                     Δ = new_plp - state.level_plp[k] + (ll_new - indiv_ll[pos]) + log_jac_d
                     if log(rand(rng)) < Δ
                         copyto!(b, b_prop)
@@ -818,7 +853,7 @@ function _saemixmh_kern2!(
                     for (gi, pos) in enumerate(lv.group_pos)
                         i = get_inds(batch_info)[pos]
                         η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
+                        ll_new = isfinite(new_plp) ? _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i)) : -Inf
                         new_ll[gi] = ll_new
                         Δ_ll += ll_new - indiv_ll[pos]
                     end
@@ -901,19 +936,15 @@ function _saemixmh_kern3!(
             for k2 in 1:nb_iter2
                 vk2 = VK[k2 .+ vk]
                 copyto!(b_prop, b)
-                log_jac_block = 0.0
+                log_jac_block = _saemixmh_walk!(b_prop, b, lv, vk2, domega2_k, nrs2, rng)
                 for coord in vk2
-                    z_curr_c = _amh_bij_forward(lv.re_type, b[r[coord]])
-                    z_prop_c = z_curr_c + domega2_k[coord, nrs2] * randn(rng)
-                    b_prop[r[coord]] = _amh_bij_inverse(lv.re_type, z_prop_c)
-                    log_jac_block += _amh_bij_log_jac(lv.re_type, z_prop_c, z_curr_c)
                     nt2[coord] += 1
                 end
 
                 new_plp = if lv.is_scalar
-                    logpdf(dist, b_prop[first(r)])
+                    _amh_logpdf(dist, b_prop[first(r)])
                 else
-                    logpdf(dist, view(b_prop, r))
+                    _amh_logpdf(dist, view(b_prop, r))
                 end
 
                 state.n_total += 1
@@ -921,7 +952,7 @@ function _saemixmh_kern3!(
                     pos = lv.group_pos[1]
                     i = get_inds(batch_info)[pos]
                     η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
+                    ll_new = isfinite(new_plp) ? _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i)) : -Inf
                     Δ = new_plp - state.level_plp[k] + (ll_new - indiv_ll[pos]) +
                         log_jac_block
                     if log(rand(rng)) < Δ
@@ -939,7 +970,7 @@ function _saemixmh_kern3!(
                     for (gi, pos) in enumerate(lv.group_pos)
                         i = get_inds(batch_info)[pos]
                         η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
+                        ll_new = isfinite(new_plp) ? _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i)) : -Inf
                         new_ll[gi] = ll_new
                         Δ_ll += ll_new - indiv_ll[pos]
                     end
@@ -996,10 +1027,11 @@ function _saemixmh_block_accept!(
     )
     group_pos = state.levels[first(blk.levels)].group_pos
     new_ll = state.ll_scratch
+    inside = all(isfinite, blk.plp)
     for (gi, pos) in enumerate(group_pos)
         i = get_inds(batch_info)[pos]
         η_ind = _build_eta_ind(dm, i, batch_info, state.b_prop, const_cache, θ_re)
-        new_ll[gi] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
+        new_ll[gi] = inside ? _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i)) : -Inf
         Δ += new_ll[gi] - state.indiv_ll[pos]
     end
     state.n_total += 1
@@ -1086,8 +1118,8 @@ function _saemixmh_kern3_block!(
                 end
                 for (j, k) in enumerate(blk.levels)
                     lv = state.levels[k]
-                    blk.plp[j] = lv.is_scalar ? logpdf(dists[j], b_prop[first(lv.range)]) :
-                        logpdf(dists[j], view(b_prop, lv.range))
+                    blk.plp[j] = lv.is_scalar ? _amh_logpdf(dists[j], b_prop[first(lv.range)]) :
+                        _amh_logpdf(dists[j], view(b_prop, lv.range))
                     Δ += blk.plp[j] - state.level_plp[k]
                 end
                 if _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, Δ; xtab)

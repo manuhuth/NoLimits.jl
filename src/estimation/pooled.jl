@@ -1471,8 +1471,10 @@ function _fit_pooled(
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = PooledResult(sol, sol.objective, niter, raw, notes, η_hat, strategies)
+    # A frozen start as the fit used it: the transform gives a covariance its declared structure.
+    used = NamedTuple(n => getproperty(θ_hat_u, n) for n in keys(merged_constants) if !haskey(constants, n))
     fit_kwargs = (
-        constants = merged_constants,
+        constants = merge(merged_constants, used),
         penalty = penalty,
         ode_args = ode_args,
         ode_kwargs = ode_kwargs,
