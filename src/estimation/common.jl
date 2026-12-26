@@ -1816,8 +1816,8 @@ end
 # idiom): log-scale by convention even though the declared block is `:identity`, so their
 # natural step is 1 — this is nlmixr2 assigning `scaleC = 1` to "parameters in an
 # exponential", read off our stored model source instead of their parsed model.
-# The same holds for the mean of a random effect that is a term of the exponent (`cl = exp(η)`,
-# `η ~ Normal(tcl + β * wt, ω)`), and for the location of a log-normal one. Only terms of a sum
+# With `re_means` (only GHQuadrature) also the mean of a random effect that is a term of the exponent
+# (`cl = exp(η)`, `η ~ Normal(tcl + β * wt, ω)`), and the location of a log-normal one. Only terms of a sum
 # are followed: `xmid` in `exp((xmid - t) / scal)` with `xmid = η` is not on the log scale.
 # ponytail: `exp` only. nlmixr2 also special-cases powers, boxCox/yeoJohnson, factorials
 # and natural-scale residual-error parameters; add those if a model turns out to need them.
@@ -1853,7 +1853,7 @@ function _sum_terms!(out::Set{Symbol}, ex, defs)
     return out
 end
 
-function _model_exponentiated_symbols(model, re_means = true)
+function _model_exponentiated_symbols(model, re_means = false)
     out = Set{Symbol}()
     src = get_source(model)
     src === nothing && return out
@@ -1879,7 +1879,7 @@ function _model_exponentiated_symbols(model, re_means = true)
     return out
 end
 
-@once function _precondition_scale(model, free_names, θ0_free_t, re_means = true)
+@once function _precondition_scale(model, free_names, θ0_free_t, re_means = false)
     T = eltype(θ0_free_t)
     ft = get_transform(get_fixed(model))
     spec_of = Dict(ft.names[i] => ft.specs[i] for i in eachindex(ft.names))
@@ -1931,7 +1931,7 @@ end
 # is the same affine operation, so no driver hand-writes the formula a second time.
 # One return path on purpose — a two-branch return would make the closure types a Union at every
 # call site and put a dynamic dispatch inside the objective.
-function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool, re_means::Bool = true)
+function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool, re_means::Bool = false)
     T = eltype(θ0_free_t)
     θ0_pc = on ? collect(θ0_free_t) : zeros(T, length(θ0_free_t))
     s_pc = on ? _precondition_scale(model, free_names, θ0_free_t, re_means) :

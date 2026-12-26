@@ -188,7 +188,7 @@ method = NoLimits.Pooled(;
 | `n_probes` | `3` | Number of probe points (start + jittered) for the transformed-scale sensitivity analysis. |
 | `mc_draws` | `256` | Fixed base draws for the Monte-Carlo plug-in mean of normalizing-flow random effects. |
 | `lb`, `ub`, `ignore_model_bounds` | `nothing`, `nothing`, `false` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
-| `precondition` | `true` | Optimize the scaled offset `z` with `θ_transformed = θ0 + s .* z` instead of the transformed vector; `s` is 1 for log/logit coordinates and for `:identity` parameters that the model exponentiates (also as the mean of a random effect), and `max(abs(θ0), 1)` for other `:identity` coordinates. `false` optimizes the transformed vector directly. |
+| `precondition` | `true` | Optimize the scaled offset `z` with `θ_transformed = θ0 + s .* z` instead of the transformed vector; `s` is 1 for log/logit coordinates and for `:identity` parameters that the model exponentiates, and `max(abs(θ0), 1)` for other `:identity` coordinates. `false` optimizes the transformed vector directly. |
 
 ## MAP Regularization: `PooledMap`
 

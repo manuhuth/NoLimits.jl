@@ -5378,10 +5378,9 @@ end
     end
 
     # The optimizer works on the preconditioned offset z; everything downstream of these two
-    # maps stays on the transformed θ scale. `false`: the means of exponentiated random effects
-    # keep a step of their own size. With step 1, Laplace and FOCEI lost good fits from near starts.
+    # maps stays on the transformed θ scale.
     θ0_pc, s_pc, _θt_from_z, _z_from_θt = _precondition_maps(
-        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method), false
+        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method)
     )
 
     function obj_only(z, p)
