@@ -2485,6 +2485,17 @@ function _fit_model(
         end
     end
 
+    # `ess_hist` is a mean, which hides a single batch; the limit is that of `_log_mean_weight`
+    low = finish !== nothing && finish.accepted ? Int[] :
+        findall(bi -> ess_by_batch[bi] < 10 && size(samples_by_batch[bi], 2) >= 100, eachindex(ess_by_batch))
+    if !isempty(low)
+        ids = [_individual_id(dm, i) for bi in low for i in get_inds(batch_infos[bi])]
+        @warn "MCEM: in the last E-step a few importance draws carry the whole weight of $(length(low)) batch(es) " *
+            "(smallest effective sample size $(round(minimum(ess_by_batch[low]); digits = 1)); $(get_primary_id(dm)): " *
+            "$(join(first(ids, 10), ", "))$(length(ids) > 10 ? ", ..." : "")), so the estimates can be off. Use the " *
+            "default proposal of `MCEM_IS`, more draws, or `MCEM_MCMC`."
+    end
+
     limit_fails = _em_limit_fails("MCEM", fe, θ_hat_t, θ_hat_u, free_names) do θ
         _mcem_Q(
             dm, batch_infos, θ, const_cache, ll_cache, samples_by_batch,
