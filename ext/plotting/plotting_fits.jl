@@ -3,7 +3,7 @@
 # Fit/data/diagnostic plotting on the Makie panel layer (see plotting.jl). Ported 1:1
 # from the Plots.jl extension; Plots draw calls translated to panel-layer helpers.
 
-using NoLimits: _cache_dm_conflict, _check_cache_overrides
+using NoLimits: _cache_dm, _cache_dm_conflict, _check_cache_overrides, _warn_unused_cache, _fit_ode_options
 
 # Panel label of individual `i` ("ID: 3"): the facet title and the `:panel` value.
 _individual_panel(dm::DataModel, i::Integer) = string(get_primary_id(dm), ": ", _individual_id(dm, i))
@@ -454,11 +454,12 @@ function plot_fits(
         rng::AbstractRNG = _default_rng()
     )
     _is_posterior_draw_fit(res) || _check_cache_overrides(
-        "plot_fits", cache, params, constants_re, _cache_dm_conflict(res, dm)
+        "plot_fits", cache, params, constants_re, _cache_dm_conflict(dm, cache)
     )
-    dm = _get_dm(res, dm)
+    _warn_unused_cache("plot_fits", res, cache)
+    dm = _cache_dm(res, dm, cache)
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm)
     obs_name = _get_observable(dm, observable)
     (is_mv, detected_n_marginals) = _obs_multivariate_info(dm, obs_name)
     n_marginals = is_mv ? detected_n_marginals : 1
@@ -502,7 +503,7 @@ function plot_fits(
                 kwargs_subplot = kwargs_subplot,
                 kwargs_layout = kwargs_layout,
                 save_path = nothing,
-                cache = cache,
+                cache = _is_posterior_draw_fit(res) ? nothing : cache,
                 # the cache already holds them unless the fit is posterior-draw
                 params = _is_posterior_draw_fit(res) ? params : NamedTuple(),
                 constants_re = _is_posterior_draw_fit(res) ? constants_re : NamedTuple(),
@@ -565,6 +566,7 @@ function plot_fits(
         y_obs = getfield(get_obs(get_series(ind)), obs_name)
         x_obs_plot, y_obs_plot = is_mv ? (nothing, nothing) :
             _collect_scalar_series(x_obs, y_obs)
+        isempty(obs_rows) && continue
         panel = _individual_panel(dm, i)
         push!(panels, panel)
         xs_per_margin = nothing
@@ -597,7 +599,7 @@ function plot_fits(
                 sol_accessors = nothing
                 compiled = nothing
                 if get_de(get_model(dm)) !== nothing
-                    sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+                    sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; _fit_ode_options(res)...)
                     sol_accessors = _sol_accessors_with_crossings(
                         get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                     )

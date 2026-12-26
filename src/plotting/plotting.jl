@@ -341,8 +341,24 @@ function _check_cache_overrides(
     return nothing
 end
 
-_cache_dm_conflict(res::FitResult, dm) =
-    dm !== nothing && get_data_model(res) !== nothing && dm !== get_data_model(res)
+_cache_dm_conflict(dm, cache) = cache !== nothing && dm !== nothing && dm !== cache.dm
+
+# Without `dm`, a call with a cache uses the data the cache was built for.
+_cache_dm(res::FitResult, dm, cache) = _get_dm(
+    res, dm === nothing && cache !== nothing && !_is_posterior_draw_fit(res) ? cache.dm : dm
+)
+
+function _warn_unused_cache(fn::AbstractString, res::FitResult, cache)
+    cache !== nothing && _is_posterior_draw_fit(res) &&
+        @warn "$(fn): a posterior-draw fit does not use `cache`, nor its `params`, `constants_re`, `dm`, `mcmc_draws` and `mcmc_warmup`; pass these to $(fn) itself."
+    return nothing
+end
+
+# Solver options of the fit, for the solves of the diagnostics.
+_fit_ode_options(res::FitResult) = (;
+    ode_args = _fit_kw(res, :ode_args, ()),
+    ode_kwargs = _as_namedtuple(_fit_kw(res, :ode_kwargs, NamedTuple())),
+)
 
 # Component name `b_k` (as in UQ results: the k-th entry of vec(b)) split into
 # (:b, k), or `nothing`. Shared by the plot parameter selections (#475).
@@ -406,6 +422,7 @@ struct PlotCache{S, O, P, R}
     obs_dists::O
     params::P
     random_effects::R
+    dm::DataModel
 end
 
 # Apply HMM forward-filter step for one observable column.
@@ -868,6 +885,46 @@ function _mcmc_param_value(vals, iter_idx::Int, var_idx::Int, chain_idx::Int)
     return vals[iter_idx, var_idx, chain_idx]
 end
 
+# Levels without a fixed value, per random effect, in the order of the chain columns `η_vals[i]`.
+function _fit_re_levels(dm::DataModel, constants_re)
+    fixed = _normalize_constants_re(dm, _as_namedtuple(constants_re); strict = false)
+    values = get_re_values(get_re_group_info(dm))
+    names = Tuple(get_re_names(get_random(get_model(dm))))
+    return NamedTuple{names}(
+        map(n -> [l for l in getfield(values, n) if !(haskey(fixed, n) && haskey(fixed[n], l))], names)
+    )
+end
+
+function _mcmc_notes(dm::DataModel, notes, fit_kwargs)
+    notes isa NamedTuple || return notes
+    cre = get(fit_kwargs, :constants_re, NamedTuple())
+    return merge((; re_levels = _fit_re_levels(dm, cre)), notes)
+end
+
+# The column of a level is that of the fit, not of the DataModel or `constants_re` of the call.
+function _chain_re_levels(res::FitResult, dm::DataModel)
+    notes = get_result(res).notes
+    notes isa NamedTuple && haskey(notes, :re_levels) && return notes.re_levels
+    # A result without stored levels: only the data of the fit give them.
+    fp = _fit_kw(res, :data_fingerprint, nothing)
+    dm_fit = get_data_model(res)
+    of_fit(d) = d !== nothing && (fp === nothing ? d === dm_fit : fp == _data_fingerprint(d))
+    of_fit(dm_fit) || (dm_fit = of_fit(dm) ? dm : nothing)
+    dm_fit === nothing && error(
+        "This MCMC result does not store the levels of its random effects, and the data of the fit are not available. Pass the DataModel of the fit, or refit."
+    )
+    return _fit_re_levels(dm_fit, _fit_kw(res, :constants_re, NamedTuple()))
+end
+
+_chain_columns(levels) = Dict{Any, Int}(l => i for (i, l) in enumerate(levels))
+
+# Fixed levels of a call: those of the fit, which have no chain column, and those of the call.
+function _chain_fixed_re(res::FitResult, dm::DataModel, constants_re::NamedTuple)
+    a = _normalize_constants_re(dm, _as_namedtuple(_fit_kw(res, :constants_re, NamedTuple())); strict = false)
+    b = _normalize_constants_re(dm, constants_re)
+    return merge(a, NamedTuple(k => merge(get(a, k, Dict{Any, Any}()), v) for (k, v) in Base.pairs(b)))
+end
+
 function _mcmc_random_effects_means(
         res::FitResult,
         dm::DataModel,
@@ -882,7 +939,8 @@ function _mcmc_random_effects_means(
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return Vector{ComponentArray}(undef, length(get_individuals(dm)))
 
-    fixed_maps = _normalize_constants_re(dm, constants_re)
+    fixed_maps = _chain_fixed_re(res, dm, constants_re)
+    fit_levels = _chain_re_levels(res, dm)
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
@@ -900,7 +958,10 @@ function _mcmc_random_effects_means(
         dim = re_meta[re].dim
         level_dims[re] = dim
         re_map = Dict{Any, Any}()
-        for (i, lvl) in enumerate(levels_free)
+        columns = _chain_columns(getfield(fit_levels, re))
+        for lvl in levels_free
+            i = get(columns, lvl, 0)
+            i == 0 && error("The MCMC fit holds no draws of random effect $(re) for level $(lvl): it was not a level of the fit.")
             if dim == 1
                 name = Symbol(string(re), "_vals[", i, "]")
                 # A length-1 multivariate RE is sampled as a vector: `η_vals[i][1]`.
@@ -1029,7 +1090,7 @@ function _mcmc_drawn_params(
     vals = _chain_array3(chain)
 
     re_names = get_re_names(get_random(get_model(dm)))
-    fixed_maps = _normalize_constants_re(dm, constants_re)
+    fixed_maps = _chain_fixed_re(res, dm, constants_re)
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
@@ -1094,7 +1155,8 @@ function _mcmc_drawn_params(
     end
 
     dims = Dict{Symbol, Int}(re => re_meta[re].dim for re in re_names)
-    lvl_to_idx_by_re = _lvl_to_idx_by_re(re_names, re_meta)
+    fit_levels = _chain_re_levels(res, dm)
+    lvl_to_idx_by_re = Dict{Symbol, Dict{Any, Int}}(re => _chain_columns(getfield(fit_levels, re)) for re in re_names)
 
     θ_draws = Vector{ComponentArray}(undef, length(draw_idxs))
     η_draws = Vector{Vector{ComponentArray}}(undef, length(draw_idxs))
@@ -1559,7 +1621,7 @@ function _fill_plot_cache(
         end
     end
 
-    return PlotCache(sols, obs_dists, θ, η_vec)
+    return PlotCache(sols, obs_dists, θ, η_vec, dm)
 end
 
 function build_plot_cache(res::MultistartFitResult; kwargs...)

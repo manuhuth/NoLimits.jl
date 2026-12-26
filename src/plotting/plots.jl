@@ -494,7 +494,7 @@ end
 # compute_shrinkage only warns per skipped random effect; report the first reason (#473).
 function _shrinkage_empty_reason(res::FitResult, dm, constants_re)
     dm_use = _get_dm(res, dm)
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm_use)
     for re in get_re_names(get_random(get_model(dm_use)))
         try
             _re_level_values(
@@ -515,12 +515,14 @@ function _collect_series(
         dm::DataModel, obs_name::Symbol,
         θ::ComponentArray, η::Vector; want_sigma::Bool,
         marginal::Union{Nothing, Int} = nothing, n_marginals::Int = 1,
-        fn::AbstractString = "This diagnostic"
+        fn::AbstractString = "This diagnostic", need_sigma::Bool = want_sigma,
+        ode::NamedTuple = (;)
     )
     dv_all = Float64[]
     pred_all = Float64[]
     sigma_all = Float64[]
     n_no_mean = 0
+    n_no_sigma = 0
 
     for i in eachindex(get_individuals(dm))
         ind = get_individuals(dm)[i]
@@ -531,7 +533,7 @@ function _collect_series(
 
         sol_accessors = nothing
         if get_de(get_model(dm)) !== nothing
-            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; ode...)
             sol_accessors = _sol_accessors_with_crossings(
                 get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
             )
@@ -570,13 +572,13 @@ function _collect_series(
                 NaN
             end
             isfinite(pred_val) || (n_no_mean += 1; continue)
-            if want_sigma
+            if need_sigma
                 sigma_val = try
                     Float64(std(dist))
                 catch
                     NaN
                 end
-                (isfinite(sigma_val) && sigma_val > 0) || continue
+                (isfinite(sigma_val) && sigma_val > 0) || (n_no_sigma += 1; continue)
                 push!(sigma_all, sigma_val)
             end
 
@@ -586,6 +588,8 @@ function _collect_series(
     end
     isempty(dv_all) && n_no_mean > 0 &&
         error("$(fn): the outcome distribution of :$(obs_name) has no finite mean, so PRED/IPRED are undefined.")
+    isempty(dv_all) && n_no_sigma > 0 &&
+        error("$(fn): the outcome distribution of :$(obs_name) has no finite standard deviation, so WRES is undefined.")
     return dv_all, pred_all, sigma_all
 end
 

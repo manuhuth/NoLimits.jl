@@ -607,6 +607,7 @@ function _mcmc_result(
         (; n_samples, n_adapt = n_warmup, n_adapt_requested = n_adapt, rhat, ess),
         NamedTuple()
     )
+    notes = NoLimits._mcmc_notes(dm, notes, fit_kwargs)
     result = MCMCResult(chain, sampler, n_samples, notes, get_df(dm)[:, get_obs_cols(dm)])
     res = FitResult(
         method, result, summary, diagnostics,

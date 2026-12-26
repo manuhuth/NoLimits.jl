@@ -33,12 +33,12 @@ end
 
 # Observation-formula evaluator for individual `i`: `row_dist(j, row, η_row)` returns the
 # outcome distribution of `obs_name` at the j-th observation row.
-function _hmm_obs_dist_fn(dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer)
+function _hmm_obs_dist_fn(dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer; ode::NamedTuple = (;))
     model = get_model(dm)
     ind = get_individuals(dm)[i]
     sol_accessors = nothing
     if get_de(model) !== nothing
-        sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+        sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; ode...)
         sol_accessors = _sol_accessors_with_crossings(
             model, sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
         )
@@ -66,12 +66,14 @@ end
 
 # Filtered hidden-state posteriors of individual `i` at its non-missing observations:
 # `(x, posteriors)` with one probability vector per kept observation.
-function _hmm_state_posteriors(dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer, x_axis_feature)
+function _hmm_state_posteriors(
+        dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer, x_axis_feature; ode::NamedTuple = (;)
+    )
     ind = get_individuals(dm)[i]
     obs_rows = get_obs_rows(get_row_groups(dm))[i]
     x_vals = _get_x_values(dm, ind, obs_rows, x_axis_feature)
     rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
-    row_dist = _hmm_obs_dist_fn(dm, obs_name, θ, η_ind, i)
+    row_dist = _hmm_obs_dist_fn(dm, obs_name, θ, η_ind, i; ode = ode)
     y_all = getfield(get_obs(get_series(ind)), obs_name)
     xs = Float64[]
     posteriors = Vector{Vector{Float64}}()
@@ -109,7 +111,7 @@ function _plot_hidden_states_impl(
         dm::DataModel, obs_name::Symbol, θ, η_vec, inds::AbstractVector{<:Integer};
         x_axis_feature, shared_x_axis::Bool, shared_y_axis::Bool, ncols::Integer,
         style::PlotStyle, kwargs_subplot, kwargs_layout,
-        save_path::Union{Nothing, String} = nothing
+        save_path::Union{Nothing, String} = nothing, ode::NamedTuple = (;)
     )
     df = DataFrame(
         panel = String[], x = Float64[], top = Float64[], bottom = Float64[],
@@ -121,7 +123,7 @@ function _plot_hidden_states_impl(
     for i in inds
         panel = _individual_panel(dm, i)
         push!(panels, panel)
-        xs, posts = _hmm_state_posteriors(dm, obs_name, θ, η_vec[i], i, x_axis_feature)
+        xs, posts = _hmm_state_posteriors(dm, obs_name, θ, η_vec[i], i, x_axis_feature; ode = ode)
         if isempty(xs)
             @warn "No non-missing observations found for individual $(panel)."
             continue
@@ -215,7 +217,7 @@ function plot_hidden_states(
     dm = _get_dm(res, dm)
     _hmm_check_layout(figure_layout, save_path)
     _check_positive_int(ncols, "ncols")
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm)
     obs_name = _hmm_observable(dm, observable, "plot_hidden_states")
     _is_posterior_draw_fit(res) &&
         error("plot_hidden_states does not support posterior draws yet.")
@@ -226,7 +228,7 @@ function plot_hidden_states(
     return _hidden_states_figures(
         dm, obs_name, θ, η_vec, individuals_idx, figure_layout, save_path;
         x_axis_feature, shared_x_axis, shared_y_axis, ncols, style, kwargs_subplot,
-        kwargs_layout,
+        kwargs_layout, ode = _fit_ode_options(res),
     )
 end
 
@@ -265,13 +267,15 @@ end
 # Per-state emission marginals of individual `i` at observation `row`: a tidy table with
 # columns `state, x, y, series, kind` (`kind` = "pdf" for continuous marginals drawn as
 # lines, "pmf" for discrete marginals drawn as points).
-function _hmm_emission_table(dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer, row::Int)
+function _hmm_emission_table(
+        dm::DataModel, obs_name::Symbol, θ, η_ind, i::Integer, row::Int; ode::NamedTuple = (;)
+    )
     obs_rows = get_obs_rows(get_row_groups(dm))[i]
     j = findfirst(==(row), obs_rows)
     j === nothing && error("Observation row $(row) not found for individual $(i).")
     rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
     η_row = _row_random_effects_at(dm, i, j, η_ind, rowwise_re; obs_only = true)
-    dist = _hmm_obs_dist_fn(dm, obs_name, θ, η_ind, i)(j, row, η_row)
+    dist = _hmm_obs_dist_fn(dm, obs_name, θ, η_ind, i; ode = ode)(j, row, η_row)
     dist isa MVDiscreteTimeDiscreteStatesHMM || throw(
         ArgumentError(
             "plot_emission_distributions requires an MVDiscreteTimeDiscreteStatesHMM " *
@@ -348,7 +352,7 @@ function _plot_emission_impl(
         dm::DataModel, obs_name::Symbol, θ, η_vec;
         individuals_idx, time_idx, time_point, time_col, shared_y_axis::Bool,
         style::PlotStyle, kwargs_subplot, kwargs_layout,
-        save_path::Union{Nothing, String}, figure_layout::Symbol
+        save_path::Union{Nothing, String}, figure_layout::Symbol, ode::NamedTuple = (;)
     )
     dist_rep = _representative_dist(dm, obs_name, nothing)
     dist_rep isa MVDiscreteTimeDiscreteStatesHMM || throw(
@@ -367,7 +371,7 @@ function _plot_emission_impl(
         obs_rows = get_obs_rows(get_row_groups(dm))[i]
         row = _resolve_emission_row(dm, obs_rows, time_idx, time_point, time_col_use)
         label = string(_individual_panel(dm, i), "\nt = ", get_df(dm)[row, time_col_use])
-        df, n_states, n_marg = _hmm_emission_table(dm, obs_name, θ, η_vec[i], i, row)
+        df, n_states, n_marg = _hmm_emission_table(dm, obs_name, θ, η_vec[i], i, row; ode = ode)
         df[!, :row] = fill(label, nrow(df))
         push!(tables, df)
         push!(rows, label)
@@ -456,7 +460,7 @@ function plot_emission_distributions(
     )
     _emission_checks(figure_layout, time_idx, time_point, save_path)
     dm = _get_dm(res, dm)
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm)
     obs_name = _emission_observable(dm, observable)
     _is_posterior_draw_fit(res) &&
         error("plot_emission_distributions does not support posterior draws.")
@@ -467,7 +471,7 @@ function plot_emission_distributions(
     return _plot_emission_impl(
         dm, obs_name, θ, η_vec;
         individuals_idx, time_idx, time_point, time_col, shared_y_axis, style,
-        kwargs_subplot, kwargs_layout, save_path, figure_layout,
+        kwargs_subplot, kwargs_layout, save_path, figure_layout, ode = _fit_ode_options(res),
     )
 end
 

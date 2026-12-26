@@ -1,4 +1,4 @@
-using NoLimits: _cache_dm_conflict, _check_cache_overrides
+using NoLimits: _cache_dm, _cache_dm_conflict, _check_cache_overrides, _warn_unused_cache, _fit_ode_options
 
 """
     plot_observation_distributions(res::FitResult; dm, individuals_idx, obs_rows,
@@ -61,11 +61,12 @@ function plot_observation_distributions(
     )
     _is_posterior_draw_fit(res) || _check_cache_overrides(
         "plot_observation_distributions", cache, NamedTuple(), constants_re,
-        _cache_dm_conflict(res, dm)
+        _cache_dm_conflict(dm, cache)
     )
-    dm = _get_dm(res, dm)
+    _warn_unused_cache("plot_observation_distributions", res, cache)
+    dm = _cache_dm(res, dm, cache)
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
-    constants_re_use = _res_constants_re(res, constants_re)
+    constants_re_use = _res_constants_re(res, constants_re, dm)
     obs_list = _resolve_observables(dm, observables)
     # default: the first individual in data order (DataModel sorts ids)
     inds = _plot_individuals(dm, individuals_idx; default_all = false)
@@ -131,7 +132,7 @@ function plot_observation_distributions(
                         sol_accessors = nothing
                         compiled = nothing
                         if get_de(get_model(dm)) !== nothing
-                            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+                            sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind; _fit_ode_options(res)...)
                             sol_accessors = _sol_accessors_with_crossings(
                                 get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                             )
