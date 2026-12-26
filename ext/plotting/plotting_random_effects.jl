@@ -809,9 +809,10 @@ function plot_random_effect_distributions(
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
-    pid = get_primary_id(dm)
+    re_groups = get_re_groups(get_random(get_model(dm)))
 
     for re in re_list
+        pid = getfield(re_groups, re)
         level_to_ind = _level_to_individual(dm, re)
         lvls = _resolve_levels(dm, re, levels, individuals_idx)
         ebe_map, value_cols = is_mcmc ? _ebe_by_level_mcmc(dm, res, re, mcmc_draws, rng) :

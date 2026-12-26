@@ -2383,7 +2383,7 @@ function get_random_effects(
         include_constants::Bool = true
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     if get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult
         return get_laplace_random_effects(
             dm, res; constants_re = constants_re, flatten = flatten,
@@ -2460,7 +2460,16 @@ function get_random_effects(
         # posterior means over all post-warmup draws (#473)
         θu = get_params(res; scale = :untransformed)
         η_vec = _mcmc_random_effects_means(res, dm, constants_re, θu)
-        return _pooled_re_dataframes(dm, η_vec; flatten = flatten)
+        out = _pooled_re_dataframes(dm, η_vec; flatten = flatten)
+        include_constants && return out
+        fixed = _chain_fixed_re(res, dm, constants_re)
+        cols = get_re_groups(get_random(get_model(dm)))
+        return NamedTuple{keys(out)}(
+            map(keys(out)) do re
+                df = out[re]
+                haskey(fixed, re) ? df[[!haskey(fixed[re], l) for l in df[!, getfield(cols, re)]], :] : df
+            end
+        )
     end
     error("Random-effects access not supported for this method.")
 end
@@ -2588,9 +2597,13 @@ end
 # and `constants_re` (before SAEM annealing): a DataModel other than the fitted one (by
 # content when the fit stores no DataModel), a `constants_re` other than the fit's, or
 # another batch layout.
-function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos, constants_re::NamedTuple)
+function _stored_eb_modes(
+        dm::DataModel, res::FitResult, batch_infos, constants_re::NamedTuple, θ = nothing
+    )
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
+    # overridden parameters have other modes
+    θ === nothing || θ == get_params(res; scale = :untransformed) || return nothing
     dm_fit = get_data_model(res)
     fp = _fit_kw(res, :data_fingerprint, nothing)
     if dm_fit === nothing
@@ -2679,7 +2692,7 @@ function _laplace_type_bstars(
         dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache,
         rng::AbstractRNG, batch_infos
     )
-    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
+    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re, θu)
     bstars === nothing || return bstars
     return _laplace_type_modes_fit(dm, res, θu, constants_re, ll_cache, rng)
 end
@@ -2739,7 +2752,7 @@ function _resolve_bstars_for_re(
     )
     # The stored EB modes were computed with the fit's constants_re; the batch layout
     # must match them, so inherit it when the caller passed none.
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     if get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult
         θu = θ === nothing ? get_params(res; scale = :untransformed) : θ
         ode_args = _fit_kw(res, :ode_args, ())
@@ -2764,7 +2777,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re, θu)
         if bstars === nothing
             ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
@@ -2788,7 +2801,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in, θu)
         if bstars === nothing
             _saem_opts = get_method(res) isa _SavedFittingMethod ? SAEM().saem :
                 get_method(res).saem
@@ -8841,7 +8854,7 @@ end
     _check_re_correlation(dm_use, "compute_shrinkage")
 
     θ = get_params(res; scale = :untransformed)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm_use)
     re_names = get_re_names(get_random(get_model(dm_use)))
     dists_builder = create_random_effect_distribution(get_random(get_model(dm_use)))
     model_funs = get_model_funs(get_model(dm_use))

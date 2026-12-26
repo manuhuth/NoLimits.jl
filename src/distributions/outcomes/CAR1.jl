@@ -39,6 +39,7 @@ for f in (:censored, :truncated)
 end
 Distributions.mean(d::CAR1) = d.μ
 Distributions.var(d::CAR1) = d.σ^2 + d.s^2
+Distributions.std(d::CAR1) = sqrt(var(d))
 
 # Scalar Kalman filter with one slot per outcome column: mean `e` and variance `P` of the unit
 # process after the last observed row, and the time and `τ` of that row.
