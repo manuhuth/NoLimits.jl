@@ -1280,6 +1280,12 @@ end
     # d/dλ logpdf(Poisson(λ), 0) = -1 at λ = 0; the NaN branch poisoned the Dual.
     g = ForwardDiff.derivative(λ -> NoLimits._fast_logpdf(Poisson(λ), 0.0), 0.0)
     @test g == -1.0
+    # the same in FOCE(I), HMM emissions and copula margins
+    d0(f) = ForwardDiff.derivative(f, 0.0)
+    @test d0(λ -> NoLimits._outcome_logpdf(Poisson(λ), 0)) == -1.0
+    @test d0(x -> d0(λ -> NoLimits._outcome_logpdf(Poisson(λ + x), 0))) == 0.0
+    hmm(λ) = DiscreteTimeDiscreteStatesHMM([0.9 0.1; 0.2 0.8], (Poisson(λ), Poisson(2.0)), Categorical([0.5, 0.5]))
+    @test d0(λ -> logpdf(hmm(λ), 0)) ≈ -0.55 / (0.55 + 0.45 * exp(-2.0)) rtol = 1.0e-12
     @test ForwardDiff.derivative(λ -> NoLimits._fast_logpdf(Poisson(λ), 2.0), 1.5) ≈ 2 / 1.5 - 1
 end
 
@@ -1295,7 +1301,9 @@ end
         (NegativeBinomial, x -> (2.0, sat(x)), 0, 2ε),
         (Categorical, x -> ([sat(x), 1 - sat(x)],), 1, ε),
         (Geometric, x -> (sat(x),), 2, nothing),
+        (Geometric, x -> (sat(x),), 0, ε),
     )
+    @test score(Geometric(1.0), 0) == NoLimits._outcome_logpdf(Geometric(1.0), 0) == 0.0   # not log(0) * 0
     for (D, args, y, dexp) in cases
         @test Distributions.params(NoLimits._outcome_dist(D, args(40.0)...)) == Distributions.params(D(args(40.0)...))
         v64 = score(NoLimits._outcome_dist(D, args(40.0)...), y)

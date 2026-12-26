@@ -8041,13 +8041,16 @@ _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
 
 # `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions, copula margins);
-# a saturated Dual Binomial is scored as there (#593), also inside a container (#604).
-# Every other distribution is plain `logpdf`.
+# a saturated Dual Binomial is scored as there (#593), also inside a container (#604), and so
+# is `y = 0` of a `Geometric`. Every other distribution is plain `logpdf`.
 @inline _outcome_logpdf(d, y) = logpdf(d, y)
-@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, _OutcomeContainer}, y)
+@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, Geometric, _OutcomeContainer}, y)
     v = _fast_logpdf(d, y)
     return v === nothing ? logpdf(d, y) : v
 end
+# At rate 0 (no exposure) the derivative of `logpdf` is 0 / 0, that of `-λ` is right.
+@inline _outcome_logpdf(d::Poisson{<:ForwardDiff.Dual}, y) =
+    iszero(y) && iszero(_primal(d.λ)) ? -d.λ : logpdf(d, y)
 
 # Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Categorical and
 # MixtureModel (its weights, #604) through here (`_PROB_CHECKED_DISTS`). Float64 arguments
@@ -8092,6 +8095,9 @@ struct _OutcomeCtor{D} end
     y_int == y || return -Inf
     return _xlogy(y_int, λ) - λ - SpecialFunctions.logfactorial(y_int)
 end
+
+# `logpdf` adds `y * log(1 - p)`, which is NaN for `y = 0` at p = 1 (mean 0).
+@inline _fast_logpdf(dist::Geometric, y) = iszero(y) ? log(dist.p) : nothing
 
 @inline _fast_logpdf(dist::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, y::AbstractVector{<:Real}) =
     _logpdf_ad(dist, y)
