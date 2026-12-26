@@ -751,6 +751,23 @@
   - `SAEM`, `MCEM` and `get_marginal_likelihood` could stop with a `BoundsError` for models that use
     a `LatentClass` as an index; values outside the classes now count as zero likelihood, and an
     index error with a valid class still stops.
+  - `Pooled` and `PooledMap` no longer hold a parameter that the data identify at its start value when
+    outcomes or random effects have units about a million or more apart, for example fluorescence
+    counts next to a concentration; such fits reported convergence with wrong estimates and no
+    warning.
+  - `PooledMap`, and `Pooled` with `penalty` or `extra_objective`, now estimate the typical value of a
+    random effect when such a term acts on it or on the parameter outside the random effect that
+    should compensate it, for example an intercept with a prior; before, it was held at its start
+    value and the fit missed the optimum without a warning. Only parameters that shift the random
+    effect, or scale one that is always positive, are concerned; others,
+    such as the `ω` of `V * LogNormal(0, ω)`, are held next to such a term as before.
+  - `Pooled` and `PooledMap` warn when they hold a typical value and fit a parameter of the spread to the
+    mean instead, for example for `LogNormal(log(V) - ω^2, ω)` with `ω = 1.2`; before, this was silent.
+  - `Pooled` and `PooledMap` with a hidden Markov outcome no longer hold a parameter that only the
+    transitions of rows with a missing outcome identify.
+  - `Pooled` and `PooledMap` now warn, or free the parameter with `refreeze_check = :refit`, when the
+    parameter that should compensate a held typical value, or a held shape of `Beta(α, β)`, ends on a
+    declared bound; before, the estimates could be far from the optimum without a message.
   - `MAP` and `PooledMap` with a log-scale parameter whose bound is not reproduced exactly by
     `exp(log(x))`, such as 0.1, 3, 10 or 100, treated the prior as zero on that bound, so
     `NLopt.LN_BOBYQA` could report convergence at a wrong point and a constant or start value on the
