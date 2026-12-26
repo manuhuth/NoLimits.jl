@@ -764,17 +764,21 @@ function _resolve_wald_re_approx_method(
 end
 
 # A `Distributions.Laplace` outcome has a kink at its location μ: the log-likelihood has no Hessian there, and
-# elsewhere its Hessian holds nothing about μ. These rows enter the Hessian with their Fisher information
-# instead, 1/b² for μ and for the scale b. `_wald_kink_rows`: the rows of individual `i` as (distribution,
-# observation); `nothing` when the model fails to evaluate. `_wald_kink_term`: swaps their negative
-# log-likelihood for a quadratic function with that Hessian at the estimate (distributions `rows0`).
-# shortcut: a Laplace inside a truncated, censored or mixture outcome is not seen; add it to `_is_nonsmooth_outcome`
+# elsewhere its Hessian holds nothing about μ. These outcomes enter the Hessian with their Fisher information
+# instead, 1/b² for μ and for the scale b. `_wald_kink_rows`: the Laplace outcomes of individual `i` as
+# (distribution, observation), including the observed components of a product, whose log-density is the sum over its
+# components; `nothing` when the model fails to evaluate. `_wald_kink_term`: swaps their negative log-likelihood
+# for a quadratic function with that Hessian at the estimate (distributions `rows0`).
+# shortcut: a Laplace inside another distribution (truncated, censored, mixture, HMM) is not seen; needs its Fisher information
 function _wald_kink_rows(dm::DataModel, i::Int, θu, η, cache::_LLCache)
-    ds, ys = Any[], Any[]
+    ds = Any[]
     _focei_collect_obs_dists!(ds, dm, i, θu, η isa Vector ? η[i] : η, cache) || return nothing
-    n = length(get_obs_rows(get_row_groups(dm))[i])
-    _focei_push_ys_ind!(ys, get_obs(get_series(get_individuals(dm)[i])), n, _focei_cols_val(get_obs_cols(dm)))
-    return [(d, y) for (d, y) in zip(ds, ys) if _is_nonsmooth_outcome(d)]
+    obs = get_obs(get_series(get_individuals(dm)[i]))
+    ys = [obs[c][r] for r in eachindex(get_obs_rows(get_row_groups(dm))[i]) for c in get_obs_cols(dm) if !_obs_is_missing(obs[c][r])]
+    return [
+        (p, v) for (d, y) in zip(ds, ys) for (p, v) in (d isa _UnivariateProduct ? zip(_outcome_parts(d), y) : ((d, y),))
+            if _is_nonsmooth_outcome(p) && !ismissing(v)
+    ]
 end
 function _wald_kink_term(dm::DataModel, inds, θu, η, cache::_LLCache, rows0)
     out = 0.0

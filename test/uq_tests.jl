@@ -276,6 +276,23 @@ end
     Gw = reduce(hcat, [w(i) .* sum(score(θ, j) for j in rows(i)) for i in 1:12])
     Hw = inv(sum(w(i) .* info(θ, rows(i)) for i in 1:12))
     @test vcov_t(resw) ≈ Hw * Gw * Gw' * Hw rtol = 1.0e-6
+    # the same outcomes as one vector, whose first component is missing in two rows
+    model_v = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            c = RealNumber(-0.2)
+            b = RealNumber(0.4, scale = :log)
+        end
+        @formulas begin
+            u ~ product_distribution([Distributions.Laplace(a + c * t, b), Normal(a, 0.5)])
+        end
+    end
+    df.u = [Union{Missing, Float64}[y, z] for (y, z) in zip(df.y, df.z)]
+    resv = fit_model(DataModel(model_v, df; primary_id = :ID, time_col = :t), NoLimits.MLE())
+    @test vcov_t(resv) ≈ inv(info(get_params(resv; scale = :untransformed), 1:48)) rtol = 1.0e-6
 end
 
 @testset "UQ chain for MCMC" begin
