@@ -58,23 +58,21 @@ end
     for n in get_names(fe)
         haskey(constants, n) && continue
         v, lo, hi = getproperty(θ, n), getproperty(lower, n), getproperty(upper, n)
-        if clamped && length(lo) == length(v) && !all(_in_bounds.(v, lo, hi))
-            v = clamp.(v, lo, hi)
-            push!(moved, n)
-        end
+        # before the bounds: the default lower bound of 1e-8 is no usable start for a standard deviation of 0
         try
             alone = copy(declared)
             setproperty!(alone, n, v)
             _validate_theta_0(dm, alone; check_bounds = false)
         catch err
             err isa InterruptException && rethrow()
-            v = getproperty(declared, n)
+            setproperty!(θ, n, getproperty(declared, n))
             push!(reset, n)
+            continue
         end
-        n in moved || n in reset || continue
-        setproperty!(θ, n, v)
+        clamped && length(lo) == length(v) && !all(_in_bounds.(v, lo, hi)) || continue
+        setproperty!(θ, n, clamp.(v, lo, hi))
+        push!(moved, n)
     end
-    setdiff!(moved, reset)
     isempty(moved) ||
         @warn "The estimate of $(join(moved, ", ")) lies outside the declared bounds; $(_stage_name(method)) starts at the bound."
     isempty(reset) ||
