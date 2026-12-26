@@ -1058,7 +1058,7 @@ end
     @test sub.η_1 ≈ own.η_1[3:6]
     pinned = get_random_effects(res; constants_re = (; η = Dict(1 => -4.0))).η
     @test pinned.η_1 ≈ [-4.0; own.η_1[2:6]]
-    @test_throws r"not a level of the fit" get_random_effects(mk(transform(df, :ID => ByRow(i -> i + 100) => :ID)), res)
+    @test_throws r"not a level of the fit" get_random_effects(mk(DataFrames.transform(df, :ID => ByRow(i -> i + 100) => :ID)), res)
 
     fit_pin = fit_model(
         fx_re_prior_dm(), NoLimits.MCMC(; turing_kwargs = (n_samples = 20, n_adapt = 10, progress = false));
@@ -1075,7 +1075,7 @@ end
         pl[1][] for ax in fig.content if ax isa CairoMakie.Makie.Axis
             for pl in ax.scene.plots if pl isa CairoMakie.Makie.Lines
     ]
-    dm_new = mk(transform(df, :ID => ByRow(i -> i + 100) => :ID))
+    dm_new = mk(DataFrames.transform(df, :ID => ByRow(i -> i + 100) => :ID))
     own_pdf = curves(plot_random_effects_pdf(res))
     @test !isempty(own_pdf) && curves(plot_random_effects_pdf(res; dm = dm_new)) == own_pdf
     no3 = mk(df[df.ID .!= 3, :])
@@ -1086,7 +1086,7 @@ end
 @testset "diagnostics use the solver options of the fit" begin
     # a numerical solve: the closed form of the fixture does not depend on tolerances
     model = set_solver_config(fx_ode_model(); saveat_mode = :saveat, closed_form = :off)
-    df = transform(fx_ode_df(), :t => (t -> 8 .* t) => :t)
+    df = DataFrames.transform(fx_ode_df(), :t => (t -> 8 .* t) => :t)
     res = fit_model(
         DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Laplace(; optim_kwargs = (maxiters = 2,));
         ode_kwargs = (; adaptive = false, dt = 8.0)
@@ -1124,7 +1124,7 @@ end
     @test get_residuals(res; cache = cache, residuals = [:raw]).fitted ≈ ref atol = 1.0e-5
     @test get_residuals(fx_re_dm(); cache = cache, residuals = [:raw]).fitted ≈ ref atol = 1.0e-5
 
-    other = transform(df, :ID => ByRow(i -> i + 10) => :ID, :y => ByRow(y -> y + 10) => :y)
+    other = DataFrames.transform(df, :ID => ByRow(i -> i + 10) => :ID, :y => ByRow(y -> y + 10) => :y)
     dm_other = DataModel(fx_re_model(), other; primary_id = :ID, time_col = :t)
     out = get_residuals(res; cache = build_plot_cache(res; dm = dm_other), residuals = [:raw])
     @test out.id == other.ID
@@ -1162,7 +1162,7 @@ end
     @test complete_data_loglikelihood(dm, res) ≈ sum(per.complete_data_loglikelihood)
 
     # three persons: the one without observations has a facet column of its own
-    ev = transform(filter(:ID => <=(3), fx_re_df()), :ID => ByRow(i -> i == 1 ? 1 : 0) => :EVID)
+    ev = DataFrames.transform(filter(:ID => <=(3), fx_re_df()), :ID => ByRow(i -> i == 1 ? 1 : 0) => :EVID)
     ev.y = [i == 1 ? missing : y for (i, y) in zip(ev.ID, ev.y)]
     ev.AMT .= 0.0
     ev.RATE .= 0.0
