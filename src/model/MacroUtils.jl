@@ -162,7 +162,7 @@ function _nl_check_locals(
         used = [push!(_nl_collect_free_syms!(Set{Symbol}(), ex), n) for (n, ex) in zip(names, exprs)]
     )
     for (i, ex) in enumerate(exprs)
-        assigned = _nl_assigned_syms!(Set{Symbol}(), ex)
+        assigned = delete!(_nl_assigned_syms!(Set{Symbol}(), ex), names[i])   # the others read its final value
         for (j, syms) in enumerate(used)
             clash = sort!(collect(intersect(assigned, syms)))
             i == j || isempty(clash) ||

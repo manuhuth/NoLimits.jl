@@ -1044,7 +1044,10 @@ end
             catch
                 0.0
             end + t
-            named = _v * t + x
+            named = begin   # its own name is allowed
+                named = _v * t
+                named + x
+            end
             y ~ Normal(x1(t) + pd + pl + blk + acc + dbl + nest + brd + idx + dob + tr + named, σ)
         end
     end

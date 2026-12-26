@@ -159,7 +159,7 @@ function _cv_needs_held_rows(dm::DataModel)
     if any(c -> _is_covariate_column(model, c), get_obs_cols(dm))
         # The covariate would be missing with the masked outcome, so these rows are deleted. Only an
         # observation at which the integration starts cannot be: it is before `t0` and all event rows.
-        get_de(model) === nothing && return false
+        get_de(model) === nothing && return markov === missing   # perhaps a chain: `_cv_train_dm` stops
         t, rg = _get_col(df, get_time_col(dm)), get_row_groups(dm)
         return any(zip(get_rows(rg), get_obs_rows(rg))) do (rows, obs)
             minimum(t[obs]; init = Inf) < minimum(t[setdiff(rows, obs)]; init = something(get_t0(dm), Inf))

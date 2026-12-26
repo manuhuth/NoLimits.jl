@@ -415,6 +415,26 @@ end
         @test NoLimits.loglikelihood(dm_train, ComponentArray(p = 0.7), ComponentArray()) ≈ expected
     end
 
+    # Such a chain whose outcome is also read as a covariate: its rows can neither be masked nor deleted.
+    model = @Model begin
+        @helpers begin
+            chain(P) = DiscreteTimeObservedStatesMarkovModel(P, Categorical([0.6, 0.4]))
+        end
+        @fixedEffects begin
+            p = RealNumber(2.0)
+        end
+        @covariates begin
+            t = Covariate()
+            v = CovariateVector([:y])
+        end
+        @formulas begin
+            y ~ chain([p 1 - p; 0.2 0.8])
+            z ~ Normal(v.y, 1.0)
+        end
+    end
+    dm = DataModel(model, DataFrames.transform(df, :y => ByRow(float) => :z); primary_id = :ID, time_col = :t)
+    @test_throws "a copy of the column" NoLimits._cv_train_dm(CVSpec(dm, [[1, 3, 6]], [[2, 4, 5]], :observation, 1), 1, collect(1:6))
+
     # A differential equation starts at the first row before t0, so that row stays; an
     # individual without a training row stays out.
     df_ode = DataFrame(ID = [1, 1, 1, 2], t = [-1.0, 0.0, 1.0, 0.0], y = [0.9, 0.8, 0.7, 1.0])
