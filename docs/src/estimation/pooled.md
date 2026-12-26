@@ -65,14 +65,34 @@ likelihood contribution**:
   **collinear** as well. Parameters with a prior (`PooledMap`; a flat `Uniform` does not count)
   or a `penalty` do not compensate: with a prior on the intercept the mean stays free. So does
   a mean with its own prior or `penalty`, or one that `extra_objective` tells from the others.
-  A parameter that mainly changes the spread is held in all these cases: the `ω` of
-  `V * k` with `k ~ LogNormal(0, ω)` is treated like that of `LogNormal(log(V), ω)`.
+  This holds only for a parameter that shifts the random effect without changing its spread, or
+  that scales a random effect which is always positive, as `V` in `LogNormal(log(V), ω)`. All
+  others are held in these cases too: the `ω` of `V * k` with `k ~ LogNormal(0, ω)` is treated
+  like that of `LogNormal(log(V), ω)`.
 
-The units of outcomes, covariates, random effects and parameters cannot make a parameter
-collinear. If a parameter that should compensate a held one ends on a bound, it can no longer
-do so: the fit then warns, names the held parameter in `get_notes(res).postfit_violations`, and
-`refreeze_check = :refit` continues the fit with that parameter free. A held `ω` is again the
-exception: it stays held, without a warning, when `V` ends on a bound.
+Limits of these rules:
+
+- Some typical values change mean and spread in another way and are therefore held next to an
+  intercept or factor even if that has a prior or ends on a bound, without a warning: `μ` of
+  `Normal(μ, 0.3 * μ)`, `InverseGaussian(μ, λ)` or a truncated `Normal(μ, ω)`, the shape of a
+  `Gamma`, and the parameters of a normalizing flow. Use `force_free` to estimate them.
+- The units of outcomes, random effects and parameters do not matter, as long as one outcome
+  column holds one quantity. If it holds two, told apart by an indicator covariate, whose values
+  differ by a factor of about a million or more, a parameter of the smaller one can be held.
+- In unusual parameterizations an `ω` can change the mean more than the spread. In
+  `LogNormal(log(V) - ω^2, ω)` with a start value of `ω` above 0.83, `V` is held and `ω` is fitted to
+  the mean, with a warning. Fix `ω` with `constants` to estimate `V`.
+
+If a parameter that should compensate a held one ends on a bound, it can no longer do so. For a held
+mean or typical value, or a held shape of `Beta(α, β)`, the fit then warns and names the held
+parameter in `get_notes(res).postfit_violations`, and `refreeze_check = :refit` continues the fit with
+that parameter free. There is no warning for
+
+- the `ω` next to the `V` of `LogNormal(log(V), ω)`, the shape next to the scale of a `Weibull` and
+  similar pairs: the held parameter is not fitted to the mean;
+- the parameters named in the first limit above, and the `ω` of a truncated `Normal(μ, ω)` with
+  `μ > 0`;
+- a few exact start values, such as `Beta(0.4, 0.6)`, at which a shape changes only the mean.
 
 The freeze classification - which parameters were held constant and why - is reported in
 [`get_notes`](@ref):
@@ -163,7 +183,7 @@ method = NoLimits.Pooled(;
 | --- | --- | --- |
 | `optimizer`, `optim_kwargs`, `adtype` | `LBFGS`, `()`, `AutoForwardDiff()` | Optimization over the free fixed effects via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | `force_free` | `Symbol[]` | Parameter names exempted from auto-freezing (kept free even if classified as non-contributing). |
-| `refreeze_check` | `:warn` | Post-fit re-check of the held parameters at the optimum. `:warn` names violations in a warning and in the notes; `:refit` unfreezes violators and continues, warm-started from the current optimum. |
+| `refreeze_check` | `:warn` | Post-fit re-check of the held parameters at the optimum. `:warn` names violations in a warning and in the notes; `:refit` unfreezes violators and continues from the current optimum, with parameters on a bound back at their start value. |
 | `identifiable_only` | `true` | Freeze plug-in-collinear parameters via pivoted redundancy elimination; `false` keeps all contributing parameters free. |
 | `n_probes` | `3` | Number of probe points (start + jittered) for the transformed-scale sensitivity analysis. |
 | `mc_draws` | `256` | Fixed base draws for the Monte-Carlo plug-in mean of normalizing-flow random effects. |

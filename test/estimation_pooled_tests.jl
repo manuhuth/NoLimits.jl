@@ -262,6 +262,11 @@ end
     r = fit_model(dm, NoLimits.Pooled(; ub, refreeze_check = :refit); serialization = _SER)
     @test NoLimits.get_notes(r).unfrozen_postfit == (:β,)
     @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(res) rtol = 1.0e-6
+    # of α > β the code holds α, which β on its bound cannot compensate
+    θ0 = ComponentArray(α = 5.0, β = 1.0, σ = 0.3)
+    r = fit_model(dm, NoLimits.Pooled(; ub = (; β = log(1.5)), refreeze_check = :refit); theta_0_untransformed = θ0, serialization = _SER)
+    @test NoLimits.get_notes(r).unfrozen_postfit == (:α,)
+    @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(res) rtol = 1.0e-6
 end
 
 # ─── 5. LogNormal RE: ω moves the mean but is collinear with μ ────────────────────
@@ -317,6 +322,70 @@ end
     @test isempty(held)
     @test θ̂.F ≈ 2.0 rtol = 1.0e-4
     @test 2 * exp(θ̂.μl + 0.5) ≈ mean(df.y) rtol = 1.0e-4
+
+    # Next to a partner that extra_objective ties, only a parameter that shifts or scales an effect is
+    # free: V of p[1] and the location μ of a mixture. ω stays held at both signs and both start values,
+    # ωq although it changes the mean more than the spread, and θ whatever unit the effect e1 has.
+    model = @Model begin
+        @fixedEffects begin
+            A = RealNumber(1.0, scale = :log)
+            ω = RealNumber(1.0, scale = :log)
+            F = RealNumber(1.0, scale = :log)
+            V = RealNumber(1.0, scale = :log)
+            ωq = RealNumber(1.2, scale = :log)
+            a = RealNumber(0.0)
+            θ = RealNumber(0.5, scale = :log)
+            μ = RealNumber(0.1)
+            Q = RealNumber(1.0, scale = :log)
+            ωr = RealNumber(0.3, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            r = RandomEffect(LogNormal(log(Q) - ωr^2, ωr); column = :ID)
+            p = RandomEffect(product_distribution([LogNormal(log(V), 0.5), Normal(-ω^2 / 2, ω)]); column = :ID)
+            q = RandomEffect(LogNormal(-ωq^2, ωq); column = :ID)
+            e1 = RandomEffect(Normal(1.0e7 * θ, 1.0); column = :ID)
+            e2 = RandomEffect(Normal(0.0, θ); column = :ID)
+            m = RandomEffect(MixtureModel([Normal(μ, 1.0), Normal(μ + 2, 1.0), Normal(μ - 1, 1.0)], [0.6, 0.3, 0.1]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(A * exp(p[2]), σ)
+            z ~ Normal(F * p[1] * q, σ)
+            w ~ Normal(a + 1.0e-7 * e1 + e2 + m, σ)
+            u ~ Normal(r, σ)
+        end
+    end
+    df.z = 2 .* df.y
+    df.w = 3 .* df.y
+    df.u = copy(df.y)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    for ω in (1.0, 2.0)
+        θ0 = ComponentArray(; A = 1.0, ω, F = 1.0, V = 1.0, ωq = 1.2, a = 0.0, θ = 0.5, μ = 0.1, Q = 1.0, ωr = 0.3, σ = 0.3)
+        extra_objective = θ -> 1.0e-3 * log(θ.A)^2 + log(θ.F)^2 + (θ.a - 1)^2
+        held, θ̂, _ = fit(dm; extra_objective, theta_0_untransformed = θ0)
+        @test Set(held) == Set((:ω, :ωq, :θ, :ωr))
+        @test [θ̂.ω, θ̂.ωq, θ̂.θ, θ̂.ωr] ≈ [ω, 1.2, 0.5, 0.3] rtol = 1.0e-12
+        @test [θ̂.F, θ̂.a] ≈ [1.0, 1.0] rtol = 1.0e-3
+        @test [θ̂.V * exp(0.125 - 1.2^2 / 2), 1.5 + θ̂.μ + 0.5] ≈ [mean(df.z), mean(df.w)] rtol = 1.0e-3
+    end
+    # ωr is not fitted to the mean either when Q ends on a bound
+    res = fit_model(dm, NoLimits.Pooled(; ub = (; Q = log(1.2)), refreeze_check = :refit); serialization = _SER)
+    notes = NoLimits.get_notes(res)
+    @test :ωr in notes.frozen_collinear && isempty(notes.unfrozen_postfit) && isempty(notes.postfit_violations)
+    # from ωr = 0.84 on it is Q that is held: a warning, and Q is free with ωr as a constant
+    constants = (; ωr = 1.2)
+    θ0 = ComponentArray(; A = 1.0, ω = 1.0, F = 1.0, V = 1.0, ωq = 1.2, a = 0.0, θ = 0.5, μ = 0.1, Q = 1.0, constants..., σ = 0.3)
+    held, _, _ = @test_logs (:warn, r"Q is held at its start value and ωr is fitted") match_mode = :any fit(dm; theta_0_untransformed = θ0)
+    @test :Q in held && !(:ωr in held)
+    logs, _ = Test.collect_test_logs() do
+        NoLimits._pooled_init_theta(dm, NoLimits.Laplace(), true, NamedTuple(), (; theta_0_untransformed = θ0, serialization = _SER))
+    end
+    @test !any(l -> occursin("is fitted to the mean", string(l.message)), logs)
+    held, θ̂, _ = fit(dm; theta_0_untransformed = θ0, constants)
+    @test !(:Q in held) && isapprox(θ̂.Q * exp(-1.2^2 / 2), mean(df.y); rtol = 1.0e-3)
 end
 
 # ─── 6. Cauchy RE: median plug-in, IQR spread verification ────────────────────────
@@ -678,6 +747,19 @@ end
     @test notes.unfrozen_postfit == (:μ,) && isempty(notes.postfit_violations)
     @test obj ≈ best rtol = 1.0e-6
     @test θ.b <= 1.0
+    # the refit does not get stuck on the bound (without a new start value some of these fits do)
+    θ0 = ComponentArray(μ = 0.0, ω = 0.5, b = 0.0, σ = 1.0)
+    y = copy(df.y)
+    for f in 0.1:0.1:1.0
+        df.y .= ȳ .+ f .* (y .- ȳ)
+        dm = DataModel(_pooled_init_model(), df; primary_id = :ID, time_col = :t)
+        _, _, obj = fit(NoLimits.Pooled(; ub, refreeze_check = :refit); theta_0_untransformed = θ0)
+        @test obj ≈ best + length(y) * log(f) rtol = 1.0e-6
+    end
+    # as a pre-fit there is nothing to warn about: μ is only a start value
+    @test_logs min_level = Base.CoreLogging.Warn NoLimits._pooled_init_theta(
+        dm, NoLimits.Laplace(), NoLimits.Pooled(; ub), NamedTuple(), (; serialization = _SER)
+    )
     # the pooled_init pre-fit freezes on the data only
     kw = (; penalty = (; b = 50.0), serialization = _SER)
     @test NoLimits._pooled_init_theta(dm, NoLimits.Laplace(), true, NamedTuple(), kw).μ == 0.0
@@ -1290,9 +1372,12 @@ end
     @test red() && red([false, true, false, true]) && red(; g = [1.0, 1.0, 1.0, 1.0e9])
     @test !red([false, true, true, false]) && !red([true, false, false, false]) && !red(; g = [1.0, 0.0, 0.0, 1.0e9])
     @test red([true, true, true, false]; g = [1.0, 0.0, 0.0, 0.0], is_spread = true)
-    both_signs(d) = isone(only(NoLimits._pooled_spread_value(d, :both_signs, Float64)))
+    both_signs(d) = NoLimits._pooled_both_signs(d, vcat(mean(d)))
     N = MvNormal(zeros(2), [1.0 0.0; 0.0 1.0])
-    @test both_signs(Normal()) && both_signs(N) && !both_signs(Exponential()) && !both_signs(MvLogNormal(N))
+    @test all(both_signs(Normal())) && all(both_signs(N))
+    @test !any(both_signs(Exponential())) && !any(both_signs(MvLogNormal(N))) && !any(both_signs(Dirichlet(ones(3))))
+    @test both_signs(product_distribution([LogNormal(), Normal(), Uniform(-0.1, 1.0)])) == [false, true, true]
+    @test isempty(NoLimits._pooled_both_signs(Normal(), Float64[]))   # an effect of unknown spread has no entries
     fe = @fixedEffects begin
         a = RealNumber(0.5, prior = Normal())
         b = RealNumber(0.5, lower = 0.0, upper = 1.0)
@@ -1339,4 +1424,41 @@ end
     @test NoLimits.get_notes(res).frozen_collinear == (:ω,) && NoLimits.get_notes(res).frozen_dispersion == (:ωk,)
     @test θ.V * exp(θ.ω^2 / 2) ≈ ȳ rtol = 1.0e-3
     @test θ.sc ≈ mean(df.z) / ȳ rtol = 1.0e-3
+end
+
+@testset "Pooled hidden Markov outcome with missing rows" begin
+    # the transitions of missing rows (z = -1) tell m from s
+    model = @Model begin
+        @helpers begin
+            switch(x) = [1 - 1 / (1 + exp(-x)) 1 / (1 + exp(-x)); 1 / (1 + exp(-x)) 1 - 1 / (1 + exp(-x))]
+        end
+        @fixedEffects begin
+            s = RealNumber(-1.0)
+            m = RealNumber(-0.1)
+            ω = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(m, ω); column = :ID)
+        end
+        @formulas begin
+            P = switch(s + z * η)
+            y ~ DiscreteTimeDiscreteStatesHMM(P, (Categorical([0.95, 0.05]), Categorical([0.05, 0.95])), Categorical([0.5, 0.5]))
+        end
+    end
+    rng = Xoshiro(1)
+    df = DataFrame(ID = repeat(1:60; inner = 7), t = repeat(1.0:7.0, 60), z = repeat([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0], 60))
+    state = 1
+    df.y = map(df.z) do z
+        rand(rng) < 1 / (1 + exp(2 * z)) && (state = 3 - state)
+        z < 0 ? missing : rand(rng) < 0.95 ? state : 3 - state
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NoLimits.Pooled(); serialization = _SER)
+    @test isempty(NoLimits.get_notes(res).frozen_collinear)
+    free = fit_model(dm, NoLimits.Pooled(; force_free = [:m]); serialization = _SER)
+    @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(free) rtol = 1.0e-6
 end

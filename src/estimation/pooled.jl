@@ -35,9 +35,10 @@ initial values:
   parameters in the outcome distribution (e.g. an additive intercept and RE mean). Among
   plug-in parameters the one that changes the spread most per change of the plug-in is held,
   e.g. `ω` of `LogNormal(log(V), ω)`, also with a `penalty` or prior, and so is the `ω` of
-  `V * LogNormal(0, ω)`. Another one is held only if structural parameters without `penalty` or
-  prior ([`PooledMap`](@ref)) compensate it, it has none itself, and `extra_objective` does not
-  tell it from them.
+  `V * LogNormal(0, ω)`. One that only shifts the random effect, or only scales a random effect of
+  one sign, is held only if structural parameters without `penalty` or prior
+  ([`PooledMap`](@ref)) compensate it, it has none itself, and `extra_objective` does not tell it
+  from them.
 
 The freeze classification is reported in `get_notes(res)`. The RE prior is never
 evaluated.
@@ -64,7 +65,7 @@ evaluated.
   frozen parameter that shifts the plug-in there and that no free parameter can compensate
   any more, for example because it ended on a bound (an `ω` stays held even then). `:warn` names
   violations in a warning and in the notes, `:refit` unfreezes them and continues the
-  optimization from the current optimum.
+  optimization from the current optimum, with parameters on a bound back at their start value.
 - `identifiable_only::Bool = true`: freeze plug-in-collinear parameters (pivoted
   redundancy elimination); `false` keeps all contributing parameters free.
 - `n_probes::Int = 3`: number of probe points (start + jittered) for the sensitivity
@@ -536,8 +537,17 @@ function _pooled_stacked_outcomes(dm::DataModel, θ::ComponentArray, strategies,
                 calculate_formulas_obs(model, θ, η_row, cc, vary_rows[j]) :
                 calculate_formulas_obs(model, θ, η_row, cc, vary_rows[j], sol)
             for col in get_obs_cols(dm)
-                _obs_is_missing(getproperty(observations, col)[j]) && continue
-                _pooled_append_params!(out, getproperty(outcomes, col))
+                outcome = getproperty(outcomes, col)
+                if !_obs_is_missing(getproperty(observations, col)[j])
+                    _pooled_append_params!(out, outcome)
+                elseif _is_hmm_dist(outcome)
+                    # the likelihood uses the transition of such a row, but not its emissions
+                    for p in Distributions.params(outcome)
+                        k = length(out)
+                        _pooled_append_params!(out, p)
+                        hasproperty(outcome, :emission_dists) && p === outcome.emission_dists && (out[(k + 1):end] .= 0)
+                    end
+                end
                 append!(slots, ((col, k) for k in 1:(length(out) - length(slots))))
             end
         end
@@ -694,13 +704,25 @@ function _pooled_spread_value(dist, kind::Symbol, ::Type{T}) where {T}
         return Vector{T}(sqrt.(dist isa UnivariateDistribution ? [var(dist)] : diag(cov(dist))))
     elseif kind === :iqr
         return T[quantile(dist, 0.75) - quantile(dist, 0.25)]
-    elseif kind === :both_signs
-        return T[dist isa UnivariateDistribution ? minimum(dist) < 0 < maximum(dist) : !(dist isa MvLogNormal)]
     end
     return T[]
 end
 
-function _pooled_stacked_spreads(dm::DataModel, θ::ComponentArray, kinds)
+# Can each component be negative and positive? `plugin`: a point in the support.
+function _pooled_both_signs(dist, plugin)
+    dist isa UnivariateDistribution && return [minimum(dist) < 0 < maximum(dist) for _ in plugin]
+    return map(eachindex(plugin)) do k
+        x = ifelse.(eachindex(plugin) .== k, -floatmin(), plugin)
+        # also true for a distribution without `insupport`, for example a flow
+        _pooled_finite_or_nothing(() -> !insupport(dist, plugin) || insupport(dist, x)) !== false
+    end
+end
+
+_pooled_stacked_spreads(dm::DataModel, θ::ComponentArray, kinds) =
+    _pooled_stacked_effects((ri, dist, T) -> _pooled_spread_value(dist, kinds[ri], T), dm, θ)
+
+# The values `f(ri, dist, T)` of every random effect `ri` of every individual.
+function _pooled_stacked_effects(f, dm::DataModel, θ::ComponentArray)
     model = get_model(dm)
     lp_cache = get_laplace_cache(get_re_group_info(dm))
     re_names = get_re_names(lp_cache)
@@ -714,7 +736,7 @@ function _pooled_stacked_spreads(dm::DataModel, θ::ComponentArray, kinds)
     for i in 1:length(individuals)
         dists = dists_builder(θs, get_const_cov(individuals[i]), model_funs, helpers)
         for (ri, re) in enumerate(re_names)
-            append!(out, _pooled_spread_value(getproperty(dists, re), kinds[ri], T))
+            append!(out, f(ri, getproperty(dists, re), T))
         end
     end
     return out
@@ -832,45 +854,55 @@ _pooled_zero_tol(J::AbstractMatrix) = _POOLED_ZERO_RTOL * max(1.0, norm(J))
 # Per parameter `leverage`, how much it changes the spread of the random effects per change of the
 # plug-ins. Of collinear parameters the one with the largest value is held (the ω of a LogNormal,
 # not its median), so that the free one can reach the data. The scale of the parameter cancels.
-# `is_spread`: the spread is what it mainly changes. For random effects of one sign the relative
-# changes count as well: V of LogNormal(log(V), ω) scales mean and spread alike, whatever ω is.
+# `scales`: per component of the random effects of an individual the relative change of the spread
+# per relative change of the plug-in, 0 for a location, 1 for the V of LogNormal(log(V), ω), above 2
+# for its ω. It says nothing for a component of both signs (Normal(-ω^2 / 2, ω)) or an unknown
+# spread (a flow) and is Inf there.
 function _pooled_spread_leverage(dm, strategies, θ_vec, axs, inv_transform, cand_idx, rel)
     re_syms_nt = get_re_syms(get_random(get_model(dm)))
     re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
-    relative(D, values) = norm(ifelse.(iszero.(D), 0.0, D ./ values), Inf)
+    dims = get_dims(get_laplace_cache(get_re_group_info(dm)))
     return try
         θ0 = inv_transform(ComponentArray(θ_vec, axs))
         kinds = map(k -> k in (:var, :cov) ? :sd : k, _pooled_spread_kinds(dm, θ0))
         means = θu -> _pooled_stacked_means(dm, θu, strategies)
         spreads = θu -> _pooled_stacked_spreads(dm, θu, kinds)
+        # aligned with `spreads`, while `means` has a value for each level of an individual
+        plugin(ri, dist, T) = kinds[ri] === :none ? T[] : vcat(_pooled_eta_value(dist, dims[ri], strategies[ri], T))
+        plugins = θu -> _pooled_stacked_effects(plugin, dm, θu)
         jac(f) = _pooled_coord_jacobian(f, θ_vec, axs, inv_transform, cand_idx)
         differences(f) = stack(cand_idx) do i
             h = 1.0e-5 * max(1.0, abs(θ_vec[i]))
             at(x) = f(inv_transform(ComponentArray(θ_vec .+ x .* (eachindex(θ_vec) .== i), axs)))
             (at(h) .- at(-h)) ./ 2h
         end
-        J = jac(means)
+        J, P = jac(means), jac(plugins)
         # the variance of a truncated Normal has no ForwardDiff derivative
         S = @something _pooled_finite_or_nothing(() -> jac(spreads)) differences(spreads)
+        p, s = plugins(θ0), spreads(θ0)
+        both_signs = _pooled_stacked_effects((ri, d, T) -> _pooled_both_signs(d, plugin(ri, d, T)), dm, θ0)
+        # rounding: `differences` give the location of a mixture a small change of the spread
+        scale(i, k) = abs(S[i, k]) <= _POOLED_REDUNDANT_RTOL * abs(P[i, k]) ? 0.0 :
+            isone(both_signs[i]) || iszero(P[i, k]) ? Inf : (S[i, k] / s[i]) / (P[i, k] / p[i])
         Dict(
             map(collect(rel)) do (n, cols)
                 dJ, dS = J[:, cols], S[:, cols]
                 r = norm(dS) / norm(dJ)
                 leverage = r > 1.0e-8 ? round(r; sigdigits = 6) : 0.0   # NaN or rounding: 0
-                signs = Tuple(n in re_syms_nt[re] ? :both_signs : :none for re in re_names)
-                # largest entries: an individual has one spread, but a plug-in for each of its levels
-                is_spread = norm(dS, Inf) > 1.0001 * norm(dJ, Inf) && (
-                    any(isone, _pooled_stacked_spreads(dm, θ0, signs)) ||
-                        relative(dS, spreads(θ0)) > 1.0001 * relative(dJ, means(θ0))
-                )
-                n => (; leverage, is_spread)
+                unknown = any(((re, kind),) -> kind === :none && n in re_syms_nt[re], zip(re_names, kinds))
+                n => (; leverage, scales = unknown ? [Inf] : [scale(i, k) for i in eachindex(p) for k in cols])
             end
         )
     catch err
         err isa InterruptException && rethrow()
-        Dict(n => (; leverage = 0.0, is_spread = false) for n in keys(rel))
+        Dict(n => (; leverage = 0.0, scales = [Inf]) for n in keys(rel))
     end
 end
+
+# Only a parameter that shifts or scales the random effects may be freed next to a tied partner:
+# the ω of LogNormal(-ω^2, ω) can change the mean more than the spread. The tolerance is for rounding.
+_pooled_is_spread((; scales)) =
+    !all(s -> iszero(s) || isapprox(s, 1; rtol = _POOLED_REDUNDANT_RTOL), scales)
 
 # Per probe the Jacobians of the outcomes and the gradient `g` of extra_objective (0 where it
 # has none).
@@ -901,7 +933,7 @@ function _pooled_outcome_jacobians(
     end
 end
 
-# Can structural parameters compensate the outcomes? For a spread parameter all of them count:
+# Can structural parameters compensate the outcomes? With `is_spread` all of them count:
 # otherwise a prior on V turns the ω of V * LogNormal(0, ω) into a parameter of the mean. For
 # another one those `tied` by a prior, penalty or bound (one entry per column) do not count, it
 # must not be tied itself, and extra_objective must not tell it from the others.
@@ -1000,7 +1032,7 @@ end
 function _pooled_partition(
         dm::DataModel, method, θ_user_t::ComponentArray,
         inv_transform, constants::NamedTuple, strategies,
-        rng::AbstractRNG, cache, pulled, extra
+        rng::AbstractRNG, cache, pulled, extra; quiet::Bool
     )
     model = get_model(dm)
     fe_names = get_names(get_fixed(model))
@@ -1149,7 +1181,17 @@ function _pooled_partition(
         structural_cols = (length(cand_idx) + 1):(length(cand_idx) + length(structural_idx))
         tied = pulled[vcat(cand_idx, structural_idx)]
         compensated = filter(kept) do n
-            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols, tied, spread[n].is_spread)
+            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols, tied, _pooled_is_spread(spread[n]))
+        end
+        # A typical value held for a parameter outside 0 <= scale <= 1, as the V of LogNormal(log(V) - ω^2, ω)
+        # from ω = 0.84 on. Not reversed: the order would then also change for Gamma(α, θ).
+        for n in frozen_collinear, m in setdiff(kept, compensated)
+            quiet && break   # pre-fit of pooled_init
+            (_pooled_is_spread(spread[n]) || all(s -> 0 <= s <= 1 + _POOLED_REDUNDANT_RTOL, spread[m].scales)) && continue
+            redundant(n, setdiff(kept, (m,))) && continue
+            @warn "Pooled: $(n) is held at its start value and $(m) is fitted to the mean of the random " *
+                "effects instead, although it also changes their spread. The estimate of $(m) is then no " *
+                "measure of the spread, and the fit can be poor. Fix $(m) with `constants` to estimate $(n)."
         end
         prepend!(frozen_collinear, compensated)
     end
@@ -1212,6 +1254,12 @@ end
 
 # ─── post-fit sensitivity re-check ────────────────────────────────────────────────
 
+function _pooled_on_bound(θ_vec, fit_bounds)
+    return map(_pooled_flat(fit_bounds.lb), _pooled_flat(fit_bounds.ub), θ_vec) do lo, hi, x
+        any(b -> isapprox(x, b; atol = 1.0e-6, rtol = 1.0e-6), (lo, hi))
+    end
+end
+
 function _pooled_postfit_violations(
         dm::DataModel, θ_hat_t::ComponentArray,
         inv_transform, strategies, ranges, part,
@@ -1249,14 +1297,16 @@ function _pooled_postfit_violations(
                 for n in candidates
                 if !(n in frozen_dispersion) && !(n in frozen_collinear)
         ]
-        cols_k = isempty(kept) ? Int[] : vcat([collect(rel[n]) for n in kept]...)
-        # a parameter on its bound cannot compensate any more; a spread parameter stays held even so
-        on_bound = map(_pooled_flat(fit_bounds.lb), _pooled_flat(fit_bounds.ub), θhat_vec) do lo, hi, x
-            any(b -> isapprox(x, b; atol = 1.0e-6, rtol = 1.0e-6), (lo, hi))
+        # A partner on its bound cannot compensate any more. The ω of LogNormal(log(V), ω) stays held even
+        # so: V scales the random effect, ω does not. Of Beta(α, β) neither does, so the held one matters
+        # (its scale is at most 1, for the ω of a truncated Normal(μ, ω) with μ > 0 it is larger).
+        on_bound = _pooled_on_bound(θhat_vec, fit_bounds)
+        is_spread(n) = _pooled_is_spread(part.spread[n])
+        function redundant(n)
+            matters(m) = !is_spread(n) || is_spread(m) && all(<=(1 + _POOLED_REDUNDANT_RTOL), part.spread[n].scales)
+            cols = [k for m in kept for k in rel[m] if !(on_bound[cand_idx[k]] && matters(m))]
+            return _pooled_redundant(Js_mean, rel[n], cols)
         end
-        redundant(n) = _pooled_redundant(
-            Js_mean, rel[n], part.spread[n].is_spread ? cols_k : filter(k -> !on_bound[cand_idx[k]], cols_k)
-        )
         needs_outcome = filter(!redundant, frozen_collinear)
         isempty(needs_outcome) && return viol
         structural_idx = reduce(vcat, (ranges[n] for n in part.structural_free); init = Int[])
@@ -1268,8 +1318,8 @@ function _pooled_postfit_violations(
         # of parameters collinear with each other test the typical value, not its ω
         for n in sort(needs_outcome; by = n -> part.spread[n].leverage)
             redundant(n) && continue
-            append!(cols_k, rel[n])
-            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols, tied, part.spread[n].is_spread) ||
+            push!(kept, n)
+            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols, tied, is_spread(n)) ||
                 push!(viol, n)
         end
     end
@@ -1454,7 +1504,7 @@ function _fit_pooled(
     extra = freeze_on_data_only ? nothing : extra_objective
     part = _pooled_partition(
         dm, method, θ_user_t, inv_transform, constants,
-        strategies, rng, cache, pulled, extra
+        strategies, rng, cache, pulled, extra; quiet = freeze_on_data_only
     )
 
     # data nll with η recomputed from θ — used by verification B (always the
@@ -1530,9 +1580,13 @@ function _fit_pooled(
         frozen_collinear = setdiff(frozen_collinear, postfit_violations)
         frozen_inert = setdiff(frozen_inert, postfit_violations)
         frozen_unverified = setdiff(frozen_unverified, postfit_violations)
-        θ_round_u = θ_hat_u
+        # Fminbox hardly leaves a bound: coordinates that ended there continue from their start value
+        θ_hat_vec = _pooled_flat(θ_hat_t)
+        θ_next = ifelse.(_pooled_on_bound(θ_hat_vec, fit_bounds), _pooled_flat(θ_user_t), θ_hat_vec)
+        θ_round_u = inv_transform(ComponentArray(θ_next, axs_full))
     end
-    if !isempty(postfit_violations) && method.refreeze_check === :warn
+    # not from the pooled_init pre-fit: its estimate is only a start, and the advice is for Pooled
+    if !isempty(postfit_violations) && method.refreeze_check === :warn && !freeze_on_data_only
         @warn "Pooled: frozen parameter(s) $(join(postfit_violations, ", ")) matter at the " *
             "optimum: no free parameter can compensate them there, for example because it " *
             "lies on a bound. The estimates can be far from the best fit. Consider refitting " *
