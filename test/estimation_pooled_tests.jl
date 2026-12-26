@@ -1143,6 +1143,14 @@ _nl412p_probe(x) = (lock(() -> push!(_NL412P_SEEN, typeof(x)), _NL412P_LOCK); x)
         @test collect(NoLimits.get_params(r32n; scale = :untransformed)) ≈ collect(p64) rtol = 1.0e-3
         @test NoLimits.get_objective(r32n) ≈ NoLimits.get_objective(r64) rtol = 1.0e-5
     end
+    # numeric IDs that would be equal in Float32 stay apart
+    dfb = copy(df)
+    dfb.ID = 2.01904e8 .+ df.ID
+    @test length(unique(Float32.(dfb.ID))) < 12
+    twb = NoLimits._float32_data_model(DataModel(model, dfb; primary_id = :ID, time_col = :t))
+    @test length(NoLimits.get_individuals(twb)) == 12
+    @test eltype(NoLimits.get_df(twb).y) === Float32
+
     # the prior acts in the Float32 fit
     b32(m) = NoLimits.get_params(fit_model(dm, m; precision = Float32); scale = :untransformed).b
     @test b32(NoLimits.PooledMap()) < b32(NoLimits.Pooled())

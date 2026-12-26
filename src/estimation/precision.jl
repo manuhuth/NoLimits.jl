@@ -211,10 +211,15 @@ function _float32_data_model(dm::DataModel)
     )
     cfg = dm.config
     df = DataFrame(get_df(dm); copycols = false)
+    groups = string.((cfg.primary_id, values(get_re_groups(get_random(model)))...))
     for c in names(df)
         T = nonmissingtype(eltype(df[!, c]))
-        T === Float64 && (df[!, c] = _f32_column(df[!, c]))
         T <: AbstractArray && (df[!, c] = map(_f32_cell, df[!, c]))
+        T === Float64 || continue
+        v = _f32_column(df[!, c])
+        # Large numeric IDs and grouping levels that are equal in Float32 would merge
+        c in groups && length(unique(v)) < length(unique(df[!, c])) && continue
+        df[!, c] = v
     end
     dm32 = DataModel(
         model32, df; primary_id = cfg.primary_id, time_col = cfg.time_col,
