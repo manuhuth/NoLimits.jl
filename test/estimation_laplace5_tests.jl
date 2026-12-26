@@ -159,6 +159,7 @@ end
     )
 
     dm_ln = DataModel(model_ln, df; primary_id = :ID, time_col = :t)
+    mc_integrator = NoLimits.MCIntegrator(; n_samples = 4000, n_warmup = 1000)
     for (dm, prior) in ((dm_ln, prior_ln), (DataModel(model_dir, df; primary_id = :ID, time_col = :t), prior_dir))
         θ = NoLimits.get_params(dm; scale = :untransformed)
         ref = reference(prior, θ)
@@ -218,6 +219,12 @@ end
             @test_throws msg NoLimits.objective_and_gradient(NoLimits.GHQuadrature(), dm, θ)
             rd = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (; maxiters = 2)); serialization = SciMLBase.EnsembleSerial())
             @test_throws msg NoLimits.get_marginal_likelihood(rd; level = 3)
+            # MCIntegrator() samples in the chart: a Gaussian on all entries never meets the simplex
+            θd = NoLimits.get_params(rd; scale = :untransformed)
+            exact_dir = sum(
+                log(0.01 * sum(z -> exp(prior(θd, z) + loglik(logistic(z), t, y, θd.σ)), -15:0.01:15)) for (t, y) in groups
+            )
+            @test NoLimits.get_marginal_likelihood(rd; mc_integrator) ≈ exact_dir atol = 0.1
             # levels fixed through `constants_re` are not integrated
             pinned = (; η = NamedTuple(Symbol(id) => [0.4, 0.6] for id in unique(df.ID)))
             @test isfinite(ghq_marginal(dm, θ; constants_re = pinned))
@@ -329,6 +336,9 @@ end
     @test isfinite(
         NoLimits.get_marginal_likelihood(res; mc_integrator = NoLimits.MCIntegrator(; mode = :prior, n_samples = 50))
     )
+    @test NoLimits.get_marginal_likelihood(res; mc_integrator) ≈ exact(θ̂) atol = 0.1
+    NoLimits._WARNED_MC_WEIGHTS[] = false
+    @test_logs (:warn, r"effective sample size 0.0 of 100") (@test NoLimits._log_mean_weight(fill(-Inf, 100), "") == -Inf)
 
     _, infos, cc = build_re_batch_infos(dm_ln, NamedTuple())
     b1 = empirical_bayes(dm_ln, θ)[1]
