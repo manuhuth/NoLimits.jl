@@ -7417,12 +7417,13 @@ end
 # For Enzyme the row is a call of its own, with a start state that has the type of the later ones
 # (`_row_start`). Otherwise it gave wrong derivatives without an error: in reverse mode rows were
 # lost for a parameter that is the same in all rows, and with `CAR1` or a recursion both modes
-# were wrong under `strictAliasing!(false)`.
+# were wrong under `strictAliasing!(false)`. Not a call with an ODE solution as its argument: that
+# ended the process.
 @inline _row_start(::Type{T}, ctx, const_cov, obs_series) where {T} = _nl_within_enzyme(nothing) ?
     (; rec = _has_recursion(ctx.helpers) ? _rec_start(T, ctx, const_cov) : nothing, ar = _car1_state(length(obs_series), T)) :
     nothing
 @inline _row_obs(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F} =
-    _nl_within_enzyme(nothing) ?
+    _nl_within_enzyme(nothing) && isempty(sol_acc) ?
     (@noinline _row_obs_body(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)) :
     (@inline _row_obs_body(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i))
 @inline function _row_obs_body(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F}
