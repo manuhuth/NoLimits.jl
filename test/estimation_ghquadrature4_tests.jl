@@ -860,10 +860,10 @@ end
             γ = RandomEffect(Normal(0.0, o); column = :SITE)
         end
         @formulas begin
-            y ~ LocationScale(η + γ, 0.3, TDist(3.0))
+            y ~ (η + γ) + 0.3 * TDist(3.0)
         end
     end
-    dt(e, y) = logpdf(LocationScale(e, 0.3, TDist(3.0)), y)
+    dt(e, y) = logpdf(TDist(3.0), (y - e) / 0.3) - log(0.3)
     zt = -7.0:0.1:7.0
     for yt in ([1.0, 1.1, -1.0, -0.9, 1.2, 0.8], [1.5, 1.6, -0.5, -0.4, 1.3, 1.4])
         pt(k, g) = sum(0.05 * pdf(Normal(), u) * exp(dt(c + 0.3u + g, yt[2k - 1]) + dt(c + 0.3u + g, yt[2k])) for u in zt, c in (-1.0, 1.0))
@@ -884,7 +884,7 @@ end
             γ = RandomEffect(Normal(0.0, 0.5); column = :SITE)
         end
         @formulas begin
-            y ~ LocationScale(η + γ, 0.3, TDist(3.0))
+            y ~ (η + γ) + 0.3 * TDist(3.0)
         end
     end
     dm = DataModel(
