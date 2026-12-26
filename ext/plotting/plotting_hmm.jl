@@ -122,12 +122,12 @@ function _plot_hidden_states_impl(
     n_states = 0
     for i in inds
         panel = _individual_panel(dm, i)
-        push!(panels, panel)
         xs, posts = _hmm_state_posteriors(dm, obs_name, θ, η_vec[i], i, x_axis_feature; ode = ode)
         if isempty(xs)
             @warn "No non-missing observations found for individual $(panel)."
-            continue
+            continue   # an empty facet breaks AlgebraOfGraphics
         end
+        push!(panels, panel)
         w = _hmm_bar_width(xs)
         n_states = max(n_states, length(first(posts)))
         for (x, p) in zip(xs, posts)

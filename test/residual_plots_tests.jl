@@ -1069,6 +1069,18 @@ end
     # a level pinned by the fit keeps its value when the call pins another one
     g = get_random_effects(fit_pin; constants_re = (; η = Dict(1 => -4.0))).η.η_1
     @test g[[1, 3]] == [-4.0, 0.7]
+
+    # the population distribution needs no level of the fit
+    curves(fig) = [
+        pl[1][] for ax in fig.content if ax isa CairoMakie.Makie.Axis
+            for pl in ax.scene.plots if pl isa CairoMakie.Makie.Lines
+    ]
+    dm_new = mk(transform(df, :ID => ByRow(i -> i + 100) => :ID))
+    own_pdf = curves(plot_random_effects_pdf(res))
+    @test !isempty(own_pdf) && curves(plot_random_effects_pdf(res; dm = dm_new)) == own_pdf
+    no3 = mk(df[df.ID .!= 3, :])
+    @test plot_random_effects_pdf(fit_pin; dm = no3) !== nothing
+    @test plot_random_effect_pit(fit_pin; dm = no3) !== nothing
 end
 
 @testset "diagnostics use the solver options of the fit" begin
@@ -1090,6 +1102,13 @@ end
             for pl in ax.scene.plots if pl isa CairoMakie.Makie.Scatter for p in pl[1][]
     ]
     @test sort(pts) ≈ sort(Float64.(rdf.res_raw)) atol = 1.0e-5
+
+    # a cache keeps the solutions it was built with
+    fitted(x; kwargs...) = get_residuals(x; residuals = [:raw], kwargs...).fitted
+    @test fitted(get_data_model(res); cache = build_plot_cache(res)) ≈ rdf.fitted
+    other = build_plot_cache(res; ode_kwargs = NamedTuple())
+    @test fitted(res; cache = other) ≈ default.fitted
+    @test_throws r"ode_kwargs cannot be combined with cache" fitted(res; cache = other, ode_kwargs = (; dt = 1.0))
 end
 
 @testset "plot cache keeps its parameters and its data" begin
@@ -1110,6 +1129,8 @@ end
     out = get_residuals(res; cache = build_plot_cache(res; dm = dm_other), residuals = [:raw])
     @test out.id == other.ID
     @test out.y == other.y
+    @test_throws r"dm cannot be combined with cache" get_residuals(dm_other; cache = cache)
+    @test_throws r"dm cannot be combined with cache" plot_residuals(dm_other; cache = cache)
 end
 
 @testset "posterior-draw fits: cache and predict keywords are not silently ignored" begin
@@ -1130,14 +1151,25 @@ end
     @test nrow(get_random_effects(dm, res).η) == 2
     @test plot_fits(res; dm = dm) !== nothing
     @test plot_vpc(res; dm = dm, n_simulations = 3) !== nothing
+    @test get_laplace_random_effects(dm, res).η.ID == [:A, :C]
+    @test nrow(sample_random_effects(dm, res; n_samples = 2, rng = Xoshiro(1)).η) == 4
+    p = get_params(res; scale = :untransformed)
+    ll_B = sum(logpdf.(Normal(p.a, p.σ), df.y[df.ID .== :B]))   # its random effect is fixed at 0
+    @test get_loglikelihood(dm, res) ≈ get_loglikelihood(res) - ll_B
+    @test get_marginal_likelihood(dm, res) ≈ get_marginal_likelihood(res) - ll_B
+    per = complete_data_loglikelihood_per_individual(res; individuals = [:A, :C])
+    @test complete_data_loglikelihood_per_individual(dm, res).complete_data_loglikelihood ≈ per.complete_data_loglikelihood
+    @test complete_data_loglikelihood(dm, res) ≈ sum(per.complete_data_loglikelihood)
 
-    ev = transform(fx_re_df(), :ID => ByRow(i -> i == 1 ? 1 : 0) => :EVID)
+    # three persons: the one without observations has a facet column of its own
+    ev = transform(filter(:ID => <=(3), fx_re_df()), :ID => ByRow(i -> i == 1 ? 1 : 0) => :EVID)
     ev.y = [i == 1 ? missing : y for (i, y) in zip(ev.ID, ev.y)]
     ev.AMT .= 0.0
     ev.RATE .= 0.0
     ev.CMT .= 1
     dm_ev = DataModel(fx_re_model(), ev; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT)
     @test plot_fits(fx_laplace(); dm = dm_ev) !== nothing
+    @test plot_fits_comparison([fx_laplace(), fx_laplace()]; dm = dm_ev) !== nothing
     @test plot_vpc(fx_laplace(); dm = dm_ev, n_simulations = 3) !== nothing
 end
 
@@ -1154,6 +1186,5 @@ end
 @testset "random-effect panels name the grouping column of the effect" begin
     fig = plot_random_effect_distributions(fx_mg_laplace(); re_names = :η_site)
     titles = [string(l.text[]) for l in fig.content if l isa CairoMakie.Makie.Label]
-    @show titles
     @test any(contains("SITE="), titles) && !any(contains("ID="), titles)
 end

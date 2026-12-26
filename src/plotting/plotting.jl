@@ -323,16 +323,19 @@ function _flatten_param_with_labels(name::Symbol, val)
     error("Unsupported parameter container for $(name): $(typeof(val)).")
 end
 
-# A cache fixes params, constants_re and the DataModel; passing them next to it was
-# silently ignored (#475). Posterior-draw fits do not read the cache.
+# A cache fixes params, constants_re, the DataModel and the ODE solutions; passing them
+# next to it was silently ignored (#475). Posterior-draw fits do not read the cache.
 function _check_cache_overrides(
-        fn::AbstractString, cache, params, constants_re, dm_conflict::Bool = false
+        fn::AbstractString, cache, params, constants_re, dm_conflict::Bool = false;
+        ode_args = nothing, ode_kwargs = nothing
     )
     cache === nothing && return nothing
     bad = String[]
     isempty(params) || push!(bad, "params")
     isempty(constants_re) || push!(bad, "constants_re")
     dm_conflict && push!(bad, "dm")
+    isempty(something(ode_args, ())) || push!(bad, "ode_args")
+    isempty(something(ode_kwargs, ())) || push!(bad, "ode_kwargs")
     isempty(bad) || throw(
         ArgumentError(
             "$(fn): $(join(bad, ", ")) cannot be combined with cache, which fixes them; pass them to build_plot_cache instead."
@@ -1332,7 +1335,7 @@ end
 function _posterior_theta_draws(
         res::FitResult, dm::DataModel, max_draws::Int, rng::AbstractRNG
     )
-    max_draws >= 1 || error("marginal_draws (plot_vpc: mcmc_draws) must be >= 1.")
+    max_draws >= 1 || error("marginal_draws (plots: mcmc_draws) must be >= 1.")
     consts = _fit_kw(res, :constants, NamedTuple())
     if get_result(res) isa MCMCResult
         chain = get_chain(res)

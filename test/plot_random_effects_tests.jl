@@ -4,6 +4,7 @@ using CairoMakie
 import AlgebraOfGraphics  # the plotting extension needs Makie AND AlgebraOfGraphics
 using DataFrames
 using Distributions
+using Random
 using Turing
 
 # ── Shared fixtures: build each unique model type once so testsets share JIT compilation ──
@@ -524,6 +525,14 @@ end
         show_kde = false, show_qq = true, flow_samples = 50
     )
     @test p_pit_qq !== nothing
+
+    # data without the level that the fit pins
+    fit_pin = fit_model(
+        fx_npf_dm(), NoLimits.MCMC(; sampler = NUTS(5, 0.3), turing_kwargs = (n_samples = 2, n_adapt = 1, progress = false));
+        constants_re = (; η_flow = (; B = [0.0])), rng = Xoshiro(21)
+    )
+    no_B = DataModel(fx_npf_model(), filter(:ID => !=(:B), fx_npf_df()); primary_id = :ID, time_col = :t)
+    @test plot_random_effect_distributions(fit_pin; dm = no_B, flow_samples = 50, mcmc_draws = 2) !== nothing
 end
 
 @testset "plot_random_effects MLE error" begin
