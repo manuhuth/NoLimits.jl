@@ -49,6 +49,9 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         )
         @test NoLimits._re_marginals(d) === d.m
         @test NoLimits._re_mean(d) ≈ [0.2, -0.3]
+        # LHS starts of a Multistart keep the dependence (Kendall's tau is 0.6)
+        x = NoLimits._sample_param(:v, [0.0, 0.0], d, 400, :lhs, Xoshiro(1))
+        @test cor(first.(x), last.(x)) > 0.6
     end
 
     @testset "GHQ marginal loglik matches MC integration" begin
