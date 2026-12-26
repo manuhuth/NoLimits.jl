@@ -609,6 +609,45 @@ end
     )
 end
 
+# ─── 12b. a collinear parameter is held only while a structural one compensates it ─
+
+@testset "pooled collinear parameter with a penalty, extra_objective or bound" begin
+    # one observation per individual at t = 1: the data only give μ + b
+    df = _pooled_df(; n_ids = 40, n_obs = 1, gen = (id, t, rng) -> 3.0 + 0.5 * randn(rng))
+    df.t .= 1.0
+    dm = DataModel(_pooled_init_model(), df; primary_id = :ID, time_col = :t)
+    ȳ = mean(df.y)
+    best = -sum(logpdf.(Normal(ȳ, std(df.y; corrected = false)), df.y))
+    function fit(method = NoLimits.Pooled(); kw...)
+        r = fit_model(dm, method; serialization = _SER, kw...)
+        return NoLimits.get_notes(r), NoLimits.get_params(r; scale = :untransformed), NoLimits.get_objective(r)
+    end
+    # b compensates the held μ, also next to a penalty on another parameter
+    for kw in ((;), (; penalty = (; σ = 0.1)))
+        notes, θ, _ = fit(; kw...)
+        @test notes.frozen_collinear == (:μ,) && isempty(notes.postfit_violations)
+        @test θ.μ == 0.0 && isapprox(θ.b, ȳ; rtol = 1.0e-4)
+    end
+    # a term on b or on μ decides between them and costs nothing at the optimum
+    for (kw, μ) in (((; penalty = (; b = 50.0)), ȳ), ((; extra_objective = θ -> 10 * (θ.μ - 1)^2), 1.0))
+        notes, θ, obj = fit(; kw...)
+        @test isempty(notes.frozen_collinear)
+        @test θ.μ ≈ μ rtol = 1.0e-4
+        @test obj ≈ best rtol = 1.0e-6
+    end
+    # b ends on its bound and cannot compensate μ = 0: a warning, or a refit with μ free
+    ub = (; b = 1.0)
+    notes, _, obj = @test_logs (:warn, r"frozen parameter\(s\) μ matter") match_mode = :any fit(NoLimits.Pooled(; ub))
+    @test notes.postfit_violations == (:μ,) && obj > best + 10
+    notes, θ, obj = fit(NoLimits.Pooled(; ub, refreeze_check = :refit))
+    @test notes.unfrozen_postfit == (:μ,) && isempty(notes.postfit_violations)
+    @test obj ≈ best rtol = 1.0e-6
+    @test θ.b <= 1.0
+    # the pooled_init pre-fit freezes on the data only
+    kw = (; penalty = (; b = 50.0), serialization = _SER)
+    @test NoLimits._pooled_init_theta(dm, NoLimits.Laplace(), true, NamedTuple(), kw).μ == 0.0
+end
+
 # ─── 13. MvNormal RE: vector mean free, covariance frozen ─────────────────────────
 
 @testset "pooled MvNormal RE" begin
@@ -1143,6 +1182,16 @@ _nl412p_probe(x) = (lock(() -> push!(_NL412P_SEEN, typeof(x)), _NL412P_LOCK); x)
         @test collect(NoLimits.get_params(r32n; scale = :untransformed)) ≈ collect(p64) rtol = 1.0e-3
         @test NoLimits.get_objective(r32n) ≈ NoLimits.get_objective(r64) rtol = 1.0e-5
     end
+    # At t = 1 the data only give μ + b, but the priors tell them apart: their mode has
+    # μ / 2² = b / 0.2² = n (ȳ - μ - b) / σ², and holding μ is wrong.
+    df1 = _pooled_df(; n_ids = 40, n_obs = 1, gen = (id, t, rng) -> 1.7 + 0.2 * randn(rng))
+    df1.t .= 1.0
+    r1 = fit_model(DataModel(model, df1; primary_id = :ID, time_col = :t), NoLimits.PooledMap())
+    @test NoLimits.get_notes(r1).frozen_dispersion == (:ω,) && isempty(NoLimits.get_notes(r1).frozen_collinear)
+    p1 = NoLimits.get_params(r1; scale = :untransformed)
+    @test p1.b / 0.2^2 ≈ p1.μ / 2^2 rtol = 1.0e-3
+    @test p1.μ / 2^2 ≈ 40 * (mean(df1.y) - p1.μ - p1.b) / p1.σ^2 rtol = 1.0e-3
+
     # the prior acts in the Float32 fit
     b32(m) = NoLimits.get_params(fit_model(dm, m; precision = Float32); scale = :untransformed).b
     @test b32(NoLimits.PooledMap()) < b32(NoLimits.Pooled())
@@ -1172,13 +1221,26 @@ end
     a, b = [1.0; 0.0;;], [0.0; 1.0;;]
     @test !NoLimits._pooled_block_redundant(a, b)
     @test !NoLimits._pooled_block_redundant(1.0e-9 .* a, 1.0e-9 .* b)
+    # a row in small units counts next to one in large units, a derivative of rounding size does not
+    f(θ) = [1.0e9 * (θ.p + θ.q), θ.q, 3.0 + 1.0e-15 * θ.q]
+    J = NoLimits._pooled_unit_jacobian(f, [1.0, 2.0], getaxes(ComponentArray(p = 0.0, q = 0.0)), identity, [1, 2], ones(2))
+    @test J ≈ [1.0 1.0; 0.0 sqrt(2); 0.0 0.0] ./ sqrt(2)
+    @test !NoLimits._pooled_block_redundant(J[:, [1]], J[:, [2]])
+    # parameters 2 and 3 compensate the first in the data (row 1), unless a prior (row 2) pulls
+    # both back or acts on the first, or extra_objective (row 3) changes
+    red(own, extra) = NoLimits._pooled_structurally_redundant([[ones(1, 3); own; extra]], 1:1, 2:3)
+    @test red([0.0 0.0 0.0], [0.0 0.0 0.0]) && red([0.0 0.4 0.0], [0.0 0.0 0.0]) && red([0.0 0.0 0.0], [1.0 1.0 1.0])
+    @test !red([0.0 0.4 0.7], [0.0 0.0 0.0]) && !red([0.2 0.0 0.0], [0.0 0.0 0.0]) && !red([0.0 0.0 0.0], [0.0 1.0 0.0])
     # ω is held, not the typical value, whatever their order and scales; with V held at 50 the
-    # plug-in could not go below 50
+    # plug-in could not go below 50. `z` with its own factor `sc` does not tell V, but `y` does,
+    # although it is 1e7 times smaller.
     model = @Model begin
         @fixedEffects begin
             ω = RealNumber(0.3, scale = :log)
             V = RealNumber(50.0)
             σ = RealNumber(5.0, scale = :log)
+            sc = RealNumber(1.0e7, scale = :log)
+            σz = RealNumber(1.0e8, scale = :log)
         end
         @covariates begin
             t = Covariate()
@@ -1188,11 +1250,14 @@ end
         end
         @formulas begin
             y ~ Normal(η, σ)
+            z ~ Normal(sc * η, σz)
         end
     end
     df = DataFrame(ID = repeat(1:12; inner = 4), t = repeat(1.0:4.0, 12), y = 45.0 .+ 2.0 .* randn(Xoshiro(1), 48))
+    df.z = 1.35e9 .+ 1.0e8 .* randn(Xoshiro(2), 48)
     res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Pooled(); serialization = _SER)
     θ = NoLimits.get_params(res; scale = :untransformed)
     @test NoLimits.get_notes(res).frozen_collinear == (:ω,)
     @test θ.V * exp(θ.ω^2 / 2) ≈ mean(df.y) rtol = 1.0e-4
+    @test θ.sc ≈ mean(df.z) / mean(df.y) rtol = 1.0e-4
 end
