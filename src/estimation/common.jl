@@ -7392,6 +7392,18 @@ end
     return _car1_row(obs, obs_series, i, ar), (; rec, ar)
 end
 
+# State after the rows before `i_start`. A `CAR1` takes its row into the state in place, so
+# every pass over the rows starts from a new one. Not `nothing`, which would widen its type.
+function _row_state(
+        ::Type{T}, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i_start::Int
+    ) where {T, F}
+    st = (; rec = nothing, ar = nothing)
+    for i in 1:(i_start - 1)
+        _, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
+    end
+    return st
+end
+
 # Row loop of `_loglikelihood_individual` behind a function barrier: every
 # argument arrives concretely typed, so the formulas RGF call, the observation
 # field accesses, and the logpdf evaluations all dispatch statically.
@@ -7449,7 +7461,7 @@ function _loglikelihood_individual_rowwise(
     lay !== nothing && return convert(
         T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            dm, θ, η_ind, cache, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay.axs, lay.row_map, T_el
         )
     )::T_el
@@ -7457,7 +7469,7 @@ function _loglikelihood_individual_rowwise(
     return convert(
         T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            dm, θ, η_ind, cache, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay_any.axs, lay_any.row_map, T_el
         )
     )::T_el
@@ -7466,9 +7478,9 @@ end
 # Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
 # argument arrives concretely typed, so the per-row preDE, formulas and logpdf calls
 # dispatch statically (as in `_ll_rows_obs`, with the per-row η). HMM-free fast path;
-# the first HMM-producing row hands the remainder to `_loglikelihood_rows_hmm`.
+# the first HMM-producing row hands the remainder to `_ll_rows_hmm_rowwise`.
 function _ll_rows_obs_rowwise(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, obs_f::F,
+        dm::DataModel, θ, η_ind, cache::_LLCache, obs_f::F,
         sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
         row_map::Matrix{Int}, ::Type{T}
     ) where {F, SA, CC, OS, V, AX, T}
@@ -7485,7 +7497,7 @@ function _ll_rows_obs_rowwise(
         )
         obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         if _row_has_hmm_dist(obs, obs_series)
-            ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
+            ll_hmm = _ll_rows_hmm_rowwise(dm, θ, η_ind, cache, obs_f, sol_acc, const_cov, obs_series, vrows, axs, row_map, i, T)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
@@ -7496,7 +7508,7 @@ function _ll_rows_obs_rowwise(
 end
 
 # One HMM observation column of one row, specialized on the concrete `dist`/`y` types
-# (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
+# (a function barrier where they are not inferred). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
         dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_lost, ::Type{T_hmm}
@@ -7637,7 +7649,8 @@ function _ll_rows_hmm_adjoint(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}, behind::Bool = false
     ) where {F, C, SA, CC, OS, V, T}
-    obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
+    obs1, _ = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     col = _single_dt_hmm_col(obs1, obs_series)
     col === nothing && return nothing
     return _ll_rows_hmm_adjoint_col(
@@ -7665,8 +7678,9 @@ function _ll_rows_hmm_adjoint_col(
     ems1 = d1.emission_dists
     Ems = Vector{typeof(ems1)}(undef, n)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for (t, i) in enumerate(rows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
@@ -7726,8 +7740,9 @@ function _ll_rows_hmm_adjoint_col(
     ems1 = d1.emission_dists
     Ems = Vector{typeof(ems1)}(undef, n)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for (t, i) in enumerate(rows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
@@ -7811,7 +7826,6 @@ function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
-    _rec_check(ctx.helpers, first(vrows))
     # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
     if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
@@ -7819,8 +7833,9 @@ function _ll_rows_hmm(
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
+    st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     for i in i_start:length(vrows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
         ok || break      # ll is -Inf
     end
@@ -7831,47 +7846,26 @@ function _ll_rows_hmm(
     return ll
 end
 
-# HMM-capable continuation of the row loop, entered at the first row whose formulas
-# produce an HMM-family outcome distribution.
-function _loglikelihood_rows_hmm(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
-        sol_accessors, i_start::Int
-    )
-    model = get_model(dm)
-    ind = get_individuals(dm)[idx]
-    obs_rows = get_obs_rows(get_row_groups(dm))[idx]
-    const_cov = get_const_cov(ind)
-    obs_series = get_obs(get_series(ind))
-    vary_cache = cache.vary_cache === nothing ? nothing : cache.vary_cache[idx]
-    T_hmm = promote_type(eltype(θ), eltype(η_ind))
-    t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
-        nothing
-    if !_needs_rowwise_random_effects(dm, idx; obs_only = true)
-        # Row-constant formula context, hoisted like in `_loglikelihood_individual`.
-        pre = calculate_prede(model, θ, η_ind, const_cov)
+# HMM row loop for rowwise random effects, with the arguments of `_ll_rows_obs_rowwise`. The rows
+# before `i_start` only give the state.
+function _ll_rows_hmm_rowwise(
+        dm::DataModel, θ, η_ind, cache::_LLCache, obs_f::F, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, axs::AX, row_map::Matrix{Int}, i_start::Int, ::Type{T}
+    ) where {F, SA, CC, OS, V, AX, T}
+    fs = _hmm_filter_state(length(obs_series), T)
+    ll = zero(T)
+    st = nothing
+    for i in eachindex(vrows)
+        η_row = _row_re_gather(η_ind, axs, row_map, i)
         ctx = (;
-            fixed_effects = θ, random_effects = η_ind, prede = pre,
+            fixed_effects = θ, random_effects = η_row,
+            prede = calculate_prede(get_model(dm), θ, η_row, const_cov),
             helpers = cache.helpers, model_funs = cache.model_funs,
         )
-        sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-        vrows = vary_cache !== nothing ? vary_cache :
-            _build_vary_cache_individual(
-                get_vary(get_series(ind)), get_dyn(get_series(ind)), t_obs, length(obs_rows)
-            )
-        return _ll_rows_hmm(model.formulas.obs, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T_hmm)
-    end
-    # Rowwise random effects: per-row η selection and the dynamic formulas entry point.
-    fs = _hmm_filter_state(length(obs_series), T_hmm)
-    row_tmpl = _row_re_template(dm, idx, i_start, η_ind; obs_only = true)
-    ll = zero(T_hmm)
-    for i in i_start:length(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, t_obs) : vary_cache[i]
-        η_row = _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true)
-        obs = sol_accessors === nothing ?
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
+        obs, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
+        i < i_start && continue
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
-        ok || return T_hmm(-Inf)
+        ok || return T(-Inf)
     end
     return ll
 end
@@ -8084,13 +8078,16 @@ _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
 
 # `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions, copula margins);
-# a saturated Dual Binomial is scored as there (#593), also inside a container (#604).
-# Every other distribution is plain `logpdf`.
+# a saturated Dual Binomial is scored as there (#593), also inside a container (#604), and so
+# is `y = 0` of a `Geometric`. Every other distribution is plain `logpdf`.
 @inline _outcome_logpdf(d, y) = logpdf(d, y)
-@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, _OutcomeContainer}, y)
+@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, Geometric, _OutcomeContainer}, y)
     v = _fast_logpdf(d, y)
     return v === nothing ? logpdf(d, y) : v
 end
+# At rate 0 (no exposure) the derivative of `logpdf` is 0 / 0, that of `-λ` is right.
+@inline _outcome_logpdf(d::Poisson{<:ForwardDiff.Dual}, y) =
+    iszero(y) && iszero(_primal(d.λ)) ? -d.λ : logpdf(d, y)
 
 # Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Categorical and
 # MixtureModel (its weights, #604) through here (`_PROB_CHECKED_DISTS`). Float64 arguments
@@ -8135,6 +8132,9 @@ struct _OutcomeCtor{D} end
     y_int == y || return -Inf
     return _xlogy(y_int, λ) - λ - SpecialFunctions.logfactorial(y_int)
 end
+
+# `logpdf` adds `y * log(1 - p)`, which is NaN for `y = 0` at p = 1 (mean 0).
+@inline _fast_logpdf(dist::Geometric, y) = iszero(y) ? log(dist.p) : nothing
 
 @inline _fast_logpdf(dist::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, y::AbstractVector{<:Real}) =
     _logpdf_ad(dist, y)

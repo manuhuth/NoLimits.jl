@@ -5165,16 +5165,27 @@ function _saem_collect_hmm_stats_individual(
         )
     )
 
-    time_col = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
+    Tstats = promote_type(eltype(θ), Float64)
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows], n_rows
+        )
     rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
     row_tmpl = rowwise_re && n_rows > 0 ?
         _row_re_template(dm, idx, 1, η_ind; obs_only = true) : nothing
+    rec = nothing   # state of a recursion over the rows; a `CAR1` outcome is not read here
     for i in eachindex(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, time_col) : vary_cache[i]
+        vary = vrows[i]
         η_row = rowwise_re ?
             _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true) :
             η_ind
+        if _has_recursion(cache.helpers)
+            ctx = (; prede = calculate_prede(model, θ, η_row, const_cov), helpers = cache.helpers)
+            rec = _rec_next(Tstats, rec, ctx, const_cov, obs_series, vrows, i)
+            vary = _rec_row(vary, rec)
+        end
         obs = sol_accessors === nothing ?
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
@@ -5187,7 +5198,6 @@ function _saem_collect_hmm_stats_individual(
         end
     end
 
-    Tstats = promote_type(eltype(θ), Float64)
     pairs = Pair{Symbol, Any}[]
     fb_memo = Dict{Symbol, Any}()   # one forward–backward per outcome column
     for col in emi_cols

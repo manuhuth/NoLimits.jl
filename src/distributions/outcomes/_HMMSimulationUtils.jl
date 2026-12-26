@@ -177,7 +177,7 @@ end
 # likelihood/CV filters pass posteriors that can degenerate to NaN/Inf at extreme
 # parameter values during optimizer exploration, and callers guard the resulting
 # logpdf with isfinite instead. Distinct from `_hmm_with_initial_probs`, which
-# validates. Shared by `_loglikelihood_rows_hmm` (common.jl) and the CV row filter
+# validates. Shared by the HMM row filter of common.jl and the CV row filter
 # (cv.jl); the branch order mirrors the historical inline chains.
 function _hmm_pin_initial_probs(dist, init_p)
     return if dist isa ContinuousTimeDiscreteStatesHMM

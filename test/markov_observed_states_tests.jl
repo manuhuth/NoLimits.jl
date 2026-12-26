@@ -555,6 +555,23 @@ end
     expected = _recursive_markov_loglikelihood(fill(dist_ref, 3), df.y)
 
     @test isapprox(ll, expected; atol = 1.0e-12)
+
+    # a label that is not a number has a score, but no residual
+    r = get_residuals(dm)
+    @test -sum(r.logscore) ≈ expected atol = 1.0e-12
+    @test all(ismissing, [r.y; r.fitted; r.pit; r.res_quantile; r.res_raw; r.res_pearson])
+
+    sets = @Model model begin
+        @formulas begin
+            y ~ coarsed(DiscreteTimeObservedStatesMarkovModel(T_mat, Categorical([0.6, 0.4]), [:healthy, :sick]))
+        end
+    end
+    ys = [[:healthy], [:healthy, :sick], [:sick]]
+    r = get_residuals(DataModel(sets, DataFrame(ID = 1, t = df.t, y = ys); primary_id = :ID, time_col = :t))
+    # forward probabilities of the states, restricted to the set of each row
+    p = foldl((p, set) -> ([0.7 0.2; 0.3 0.8] * p) .* in.([:healthy, :sick], Ref(set)), ys; init = [0.6, 0.4])
+    @test -sum(r.logscore) ≈ log(sum(p)) atol = 1.0e-12
+    @test all(ismissing, r.y)
 end
 
 @testset "DT observed MC: ForwardDiff gradient through transition parameters" begin
