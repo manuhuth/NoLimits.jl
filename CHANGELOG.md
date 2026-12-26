@@ -547,6 +547,18 @@
 
 ### Bug fixes
 
+- `adtype = AutoEnzyme()` gave wrong gradients without a message, so fits with it stopped at worse
+  parameters. Earlier results of the affected models should be recomputed; ForwardDiff (the default)
+  was right.
+  - Outcomes whose parameters are the same in all rows (`Bernoulli`, `Poisson`, `Exponential`,
+    `Geometric`, `Weibull`, `InverseGaussian`, `Laplace`, `Cauchy`) lost rows in the reverse-mode
+    gradient, also beside another outcome and with random effects.
+  - The shape of a censored or truncated `Gamma` had a wrong derivative, and a truncation at `Inf` or
+    at the edge of the support gave a gradient of `NaN`.
+  - Under `Enzyme.API.strictAliasing!(false)`, which models with a `@DifferentialEquation` need,
+    `CAR1` outcomes and recursions over the rows had wrong gradients, and mixtures and some censored
+    counts ended the Julia process.
+
 - Found in a review of the code that #755 did not change:
   - Sums and comprehensions over two or more indices (`for i in a, j in b`) in model blocks used
     only paired indices, so likelihoods and fits of such models were silently wrong and earlier

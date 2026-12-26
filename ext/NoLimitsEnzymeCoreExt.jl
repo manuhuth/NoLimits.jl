@@ -12,6 +12,9 @@ EnzymeRules.inactive(::typeof(NoLimits._ct_hmm_spectral_gap), args...) = nothing
 EnzymeRules.inactive(::typeof(NoLimits._ll_ptime_prob), args...) = nothing
 EnzymeRules.inactive(::typeof(NoLimits._de_slope), args...) = nothing
 
+# Slopes of the masses of censored and truncated outcomes, multiplied by `p - p0 = 0`.
+EnzymeRules.inactive(::typeof(NoLimits._cdf_slopes), args...) = nothing
+
 NoLimits._nl_within_enzyme(::Nothing) = EnzymeCore.within_autodiff()
 
 # `augmented_primal` runs only in reverse mode; forward mode keeps the `false` body.

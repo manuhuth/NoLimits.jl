@@ -26,7 +26,9 @@ Maximum Likelihood Estimation for models without random effects.
   Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you), except
   for an estimated parameter of an Archimedean copula (for example `ClaytonCopula`,
   `FrankCopula`, `GumbelCopula` or `JoeCopula`): Enzyme cannot differentiate the Copulas.jl
-  constructor, so such models need the default ForwardDiff backend. Any
+  constructor, so such models need the default ForwardDiff backend. A hidden Markov outcome that
+  starts in a later row stops with an Enzyme error, too, unless
+  `Enzyme.API.strictAliasing!(false)` is set. Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the

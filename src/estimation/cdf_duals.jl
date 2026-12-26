@@ -4,8 +4,9 @@
 
 using StatsFuns: log1pexp
 
-# Whether all partials vanish (a constant that was promoted to a Dual).
-@inline _cdf_const(x::Real) = true
+# Whether all partials vanish (a constant that was promoted to a Dual). Within Enzyme a plain number
+# can be a parameter.
+@inline _cdf_const(x::Real) = !_nl_within_enzyme(nothing)
 @inline _cdf_const(x::ForwardDiff.Dual) =
     _cdf_const(ForwardDiff.value(x)) && all(_all_zero, ForwardDiff.partials(x).values)
 _dual_order(::Type) = 0
@@ -208,20 +209,37 @@ function _cdf_compose(pq::F, dlog::D, shapes::NTuple{K, Real}, y::Real, ::Val{W}
     return convert(T, _cdf_side(G, δ, convert(T, y) - y0, L))
 end
 
+# Enzyme has no right derivative of the incomplete gamma and beta functions in a shape, and the
+# formulas above count terms and take shortcuts for an integer shape. So it gets the slopes of the
+# Dual formulas, constants for it (NoLimitsEnzymeCoreExt), times `p - p0 = 0`.
+_plain(p...) = _nl_within_enzyme(nothing) && !_any_dual(p...)
+struct _CdfSlopeTag end
+@noinline function _cdf_slopes(f::F, p::NTuple{K, Float64}, w) where {F, K}
+    r = f(ntuple(i -> ForwardDiff.Dual{_CdfSlopeTag}(p[i], ntuple(j -> Float64(i == j), Val(K))), Val(K))..., w)
+    return ForwardDiff.value(r), ForwardDiff.partials(r).values, p
+end
+@inline function _cdf_linear(f::F, p::Tuple, w) where {F}
+    v, g, p0 = _cdf_slopes(f, map(Float64, p), w)
+    return v + sum(map((s, x, x0) -> isfinite(x) ? s * (x - x0) : 0.0, g, map(Float64, p), p0))
+end
+
 # Shapes that are constant do not enter as arguments.
-function _gamma_log(a, y, w)
+@inline _gamma_log(a, y, w) = _plain(a, y) ? _cdf_linear(_gamma_log_dual, (a, y), w) : _gamma_log_dual(a, y, w)
+@inline _beta_log(a, b, y, w) = _plain(a, b, y) ? _cdf_linear(_beta_log_dual, (a, b, y), w) : _beta_log_dual(a, b, y, w)
+@inline _t_log(ν, t, w) = _plain(ν, t) ? _cdf_linear(_t_log_dual, (ν, t), w) : _t_log_dual(ν, t, w)
+function _gamma_log_dual(a, y, w)
     _primal(y) > 709.78 && (y = oftype(y, Inf))      # exp(y) overflows
     _cdf_const(a) || return _cdf_compose(_gamma_pq, _gamma_dl, (a,), y, w)
     a0 = Float64(_primal(a))
     return _cdf_compose(y -> _gamma_pq(a0, y), y -> _gamma_dl(a0, y), (), y, w)
 end
-function _beta_log(a, b, y, w)
+function _beta_log_dual(a, b, y, w)
     a0, b0 = Float64(_primal(a)), Float64(_primal(b))
     _cdf_const(a) && _cdf_const(b) && return _cdf_compose(y -> _beta_pq(a0, b0, y), y -> _beta_dl(a0, b0, y), (), y, w)
     _cdf_const(b) && return _cdf_compose((a, y) -> _beta_pq(a, b0, y), (a, y) -> _beta_dl(a, b0, y), (a,), y, w)
     return _cdf_compose(_beta_pq, _beta_dl, (a, b), y, w)
 end
-function _t_log(ν, t, w)
+function _t_log_dual(ν, t, w)
     _cdf_const(ν) || return _cdf_compose(_t_pq, _t_dl, (ν,), t, w)
     ν0 = Float64(_primal(ν))
     return _cdf_compose(t -> _t_pq(ν0, t), t -> _t_dl(ν0, t), (), t, w)
@@ -275,6 +293,7 @@ end
 function _mass_log(d, x, w)
     (_has_dual(d) || x isa ForwardDiff.Dual) && return _cdf_log(d, x, w)
     R = float(promote_type(Distributions.partype(d), typeof(x)))
+    _nl_within_enzyme(nothing) && return R(_cdf_log(d, x, w))
     v = try
         R(w isa Val{1} ? logcdf(d, x) : logccdf(d, x))
     catch err
@@ -289,12 +308,25 @@ _before(d, l) = Distributions.value_support(typeof(d)) === Distributions.Discret
 
 # `truncated` computes its normalizer in the constructor, so formulas build it through here. For
 # plain numbers it comes from Distributions unless it is so small that 1 - F has lost digits.
-_outcome_truncated(d, l, u) = truncated(d, l, u)
+_outcome_truncated(d, l, u) = _nl_enzyme_reverse() && d isa ContinuousUnivariateDistribution && !(d isa Truncated) ?
+    _truncated_enzyme(d, l, u) : truncated(d, l, u)
+# At a bound without effect (±Inf, or the edge of the support) the derivative of the mass can be
+# infinite, and 0 * Inf is NaN in Enzyme's reverse mode. The mass is taken at a finite number next
+# to it instead; `_logpdf_ad` does not read it.
+function _truncated_enzyme(d, l, u)
+    a = l === nothing ? nothing : l <= minimum(d) ? max(nextfloat(float(minimum(d))), -1.0e100) : l
+    b = u === nothing ? nothing : u >= maximum(d) ? min(prevfloat(float(maximum(d))), 1.0e100) : u
+    t = truncated(d, a, b)
+    t isa Truncated || return t       # no bounds
+    T = typeof(t.logtp)
+    c(x) = x === nothing ? nothing : T(x)
+    return Truncated(t.untruncated, c(l), c(u), t.loglcdf, t.lcdf, t.ucdf, t.tp, t.logtp)
+end
 _outcome_truncated(d; lower = nothing, upper = nothing) = _outcome_truncated(d, lower, upper)
 function _outcome_truncated(d::_OwnCdf, l, u)
     l === nothing && u === nothing && return d
     plain = !(_has_dual(d) || _any_dual(l, u))
-    if plain
+    if plain && !_nl_within_enzyme(nothing)
         t = try
             truncated(d, l, u)
         catch err
