@@ -114,13 +114,17 @@ _transform_buffer_len(::AbstractREMeasure) = 0
 
 # Lower-Cholesky factor of a covariance. PDMat stores the pre-computed Cholesky —
 # extract it instead of recomputing (also the Dual-compatible route when `Σ.chol`
-# exists). Fallback: jittered Cholesky of the raw matrix; this path fails when θ
+# exists). A diagonal covariance (PDiagMat, ScalMat) has the SDs as factor; only a variance
+# of 0 gets the jitter, which is not small against the variance of an effect in small units.
+# Fallback: jittered Cholesky of the raw matrix; this path fails when θ
 # carries ForwardDiff.Dual tags and the covariance was built via PDMat (LAPACK) —
 # Phase 2 will add a custom Cholesky rule.
 function _lower_chol_from_cov(Σ)
     if Σ isa Distributions.PDMats.PDMat && isdefined(Σ, :chol)
         return Matrix(Σ.chol.L)
     end
+    isdiag(Σ) &&
+        return Matrix(Diagonal(map(v -> sqrt(iszero(_laplace_value(v)) ? v + 1.0e-12 : v), diag(Σ))))
     Σ_mat = Σ isa AbstractMatrix ? Σ : Matrix(Σ)
     return Matrix(cholesky(Symmetric(Σ_mat + 1.0e-12 * I)).L)
 end
