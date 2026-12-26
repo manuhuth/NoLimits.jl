@@ -188,8 +188,10 @@ such a fit: `fit_model(dm, MCMC(; sampler = :bayesvem))` or
   is near this edge, `q(z)` shrinks to avoid the edge, and the standard deviations of all parameters can be
   far too small, also in a converged fit. Examples are `truncated(Normal(0, 1), 0, Inf)`, and `lower` and
   `upper` without a prior (which give a `Uniform` prior), on the identity scale. The fit warns if the mean of
-  `q(z)` is less than 4.5 standard deviations away from an edge. Use a scale that matches the support:
-  `:log` for `(0, Inf)`, `Logit(a, b)` for `(a, b)`.
+  `q(z)` is less than 4.5 standard deviations away from an edge along a coordinate of `z`. Use a scale that
+  matches the support: `:log` for `(0, Inf)`, `Logit(a, b)` for `(a, b)`. Where the type of a parameter fixes
+  its scale, use a prior that covers the whole scale: for example `LogNormal` instead of `Uniform` priors for a
+  `RealDiagonalMatrix`, and `Dirichlet` for a `ProbabilityVector`.
 - The bound is a lower bound of `log p(y)`, not an estimate of it. [Importance weighting](#Importance-Weighting)
   estimates it.
 - The slopes `G_i` and `c` cover at most 200 coordinates, smaller parameter blocks first. In
