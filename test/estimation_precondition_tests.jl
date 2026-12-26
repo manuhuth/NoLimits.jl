@@ -135,6 +135,9 @@ end
     @test s.tcl == s.tv == s.tka == s.σ == 1
     @test s.μ == [1, 1]
     @test (s.β, s.tmid, s.tk) == (2, 5, 7)
+
+    # Laplace and FOCEI leave the means alone.
+    @test NoLimits._precondition_scale(model, propertynames(θ0_t), θ0_t, false) == [3, 2, 4, 5, 6, 7, 8, 9, 1]
 end
 
 # Both settings parameterize the same problem, so a converged fit must land at the same

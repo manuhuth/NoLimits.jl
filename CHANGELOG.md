@@ -74,9 +74,9 @@
 - The first `compute_uq` after a `Laplace` or `FOCEI` fit compiles less code, in particular for models
   with occasions, where it uses the same split of the random effects as the fit (#753).
 - The mean of a random effect that the model exponentiates (`cl = exp(η)`, `η ~ Normal(tcl, ω)`) gets
-  the step size of a parameter on the log scale in every method with `precondition = true`, so that one
-  step no longer moves it by its own value. In test runs from random starts, `Laplace` and `FOCEI` ended
-  far from the best solution less often. Fits can end at other points.
+  the step size of a parameter on the log scale in `GHQuadrature`, `Pooled`, `SAEM` and `MCEM` with
+  `precondition = true`, so that one step no longer moves it by its own value. Fits can end at other
+  points. `Laplace` and `FOCEI` keep their step sizes.
 - New option `Laplace(second_start = true)`, off by default: a fit that did not converge is repeated
   once from a moved start, and the fit with the lower objective is returned.
   `get_notes(res).second_start` describes both fits.

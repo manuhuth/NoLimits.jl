@@ -1853,12 +1853,12 @@ function _sum_terms!(out::Set{Symbol}, ex, defs)
     return out
 end
 
-function _model_exponentiated_symbols(model)
+function _model_exponentiated_symbols(model, re_means = true)
     out = Set{Symbol}()
     src = get_source(model)
     src === nothing && return out
-    defs = Dict{Symbol, Any}()
-    for k in (:prede, :formulas)
+    defs = Dict{Symbol, Any}()     # stays empty without `re_means`: only what stands in the `exp` itself
+    for k in (re_means ? (:prede, :formulas) : ())
         block = get(src, k, nothing)
         block isa Expr && block.head === :macrocall && (block = block.args[end])     # `@formulas begin ... end`
         for st in (block isa Expr ? block.args : ())
@@ -1866,7 +1866,7 @@ function _model_exponentiated_symbols(model)
         end
     end
     for (re, dist) in Base.pairs(get_re_dist_exprs(get_random(model)))
-        length(dist.args) == 3 || continue     # location and spread
+        re_means && length(dist.args) == 3 || continue     # location and spread
         f = _dist_type_symbol(dist)
         f in (:Normal, :MvNormal) && (defs[re] = dist.args[2])
         f in (:LogNormal, :MvLogNormal) && union!(out, _sum_terms!(Set{Symbol}(), dist.args[2], defs))
@@ -1879,11 +1879,11 @@ function _model_exponentiated_symbols(model)
     return out
 end
 
-@once function _precondition_scale(model, free_names, θ0_free_t)
+@once function _precondition_scale(model, free_names, θ0_free_t, re_means = true)
     T = eltype(θ0_free_t)
     ft = get_transform(get_fixed(model))
     spec_of = Dict(ft.names[i] => ft.specs[i] for i in eachindex(ft.names))
-    log_by_use = _model_exponentiated_symbols(model)
+    log_by_use = _model_exponentiated_symbols(model, re_means)
     s = T[]
     for n in free_names
         v = getproperty(θ0_free_t, n)
@@ -1931,10 +1931,10 @@ end
 # is the same affine operation, so no driver hand-writes the formula a second time.
 # One return path on purpose — a two-branch return would make the closure types a Union at every
 # call site and put a dynamic dispatch inside the objective.
-function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool)
+function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool, re_means::Bool = true)
     T = eltype(θ0_free_t)
     θ0_pc = on ? collect(θ0_free_t) : zeros(T, length(θ0_free_t))
-    s_pc = on ? _precondition_scale(model, free_names, θ0_free_t) :
+    s_pc = on ? _precondition_scale(model, free_names, θ0_free_t, re_means) :
         ones(T, length(θ0_free_t))
     θt_from_z = z -> ComponentArray(
         θ0_pc .+ s_pc .* (z isa ComponentArray ? ComponentArrays.getdata(z) : z), axs

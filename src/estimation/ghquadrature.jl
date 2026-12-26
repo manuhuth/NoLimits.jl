@@ -117,7 +117,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
-  space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
+  space and for an `:identity` parameter that the model exponentiates (also as the mean of a random
+  effect), and `max(abs(θ0), 1)` for any other `:identity` coordinate. Set
   `false` to optimize the transformed vector directly. Note that with preconditioning on, the
   optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
   the usual scales.

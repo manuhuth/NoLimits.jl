@@ -206,7 +206,7 @@ Practical implications:
 
 Repository-verified behavior:
 
-- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-8)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero. The scale of a parameter that the model exponentiates is 1, also when it is the mean of a random effect, as `tcl` in `cl = exp(η)` with `η ~ Normal(tcl, ω)`; see the [`Laplace`](@ref) API entry.
+- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-8)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero; see the [`Laplace`](@ref) API entry.
 - Outer BlackBoxOptim is supported with finite bounds (`lb`, `ub`); without bounds, an error is raised.
 
 Examples:
