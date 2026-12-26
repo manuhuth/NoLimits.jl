@@ -119,15 +119,15 @@ function _rebuild_dm(dm_ref::DataModel, df_sub::AbstractDataFrame)
     )
 end
 
-# Observation folds of sequential (HMM) outcomes keep the held-out rows with their
-# outcomes missing: deleting them would make the filter treat the remaining rows as
-# consecutive steps, unlike the scoring model. Dynamic covariates need the same: the
-# held-out rows are knots of the interpolated input the scoring model integrates.
+# Some observation folds keep the held-out rows with their outcomes missing, because deleting
+# a row changes more than the outcomes: a sequential (HMM or Markov) filter joins the remaining
+# rows, a dynamic covariate loses a knot, a differential equation can start or end at another
+# time, and a constant covariate can lose the only row that records it.
 function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     dm_ref = cv_spec.dm
     held = _cv_masked_rows(cv_spec, f, eval_rows)
     held === nothing && return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
-    df = get_df(dm_ref)[eval_rows, :]
+    df = get_df(dm_ref)[_cv_trained_rows(cv_spec, f, eval_rows), :]
     for col in get_obs_cols(dm_ref)
         allowmissing!(df, col)
         df[held, col] .= missing
@@ -135,14 +135,33 @@ function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     return _rebuild_dm(dm_ref, df)
 end
 
-# Rows of `eval_rows` whose outcomes `_cv_train_dm` masks; `nothing` on the rows-only route.
+# Which of the rows `_cv_train_dm` keeps have masked outcomes; `nothing` on the rows-only route.
 function _cv_masked_rows(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
-    dm_ref = cv_spec.dm
-    cv_spec.kind == :observation || return nothing
-    isempty(_saem_hmm_outcome_names(dm_ref)) && isempty(get_covariates(get_model(dm_ref)).dynamic) &&
-        return nothing
+    cv_spec.kind == :observation && _cv_needs_held_rows(cv_spec.dm) || return nothing
     train_set = Set(cv_spec.train_rows[f])
-    return BitVector(r ∉ train_set for r in eval_rows)
+    return BitVector(r ∉ train_set for r in _cv_trained_rows(cv_spec, f, eval_rows))
+end
+
+# An individual without a training row stays out, as on the rows-only route.
+function _cv_trained_rows(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
+    ids = _get_col(get_df(cv_spec.dm), get_primary_id(cv_spec.dm))
+    trained = Set(ids[r] for r in cv_spec.train_rows[f])
+    return filter(r -> ids[r] in trained, eval_rows)
+end
+
+function _cv_needs_held_rows(dm::DataModel)
+    model = get_model(dm)
+    cov = get_covariates(model)
+    (get_de(model) === nothing && isempty(cov.dynamic)) || return true
+    df = get_df(dm)
+    any(n -> any(c -> any(ismissing, _get_col(df, c)), _const_cov_columns(cov, n)), cov.constants) &&
+        return true
+    # by the type of the distribution, which also finds one built in a helper
+    cfg = dm.config
+    obs = _probe_first_observation_distributions(
+        model, df; primary_id = cfg.primary_id, time_col = cfg.time_col, evid_col = cfg.evid_col
+    )
+    return any(_is_hmm_dist, values(obs))
 end
 
 # A DataModel needs one individual with positive weight of each kind; fold rows that
@@ -196,7 +215,10 @@ Partition `dm` into `n_folds` train/test splits for cross-validation.
   entirely absent from training.
 - `kind=:observation` — observations from each individual are distributed
   across folds (floor/ceiling split); training includes all event rows for
-  individuals with any training observations.
+  individuals with any training observations. Where deleting a row would change more than
+  its outcomes (differential equation, dynamic covariate, hidden or observed-state Markov
+  outcome, constant covariate with missing cells), the training data keep the held-out rows
+  with missing outcomes.
 
 Returns a [`CVSpec`](@ref) storing row indices only (not full `DataModel`s).
 """
