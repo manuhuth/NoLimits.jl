@@ -695,7 +695,7 @@ function _filter_b_samples_by_prior(
             for (li, level_id) in enumerate(get_levels(get_re_map(info_re)))
                 v = _re_value_from_b(info_re, level_id, b)
                 v === nothing && continue
-                lp = logpdf(dists[li], v)
+                lp = _amh_logpdf(dists[li], v)
                 if !isfinite(lp)
                     ok = false
                     break

@@ -6350,7 +6350,11 @@ function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_
     try
         return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache, rf))
     catch err
-        _is_numeric_error(err) || rethrow(err)
+        if !_is_numeric_error(err)
+            err isa Union{BoundsError, KeyError} && !_nl_within_enzyme(nothing) &&
+                _rare(_class_outside)(dm, idx, θ, η_ind, cache)::Bool || rethrow(err)
+            return _lik_weight(dm.likelihood_weights, idx, _neg_inf_of(eltype(θ)))
+        end
         if !Threads.atomic_cas!(_WARNED_NUMERIC_ERROR, false, true)
             @warn "A numeric error ($(nameof(typeof(err)))) was raised while evaluating " *
                 "the likelihood; treating this point as -Inf. The error was: " *
@@ -6359,6 +6363,16 @@ function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_
                 "Warned once per fit."
         end
         return _lik_weight(dm.likelihood_weights, idx, _neg_inf_of(eltype(θ)))
+    end
+end
+# True when a `LatentClass` of the individual lies outside its classes 1:K, or outside the one class whose
+# component a quadrature integrates. Proposals and nodes can get there (prior mass below 1e-6), and a model
+# that uses the class as an index then stops.
+function _class_outside(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache)
+    dists = _own_re_dists(dm, idx, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
+    return any(Base.pairs(dists)) do (re, d)
+        classes = _is_latent_class(d) ? (1:ncomponents(d)) : _is_class_code(d) ? (mean(d),) : nothing
+        classes !== nothing && !all(z -> round(z) in classes, getproperty(η_ind, re))
     end
 end
 # -Inf as a `T` in Float32 fits, so return types stay concrete (#412); Float64 -Inf otherwise.

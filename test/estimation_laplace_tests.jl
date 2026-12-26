@@ -630,7 +630,7 @@ end
     df = fx_re_df()
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed)
-    exact(v) = sum(groupby(df, :ID)) do g
+    exact(v; data = df) = sum(groupby(data, :ID)) do g
         n = nrow(g)
         V = Symmetric(v[3]^2 * I + fill(v[4]^2, n, n))
         log((1 - v[1]) * pdf(MvNormal(zeros(n), V), g.y) + v[1] * pdf(MvNormal(fill(v[2], n), V), g.y))
@@ -677,6 +677,35 @@ end
     @test_throws "unseen_re_mode = :montecarlo" fit_cv(cross_validate(dm2, 2; kind = :id), NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)))
     cv = fit_cv(cross_validate(dm2, 2; kind = :id), NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)); unseen_re_mode = :montecarlo)
     @test all(isfinite, get_obs_scores(cv).loglikelihood)
+
+    # The class as an index: proposals of the samplers and quadrature nodes outside 1:K count as zero
+    # likelihood instead of stopping with a BoundsError.
+    model_i = @Model model begin
+        @formulas begin
+            y ~ Normal([0.0, d][round(Int, cl)] + η, σ)
+        end
+    end
+    dm_i = DataModel(model_i, df2; primary_id = :ID, time_col = :t)
+    _, infos_i, cc_i = NoLimits._build_re_batch_infos(dm_i, NamedTuple())
+    cache_i = build_ll_cache(dm_i)
+    S1 = Symmetric(θ1.σ^2 * I + fill(θ1.ω^2, 3, 3))
+    y2 = ys(only(NoLimits.get_inds(infos_i[2])))
+    w = [1 - θ1.p, θ1.p] .* [pdf(MvNormal(fill(m, 3), S1), y2) for m in (0.0, θ1.d)]
+    for sampler in (SaemixMH(), AdaptiveNoLimitsMH())
+        s, _, _ = NoLimits._mcem_sample_batch(
+            dm_i, infos_i[2], θ1, cc_i, cache_i, sampler, (n_samples = 10_000,), Random.Xoshiro(1), [:cl, :η], true, nothing
+        )
+        @test all(in(1:2), round.(Int, s[1, :]))
+        # only kernel 1 of SaemixMH moves both effects at once and changes the class
+        sampler isa SaemixMH && @test mean(>(1.5), s[1, :]) ≈ w[2] / sum(w) atol = 0.05
+    end
+    lli(cl) = NoLimits._loglikelihood_individual(dm_i, 1, θ1, ComponentArray(; cl, η = 0.1), cache_i)
+    @test lli(0.4) == lli(2.6) == -Inf
+    @test isfinite(lli(2.4))
+    # an index error with the class inside 1:K is an error of the model
+    @test !NoLimits._class_outside(dm_i, 1, θ1, ComponentArray(; cl = 2.4, η = 0.1), cache_i)
+    # the outer nodes of 12 points lie more than 5 standard deviations (half a class) from the class
+    @test NoLimits.ghq_marginal(dm_i, θ1; level = 12) ≈ exact(collect(θ1); data = df2) rtol = 1.0e-4
 
     _, infos, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
     cache = build_ll_cache(dm)
