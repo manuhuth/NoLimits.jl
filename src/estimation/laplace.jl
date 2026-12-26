@@ -2116,9 +2116,12 @@ function _newton_finish(
         gn * max(1.0, maximum(abs, sol.u)) > 1.0e-2 ||
             gn * _laplace_prior_spread(dm, batch_info, θ_val, cache, tctx) > 1.0e-2
     ) || return sol
+    # the caller stores the returned Hessian as one of `optimizer.curvature`
+    curvature = optimizer isa NewtonInner ? optimizer.curvature : ExactHessianCurvature()
     return Base.invokelatest(
         _laplace_solve_batch!, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, sol.u;
-        optimizer = NewtonInner(x_abstol = 1.0e-8), tctx = tctx, structure = structure, pool = pool
+        optimizer = NewtonInner(; x_abstol = 1.0e-8, curvature = curvature), tctx = tctx,
+        structure = structure, pool = pool
     )
 end
 
@@ -4882,7 +4885,12 @@ function _laplace_prior_spread(dm::DataModel, batch_info::REBatchInfo, θ, cache
     margs === nothing && return 0.0
     return maximum(margs; init = 0.0) do m
         applicable(Distributions.quantile, m, 0.5) || return 0.0
-        s = Float64(Distributions.quantile(m, 0.84) - Distributions.quantile(m, 0.16)) / 2
+        s = try
+            Float64(Distributions.quantile(m, 0.84) - Distributions.quantile(m, 0.16)) / 2
+        catch err   # the quantile search of a mixture with a tiny weight
+            _is_numeric_error(err) || rethrow()
+            0.0
+        end
         return isfinite(s) ? s : 0.0   # a truncated tail: Inf - Inf
     end
 end
