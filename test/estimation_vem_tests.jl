@@ -1814,6 +1814,39 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
     end
 end
 
+@testset "VEM: no refinement at the kink of a Laplace random effect" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            b = RealNumber(1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.4, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            s = RandomEffect(Distributions.Laplace(b, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + s * t, σ)
+        end
+    end
+    n, rng = 15, Xoshiro(101)
+    df = DataFrame(ID = repeat(1:n; inner = 4), t = repeat([0.5, 1.0, 1.5, 2.0], n))
+    df.y = 0.5 .+ repeat(rand(rng, Distributions.Laplace(1.0, 0.4), n); inner = 4) .* df.t .+ randn(rng, 4n)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"has a kink") match_mode = :any fit_model(dm, NoLimits.VEM(); rng = Xoshiro(1), serialization = _SER)
+    θ = get_params(res; scale = :untransformed)
+    # reference: trapezoidal rule with a node at the kink
+    h = 0.005
+    nll = -sum(groupby(df, :ID)) do g
+        log(h * sum(pdf(Distributions.Laplace(θ.b, θ.ω), s) * prod(pdf.(Normal.(θ.a .+ s .* g.t, θ.σ), g.y)) for s in θ.b .+ (-1500:1500) .* h))
+    end
+    @test get_objective(res) ≈ nll atol = 0.05      # the refinement ended at ω = 0.0008, 87 below it
+    @test θ.ω ≈ 0.4978 rtol = 0.05                  # maximum of the closed-form likelihood
+end
+
 @testset "VEM: a failed check of the quadrature rule is not a converged fit" begin
     model = @Model begin
         @fixedEffects begin

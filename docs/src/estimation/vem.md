@@ -27,7 +27,8 @@ effects (e.g. neural networks) and many random effects.
 - Any continuous random-effect distribution is supported with the default `adtype`
   (the same set as [GHQuadrature](ghquadrature.md)); discrete random effects are rejected.
   A non-ForwardDiff `adtype` (reverse mode) requires Gaussian (`Normal`/`MvNormal`)
-  random effects.
+  random effects. A `Distributions.Laplace` random effect, whose density has a kink, is fitted
+  without the refinement and with a warning; `GHQuadrature` is more accurate for it.
 
 ## Basic Usage
 
@@ -173,7 +174,10 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   deviation of a Normal or LogNormal random effect lowers that objective, the refinement
   restarts from there, since the gradient in log scale vanishes near zero variance and a fit
   from a tiny start could stop at a collapsed variance (scalar standard deviations only).
-  Without a refinement, and with `n_is > 0`, VEM warns in that case.
+  Without a refinement, and with `n_is > 0`, VEM warns in that case. A model with a kink in the
+  density of a random effect (`Distributions.Laplace`, also truncated or in a mixture) is never
+  refined: the rule does not hold there and exceeds the marginal likelihood without limit as the
+  scale goes to 0.
 - `refine_tol = 5e-4`: the L-BFGS stage of the refinement hands over to its Newton finish
   as soon as one iteration lowers the objective (the negative marginal log-likelihood) by
   less than `refine_tol`, which is 1e-3 in -2 log-likelihood. This is a normal stop, not
