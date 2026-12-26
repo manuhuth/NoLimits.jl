@@ -425,9 +425,9 @@ function _saemixmh_init_domega2(
         const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
         dists = dists_builder(θ_re, const_cov, model_funs, helpers)
         dist = getproperty(dists, re)
-        d = _saemixmh_walk_dim(lv)
+        d = lv.dim
         scales = Vector{Float64}(undef, d)
-        if lv.dim == 1
+        if d == 1
             scales[1] = rw_init * _saemixmh_zspace_std(dist, lv.re_type)
         else
             # Use the covariance of the *inner* normal for MvLogNormal/MvLogitNormal
@@ -435,9 +435,11 @@ function _saemixmh_init_domega2(
             V_dist = if lv.re_type == :MvLogNormal || lv.re_type == :MvLogitNormal
                 cov(dist.normal)
             elseif lv.re_type == :Dirichlet
-                _amh_init_cov(dist, lv.dim, d / 2.38^2, 0.0)   # of its log-ratios
+                # Gamma(α_j) variables divided by their sum: Var[log G_j] = trigamma(α_j)
+                Diagonal(SpecialFunctions.trigamma.(dist.alpha))
             elseif _re_marginals(dist) !== nothing
-                Diagonal([var(m) for m in _re_marginals(dist)])   # a copula has no `cov`
+                # a copula has no `cov`, and some margins (`LogitNormal`) have no `var`
+                Diagonal([_saemixmh_zspace_std(m, lv.re_type)^2 for m in _re_marginals(dist)])
             else
                 cov(dist)
             end
@@ -743,22 +745,21 @@ function _saemixmh_adapt!(
     return
 end
 
-# A simplex walks in its additive log-ratios, one fewer than its entries: none of these can move alone.
-_saemixmh_alr(lv::_SaemixMHLevel) = lv.dim > 1 && lv.re_type in _SIMPLEX_RE_TYPES
-_saemixmh_walk_dim(lv::_SaemixMHLevel) = lv.dim - _saemixmh_alr(lv)
-
 # Random-walk step of the coordinates `coords` of level `lv` in the bijected space, with the scales in
 # column `col` of `domega2`. Writes the proposal to `b_prop` and returns its log-Jacobian correction.
+# A simplex walks in its additive log-ratios, as none of its entries can move alone. The step of the last
+# entry, their reference, shifts all of them: a rare last entry hardly moves by steps of single ratios.
 function _saemixmh_walk!(
         b_prop::Vector{Float64}, b::Vector{Float64}, lv::_SaemixMHLevel, coords,
         domega2::Matrix{Float64}, col::Int, rng::AbstractRNG
     )
     r = lv.range
-    if _saemixmh_alr(lv)
+    if lv.re_type in _SIMPLEX_RE_TYPES
         z_curr = _amh_bij_forward(Val(:MvLogitNormal), view(b, r))
         z_prop = copy(z_curr)
         for d in coords
-            z_prop[d] += domega2[d, col] * randn(rng)
+            δ = domega2[d, col] * randn(rng)
+            d == lv.dim ? (z_prop .-= δ) : (z_prop[d] += δ)
         end
         b_prop[r] = _amh_bij_inverse(Val(:MvLogitNormal), z_prop)
         return _amh_bij_log_jac(Val(:MvLogitNormal), z_prop, z_curr)
@@ -802,9 +803,8 @@ function _saemixmh_kern2!(
     indiv_ll = state.indiv_ll
 
     for (k, lv) in enumerate(state.levels)
-        n_walk = _saemixmh_walk_dim(lv)
-        nbc2 = zeros(Int, n_walk)
-        nt2 = zeros(Int, n_walk)
+        nbc2 = zeros(Int, lv.dim)
+        nt2 = zeros(Int, lv.dim)
         domega2_k = state.domega2[k]
         # Hoist the prior distribution out of the step loop (constant in b across steps).
         re = re_names[lv.ri]
@@ -817,7 +817,7 @@ function _saemixmh_kern2!(
             r = lv.range
 
             # Per-dimension coordinate-wise proposal (in bijected z-space)
-            for d in 1:n_walk
+            for d in 1:(lv.dim)
                 copyto!(b_prop, b)
                 log_jac_d = _saemixmh_walk!(b_prop, b, lv, d, domega2_k, 1, rng)
 
@@ -869,7 +869,7 @@ function _saemixmh_kern2!(
                 end
             end
         end
-        for d in 1:n_walk
+        for d in 1:(lv.dim)
             nt2[d] == 0 && continue
             accept_rate = nbc2[d] / nt2[d]
             _saemixmh_adapt!(state, k, d, 1, accept_rate, proba_mcmc, stepsize_rw)
@@ -910,7 +910,7 @@ function _saemixmh_kern3!(
 
     for (k, lv) in enumerate(state.levels)
         state.in_block[k] && continue   # moved by _saemixmh_kern3_block!
-        d = _saemixmh_walk_dim(lv)
+        d = lv.dim
         nrs2 = _saemixmh_nrs2(d, outer_iter)
         nbc2 = zeros(Int, d)
         nt2 = zeros(Int, d)

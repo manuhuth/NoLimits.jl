@@ -288,6 +288,19 @@ end
         @test mean(s[1, :]) ≈ m1 / W atol = 0.03
         @test all(≈(1), sum(s; dims = 1))
     end
+
+    # A rare last entry, the reference of the log-ratios, while the data fix the others (η[1] = η[2]):
+    # η[3] ~ Beta(0.3, 4 + 3 - 1). Steps of single log-ratios left it where it started.
+    dm_rare = DataModel(model_dir, DataFrame(ID = 1, t = 0.0:2.0, y = 0.0); primary_id = :ID, time_col = :t)
+    _, infos_rare, cc_rare = NoLimits.build_re_batch_infos(dm_rare, NamedTuple())
+    θ_rare = copy(θ_dir)
+    θ_rare.α = [4.0, 3.0, 0.3]
+    θ_rare.σ = 1.0e-3
+    s, _, _ = NoLimits._mcem_sample_batch(
+        dm_rare, infos_rare[1], θ_rare, cc_rare, NoLimits.build_ll_cache(dm_rare),
+        SaemixMH(; n_kern1 = 0, n_kern3 = 0), (n_samples = 10_000,), MersenneTwister(3), [:η], true, nothing
+    )
+    @test mean(<(median(Beta(0.3, 6.0))), s[3, :]) ≈ 0.5 atol = 0.1
 end
 
 # `InverseGamma` raises an error outside its support, and the model takes the square root of the effect.
