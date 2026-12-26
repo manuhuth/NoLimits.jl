@@ -7685,7 +7685,7 @@ function _ll_rows_hmm_adjoint(
     st = _row_state(T, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     obs1, _ = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start)
     col = _single_dt_hmm_col(obs1, obs_series)
-    col === nothing && return nothing
+    col === nothing && return T(NaN)
     return _ll_rows_hmm_adjoint_col(
         obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
         getproperty(obs1, typeof(col).parameters[1]), T, behind
@@ -7697,11 +7697,11 @@ function _ll_rows_hmm_adjoint_col(
         vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, behind::Bool
     ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
-    d1.Δt isa ForwardDiff.Dual && return nothing
+    d1.Δt isa ForwardDiff.Dual && return T(NaN)
     Q = d1.transition_matrix
     # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is
     # cheaper; it calls back with `behind` where it can differ from the Float64 filter.
-    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
+    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return T(NaN)
     K = d1.n_states
     n = length(vrows) - i_start + 1
     Δts = Vector{Float64}(undef, n)
@@ -7721,9 +7721,9 @@ function _ll_rows_hmm_adjoint_col(
             d isa _AdjCTHMM && d.transition_matrix === Q &&
                 d.Δt isa Real && !(d.Δt isa ForwardDiff.Dual) &&
                 d.propagation_mode === d1.propagation_mode && d.emission_dists isa typeof(ems1)
-        ) || return nothing
+        ) || return T(NaN)
         Δts[t] = Float64(d.Δt)
-        (isfinite(Δts[t]) && Δts[t] >= 0) || return nothing
+        (isfinite(Δts[t]) && Δts[t] >= 0) || return T(NaN)
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
     end
@@ -7782,7 +7782,7 @@ function _ll_rows_hmm_adjoint_col(
         (
             d isa _AdjDTHMM && d.transition_matrix isa M &&
                 d.emission_dists isa typeof(ems1)
-        ) || return nothing
+        ) || return T(NaN)
         Ps[t] = d.transition_matrix
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
@@ -7859,10 +7859,11 @@ function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
-    # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
+    # Float64 too: one forward loop over collected rows instead of per-row HMM objects. NaN means
+    # that it does not apply: with `nothing`, Enzyme returned a gradient of zero.
     if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
-        r === nothing || return r
+        isnan(r) || return r
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
@@ -7874,7 +7875,7 @@ function _ll_rows_hmm(
     end
     if T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[] && any(>(_hmm_lost_max(T)), last(fs))
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
-        r === nothing || return r
+        isnan(r) || return r
     end
     return ll
 end
