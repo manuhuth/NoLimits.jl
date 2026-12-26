@@ -129,6 +129,8 @@ function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     held === nothing && return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
     df = get_df(dm_ref)[_cv_trained_rows(cv_spec, f, eval_rows), :]
     for col in get_obs_cols(dm_ref)
+        _is_covariate_column(get_model(dm_ref), col) &&
+            error("fit_cv: the training data of this model must keep the held-out rows with missing outcomes, but the outcome column $(col) is also read as a covariate. Give the covariate a copy of the column under another name, or use kind = :id.")
         allowmissing!(df, col)
         df[held, col] .= missing
     end
@@ -150,18 +152,41 @@ function _cv_trained_rows(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
 end
 
 function _cv_needs_held_rows(dm::DataModel)
-    model = get_model(dm)
+    model, df = get_model(dm), get_df(dm)
     cov = get_covariates(model)
-    (get_de(model) === nothing && isempty(cov.dynamic)) || return true
-    df = get_df(dm)
-    any(n -> any(c -> any(ismissing, _get_col(df, c)), _const_cov_columns(cov, n)), cov.constants) &&
-        return true
-    # by the type of the distribution, which also finds one built in a helper
-    cfg = dm.config
-    obs = _probe_first_observation_distributions(
-        model, df; primary_id = cfg.primary_id, time_col = cfg.time_col, evid_col = cfg.evid_col
-    )
-    return any(_is_hmm_dist, values(obs))
+    markov = _cv_has_markov_outcome(dm)
+    (markov === true || !isempty(cov.dynamic)) && return true
+    if any(c -> _is_covariate_column(model, c), get_obs_cols(dm))
+        # The covariate would be missing with the masked outcome, so these rows are deleted. Only an
+        # observation at which the integration starts cannot be: it is before `t0` and all event rows.
+        get_de(model) === nothing && return false
+        t, rg = _get_col(df, get_time_col(dm)), get_row_groups(dm)
+        return any(zip(get_rows(rg), get_obs_rows(rg))) do (rows, obs)
+            minimum(t[obs]; init = Inf) < minimum(t[setdiff(rows, obs)]; init = something(get_t0(dm), Inf))
+        end
+    end
+    return markov === missing || get_de(model) !== nothing ||
+        any(n -> any(c -> any(ismissing, _get_col(df, c)), _const_cov_columns(cov, n)), cov.constants)
+end
+
+# Has the model a hidden Markov or observed-state Markov outcome? By name, and by the type of the
+# distribution, which also finds one built in a helper. `missing` where the formulas cannot be evaluated:
+# they need the ODE solution, or reject the declared start values.
+function _cv_has_markov_outcome(dm::DataModel)
+    model, cfg = get_model(dm), dm.config
+    any(
+        n -> _saem_is_hmm_call_name(n) || _is_observed_markov_call_name(n),
+        get_formulas_ir(get_formulas(model)).call_heads
+    ) && return true
+    return try
+        obs = _probe_first_observation_distributions(
+            model, get_df(dm); primary_id = cfg.primary_id, time_col = cfg.time_col, evid_col = cfg.evid_col
+        )
+        any(_is_hmm_dist, values(obs))
+    catch err
+        err isa InterruptException && rethrow()
+        missing
+    end
 end
 
 # A DataModel needs one individual with positive weight of each kind; fold rows that
@@ -218,7 +243,8 @@ Partition `dm` into `n_folds` train/test splits for cross-validation.
   individuals with any training observations. Where deleting a row would change more than
   its outcomes (differential equation, dynamic covariate, hidden or observed-state Markov
   outcome, constant covariate with missing cells), the training data keep the held-out rows
-  with missing outcomes.
+  with missing outcomes. An outcome column that is also read as a covariate cannot be masked:
+  `fit_cv` deletes its rows, or stops with an error where that would change the model.
 
 Returns a [`CVSpec`](@ref) storing row indices only (not full `DataModel`s).
 """

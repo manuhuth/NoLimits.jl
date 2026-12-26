@@ -387,31 +387,33 @@ end
 end
 
 @testset "fit_cv observation-wise: rows that cannot be deleted from the training data" begin
-    # An observed-state chain built in a helper: the gaps must stay gaps.
-    model = @Model begin
+    # An observed-state chain built in a helper: the gaps must stay gaps, also where the formulas
+    # reject the declared start value and the type of the outcome is unknown.
+    chain_model(p0) = @Model begin
         @helpers begin
             chain(P) = DiscreteTimeObservedStatesMarkovModel(P, Categorical([0.6, 0.4]))
         end
         @fixedEffects begin
-            dummy = RealNumber(0.0)
+            p = RealNumber(p0)
         end
         @covariates begin
             t = Covariate()
         end
         @formulas begin
-            y ~ chain([0.7 0.3; 0.2 0.8])
+            y ~ chain([p 1 - p; 0.2 0.8])
         end
     end
     y = [1, 1, 2, 2, 1, 2]
     df = DataFrame(ID = fill(1, 6), t = 0.0:5.0, y = y)
-    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    kept = [1, 3, 6]
-    cv = CVSpec(dm, [kept], [[2, 4, 5]], :observation, 1)
-    dm_train = NoLimits._cv_train_dm(cv, 1, collect(1:6))
     P = [0.7 0.3; 0.2 0.8]
     expected = log(([0.6, 0.4]' * P)[y[1]]) + log((P^2)[y[1], y[3]]) + log((P^3)[y[3], y[6]])
-    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
-    @test NoLimits.loglikelihood(dm_train, θ, ComponentArray()) ≈ expected
+    for (p0, markov) in ((0.7, true), (2.0, missing))
+        dm = DataModel(chain_model(p0), df; primary_id = :ID, time_col = :t)
+        @test NoLimits._cv_has_markov_outcome(dm) === markov
+        cv = CVSpec(dm, [[1, 3, 6]], [[2, 4, 5]], :observation, 1)
+        dm_train = NoLimits._cv_train_dm(cv, 1, collect(1:6))
+        @test NoLimits.loglikelihood(dm_train, ComponentArray(p = 0.7), ComponentArray()) ≈ expected
+    end
 
     # A differential equation starts at the first row before t0, so that row stays; an
     # individual without a training row stays out.
@@ -421,6 +423,36 @@ end
     d = NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, collect(1:4)))
     @test d.t == [-1.0, 0.0, 1.0]
     @test ismissing.(d.y) == [true, false, false]
+
+    # An outcome that is also read as a covariate cannot be masked: its rows are deleted, but not
+    # one at which the integration starts.
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.3)
+        end
+        @covariates begin
+            t = Covariate()
+            m = CovariateVector([:marker])
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * x
+        end
+        @initialDE begin
+            x = 1.0
+        end
+        @formulas begin
+            marker ~ Normal(x(t), 0.2)
+            effect ~ Normal(m.marker, 0.3)
+        end
+    end
+    function markers_in_training(t)
+        df = DataFrame(ID = 1, t = t, marker = [1.0, 0.7, 0.5], effect = [0.9, 0.8, 0.4])
+        dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+        cv = CVSpec(dm, [[2, 3]], [[1]], :observation, 1)
+        return NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, [1, 2, 3])).marker
+    end
+    @test markers_in_training([0.0, 1.0, 2.0]) == [0.7, 0.5]
+    @test_throws "a copy of the column" markers_in_training([-1.0, 1.0, 2.0])
 
     # A constant covariate recorded on one row only.
     model = @Model begin
