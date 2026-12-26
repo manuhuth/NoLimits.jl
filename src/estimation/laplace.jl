@@ -4016,10 +4016,9 @@ Hessian that is not positive definite.
   `θ_transformed = θ0 + s .* z`, where `s` is 1 for every coordinate that already lives in
   log/logit space (`:log`, `:logit`, `:cholesky`, `:expm`, `:lie`, the diagonal-log,
   stick-breaking and log-rate coordinates, and any `:identity` parameter the model itself
-  exponentiates, directly or as the mean of a random effect, as `tcl` in `cl = exp(η)` with
-  `η ~ Normal(tcl, ω)`) and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity`
-  coordinate, so every coordinate gets a first step of at least 1. Without it the derivative-free
-  optimizers size each coordinate's first step by that coordinate's own value, which
+  exponentiates, as `tcl` in `cl = exp(tcl + η)`) and `max(abs(θ0), 1)` for any other `:identity`
+  coordinate, also for `tcl` in `cl = exp(η)` with `η ~ Normal(tcl, ω)`, so every coordinate gets
+  a first step of at least 1. Without it the derivative-free optimizers size each coordinate's first step by that coordinate's own value, which
   freezes a coordinate that starts near zero (a `:log` parameter at 1, a Cholesky
   diagonal at 1 with a small off-diagonal). Set `false` to restore the raw behaviour.
   Note that with preconditioning on, the optimizer object behind [`get_raw`](@ref) works
@@ -5379,9 +5378,10 @@ end
     end
 
     # The optimizer works on the preconditioned offset z; everything downstream of these two
-    # maps stays on the transformed θ scale.
+    # maps stays on the transformed θ scale. `false`: the means of exponentiated random effects
+    # keep a step of their own size. With step 1, Laplace and FOCEI lost good fits from near starts.
     θ0_pc, s_pc, _θt_from_z, _z_from_θt = _precondition_maps(
-        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method)
+        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method), false
     )
 
     function obj_only(z, p)
