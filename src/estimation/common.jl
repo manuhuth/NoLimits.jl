@@ -7642,8 +7642,9 @@ end
 # discrete- or continuous-time HMM: collect each row's transition matrix and emission
 # logpdf values, run the filter and its hand-written reverse pass on the values
 # (`_hmm_dt_adjoint_values` / `_hmm_ct_adjoint_values`, cached across chunks), then
-# contract the adjoints with the input partials. Returns `nothing` when the rows do not
-# fit that shape, and the caller falls back to the generic Dual filter.
+# contract the adjoints with the input partials. Returns NaN when the rows do not fit that
+# shape, and the caller falls back to the generic Dual filter. Not `nothing`: Enzyme's reverse
+# mode stopped at a function that returns `Union{Nothing, T}`, or gave a gradient of 0.
 # ponytail: one HMM column only; several HMM columns take the generic path.
 const _HMM_DT_ADJOINT = Ref(true)
 

@@ -371,6 +371,23 @@ end
             @test isapprox(g, g_fd; rtol = 1.0e-6, atol = atol)
         end
     end
+    # beside another outcome, where reverse mode stopped with an internal error
+    beside = @Model model begin
+        @formulas begin
+            z ~ Normal(logK, 1.0)
+        end
+    end
+    df.z = df.y
+    dm = DataModel(beside, df; primary_id = :ID, time_col = :t)
+    f = let dm = dm, cache = NoLimits.build_ll_cache(dm), ax = ax
+        xv -> NoLimits.loglikelihood(
+            dm, ComponentArray(xv, ax), ComponentArray();
+            cache = cache, serialization = NoLimits.EnsembleSerial()
+        )
+    end
+    x0 = [log(2.0), log(0.3)]
+    g = collect(Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), Const(f), copy(x0))[1])
+    @test isapprox(g, ForwardDiff.gradient(f, x0); rtol = 1.0e-6)
 end
 
 @testset "Enzyme smoke: MV HMM loglik, complete and with a missing component (fwd + rev) (#527, #539)" begin
