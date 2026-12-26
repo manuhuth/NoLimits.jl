@@ -386,6 +386,62 @@ end
     @test count(ismissing, y_train) == length(setdiff(cv.test_rows[1], cv.train_rows[1]))
 end
 
+@testset "fit_cv observation-wise: rows that cannot be deleted from the training data" begin
+    # An observed-state chain built in a helper: the gaps must stay gaps.
+    model = @Model begin
+        @helpers begin
+            chain(P) = DiscreteTimeObservedStatesMarkovModel(P, Categorical([0.6, 0.4]))
+        end
+        @fixedEffects begin
+            dummy = RealNumber(0.0)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ chain([0.7 0.3; 0.2 0.8])
+        end
+    end
+    y = [1, 1, 2, 2, 1, 2]
+    df = DataFrame(ID = fill(1, 6), t = 0.0:5.0, y = y)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    kept = [1, 3, 6]
+    cv = CVSpec(dm, [kept], [[2, 4, 5]], :observation, 1)
+    dm_train = NoLimits._cv_train_dm(cv, 1, collect(1:6))
+    P = [0.7 0.3; 0.2 0.8]
+    expected = log(([0.6, 0.4]' * P)[y[1]]) + log((P^2)[y[1], y[3]]) + log((P^3)[y[3], y[6]])
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    @test NoLimits.loglikelihood(dm_train, θ, ComponentArray()) ≈ expected
+
+    # A differential equation starts at the first row before t0, so that row stays; an
+    # individual without a training row stays out.
+    df_ode = DataFrame(ID = [1, 1, 1, 2], t = [-1.0, 0.0, 1.0, 0.0], y = [0.9, 0.8, 0.7, 1.0])
+    dm = DataModel(fx_ode_model(), df_ode; primary_id = :ID, time_col = :t, t0 = 0.0)
+    cv = CVSpec(dm, [[2, 3]], [[1, 4]], :observation, 1)
+    d = NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, collect(1:4)))
+    @test d.t == [-1.0, 0.0, 1.0]
+    @test ismissing.(d.y) == [true, false, false]
+
+    # A constant covariate recorded on one row only.
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate()
+        end
+        @formulas begin
+            y ~ Normal(a + w, 1.0)
+        end
+    end
+    df = DataFrame(ID = [1, 1, 1], t = 0.0:2.0, w = [2.0, missing, missing], y = [3.0, 3.1, 2.9])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    cv = CVSpec(dm, [[2, 3]], [[1]], :observation, 1)
+    res = fit_cv(cv, NoLimits.MLE(; optim_kwargs = (; iterations = 5)))
+    @test res.obs_scores.loglikelihood ≈ [logpdf(Normal(3.0, 1.0), 3.0)] atol = 1.0e-6
+end
+
 @testset "constants_re method gate covers all RE-aware optimizers" begin
     @test NoLimits._cv_method_accepts_constants_re(NoLimits.Laplace())
     @test NoLimits._cv_method_accepts_constants_re(NoLimits.FOCEI())

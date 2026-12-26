@@ -743,6 +743,23 @@ end
     @test df.z === col
     NoLimits._narrow_sim_cols!(df, types)
     @test eltype(df.z) == Vector{Float64}
+    # vector and label draws over number placeholders, float and integer
+    df = DataFrame(v = [0.0, 0.0], k = [0, 0])
+    types = NoLimits._widen_sim_cols!(df, [:v, :k])
+    cols = (df.v, df.k)
+    foreach(i -> NoLimits._set_sim_cell!(df, i, :v, [1.0, i]), 1:2)
+    foreach(i -> NoLimits._set_sim_cell!(df, i, :k, :a), 1:2)
+    @test df.v === cols[1] && df.k === cols[2]
+    NoLimits._narrow_sim_cols!(df, types)
+    @test eltype(df.v) == Vector{Float64} && df.k == [:a, :a]
+end
+
+@testset "simulate_data keeps a data column that has the name of a random effect" begin
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], η = ones(4), y = zeros(4))
+    dm = DataModel(sim_exp_re_model, df; primary_id = :ID, time_col = :t, weights = :η)
+    sim = @test_logs (:warn, r"does not attach") simulate_data(dm; rng = MersenneTwister(1))
+    @test sim.η == df.η
+    @test all(!=(0.0), sim.y)
 end
 
 @testset "simulate_data returns NaN where the ODE solve fails" begin

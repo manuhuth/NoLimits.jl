@@ -825,6 +825,8 @@ end
 @light function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
     isempty(config.obs_cols) && return nothing
     _has_observed_markov_outcomes(model) || return nothing
+    # the probe has no ODE solution; the likelihood reports a wrong encoding
+    model.de.de === nothing || return nothing
     obs_probe = _probe_first_observation_distributions(
         model,
         df;
