@@ -1087,14 +1087,17 @@ function _bv_problem(
     lik = sort([b for (n, b) in blocks if n in lik_syms && !isempty(b)]; by = length)
     o = reduce(vcat, lik; init = Int[])
     np = nk == 0 ? 0 : sum(length(b) for (b, l) in zip(lik, cumsum(length.(lik))) if l <= _BV_SLOPE_MAX; init = 0)
-    # batches whose random-effect priors agree at two points share the prior
+    # Batches whose random-effect distributions get the same covariates share the prior. Priors that agree at some z are
+    # not enough: with the mean a + b * max(0, x - c) they agree for all x below c, until c moves.
     cls, reps = collect(1:nk), Int[]
     if gauss
-        z1 = z0 .+ 0.01 .* (1 .+ (1:p) ./ p)
-        b1 = [_vem_measure(info, θu_of(z1), const_cache, dm, caches[1]) for info in infos]
+        used = get_re_covariate_usage(dm)
+        re_names = get_laplace_cache(get_re_group_info(dm)).re_names
         seen = Dict{Any, Int}()
-        for k in 1:nk
-            key = b1[k] isa GaussianRE ? (bases[k].μ, Matrix(bases[k].L), b1[k].μ, Matrix(b1[k].L)) : k
+        for (k, info) in enumerate(infos)
+            key = map(re_names, get_re_info(info)) do re, ri
+                [getproperty(get_const_cov(get_individuals(dm)[i]), s) for i in get_reps(ri), s in getfield(used, re)]
+            end
             cls[k] = get!(() -> (push!(reps, k); length(reps)), seen, key)
         end
     else

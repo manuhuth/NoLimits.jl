@@ -666,6 +666,7 @@ function _dev_laplace_kink_warn(fname, dm::DataModel, infos, θ::ComponentArray,
     # batches of the population form are in the chart layout already, and so are their modes
     bs = [charts[bi] === infos[bi] ? bstars[bi] : _chart_from_natural(charts[bi], bstars[bi]) for bi in eachindex(charts)]
     _warn_re_kink(string(fname), _re_kink_count(dm, charts, θ, bs, cc, c; ghq = false)[2]; ghq = false)
+    _warn_mix_unsplit(string(fname), dm, charts, θ, bs, cc, c; ghq = false)
     return nothing
 end
 
@@ -1040,6 +1041,7 @@ function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_che
         bs[bi] = _ghq_bstar_batch(dm, infos[bi], θf, cc, c; inner = inner)
     end
     _warn_re_kink("ghq_marginal", _re_kink_count(dm, infos, θf, bs, cc, c; ghq = true)[2]; ghq = true)
+    _warn_mix_unsplit("ghq_marginal", dm, infos, θf, bs, cc, c; ghq = true)
     return bs
 end
 

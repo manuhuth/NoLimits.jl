@@ -1406,7 +1406,7 @@ end
     model = @Model begin
         @fixedEffects begin
             m1 = RealNumber(0.0)
-            m2 = RealNumber(3.0)
+            m2 = RealNumber(3.0, upper = 10.0)
             ω = RealNumber(0.5, scale = :log)
             p = RealNumber(0.4, scale = :logit)
             σ = RealNumber(0.3, scale = :log)
@@ -1438,6 +1438,59 @@ end
     r = vec(sum(T; dims = 1))
     μ = (T' * x) ./ r
     @test [u.m1, u.m2, u.p, u.ω] ≈ [μ; r[2] / 6; sqrt(sum(T .* (x .- μ') .^ 2) / 6)] rtol = 1.0e-6
+
+    # The same groups 8 higher: m2 stops at its bound of 10, and ω is taken about the means that are kept.
+    xb, θb = x .+ 8, ComponentArray(; m1 = 8.0, m2 = 9.5, ω = 0.5, p = 0.4, σ = 0.3)
+    mix.seen[] = false
+    ub = NoLimits._saem_mixture_update!(
+        mix, dm, infos, [[[xi]] for xi in xb], 1, θb, 1.0, NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    )
+    T = [w * exp(-abs2((xi - μ) / θb.ω) / 2) for xi in xb, (w, μ) in ((1 - θb.p, θb.m1), (θb.p, θb.m2))]
+    T ./= sum(T; dims = 2)
+    r = vec(sum(T; dims = 1))
+    μ = (T' * xb) ./ r
+    @test μ[2] > 10
+    μ[2] = 10
+    @test [ub.m1, ub.m2, ub.p, ub.ω] ≈ [μ; r[2] / 6; sqrt(sum(T .* (xb .- μ') .^ 2) / 6)] rtol = 1.0e-6
+
+    # A free distance d of the means with 0 <= d <= 1; with r = 1 the components share their SD.
+    model3 = @Model begin
+        @fixedEffects begin
+            m1 = RealNumber(0.0)
+            d = RealNumber(1.0, lower = 0.0, upper = 1.0)
+            ω = RealNumber(0.5, scale = :log, lower = 0.4)
+            r = RealNumber(1.0, scale = :log)
+            p = RealNumber(0.5, scale = :logit)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(m1, ω), Normal(m1 + d, ω * r)], [1 - p, p]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    dm3 = DataModel(model3, DataFrame(ID = 1:6, t = zeros(6), y = x); primary_id = :ID, time_col = :t)
+    fe3 = NoLimits.get_fixed(model3)
+    function mstep3(names, θ, share, means, v)     # Q before and after, and the update
+        stat = [share; share .* means; share .* (v .+ means .^ 2)]
+        Q(θ) = NoLimits._saem_mixture_Q(NoLimits._saem_mixture_dists(dm3, θ).η, stat)
+        u = NoLimits._saem_mixture_mstep(
+            only(NoLimits._saem_mixture_init(dm3, θ, names)), stat, dm3, θ, NoLimits.get_transform(fe3), NoLimits.get_inverse_transform(fe3)
+        )
+        return Q(θ), Q(ComponentArray(; NamedTuple(θ)..., u...)), u
+    end
+    # From the best solution within the bounds the way through the means 0 and 5 ends at a worse one: no update then.
+    best = ComponentArray(; m1 = 4.0, d = 1.0, ω = 4.0, r = 0.05, p = 0.7, σ = 0.3)
+    q0, q1, u3 = mstep3([:m1, :d, :ω, :r, :p], best, [0.3, 0.7], [0.0, 5.0], 0.04)
+    @test q1 >= q0 - 1.0e-8
+    # Distance and SD leave their bounds together, but the SD belongs to means 3 apart: it is free again with d at 1.
+    q0, q1, u3 = mstep3([:m1, :d, :ω, :p], ComponentArray(; m1 = 0.0, d = 0.5, ω = 2.0, r = 1.0, p = 0.4, σ = 0.3), [0.5, 0.5], [0.0, 3.0], 0.04)
+    @test q1 > q0
+    @test [u3.m1, u3.d, u3.ω, u3.p] ≈ [1.0, 1.0, sqrt(1.04), 0.5] rtol = 1.0e-6
 
     # The start finds the two groups from components far off, and keeps their order
     y = [-0.1, 0.1, 0.2, -0.2, 0.0, 0.3, 2.9, 3.1, 3.2, 2.8]

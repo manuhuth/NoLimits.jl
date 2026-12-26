@@ -111,7 +111,7 @@ An `ArgumentError` names the reason if this sampler cannot be used. It needs
 `get_converged(res)` is `true` if the largest R-hat of the fixed effects is at most 1.05 and their
 smallest effective sample size (bulk and tail) is at least 400 (Vehtari et al. 2021). Otherwise it is
 `false` and a warning gives both numbers, which `get_diagnostics(res).convergence` stores as `rhat`
-and `ess`. A run with fewer than 10 kept draws is never converged.
+and `ess`. A run with fewer than 10 kept draws is never converged, and neither is one in which a parameter never moved.
 
 R-hat compares the halves of all chains. With a single chain, the default, it finds a chain that still drifts, but it
 cannot show that the chain has missed a part of the posterior. Run several chains for results that

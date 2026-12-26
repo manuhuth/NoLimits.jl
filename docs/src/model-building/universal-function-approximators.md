@@ -78,7 +78,8 @@ dm_new = DataModel(get_model(dm), df_new; primary_id = :ID, time_col = :t)   # k
 
 [`scale_inputs`](@ref) centres each input of every network and soft tree and divides it by twice its
 standard deviation, both fixed numbers from the data. `penalty = (; ζ = :auto)` adds `λ/2 Σ ζ²` with one
-`λ` for each layer and estimates it from the same data. Use both together: with scaled inputs and no
+`λ` for each layer of an `FFNNParameters` network, one for a whole Lux or SimpleChains network, and one each
+for the splits and the leaves of a soft tree, and estimates them from the same data. Use both together: with scaled inputs and no
 penalty a network can overfit far more than with raw ones. The penalty expects outputs of the network near
 size 1, so subtract the mean of an outcome with large values and divide it by its standard deviation.
 Without a penalty, do not choose among several starts by the objective: the lowest one often overfits most.

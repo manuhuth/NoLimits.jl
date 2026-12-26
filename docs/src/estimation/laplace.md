@@ -491,7 +491,31 @@ expansion of each branch of the log density over its own half-line.
   batch, the marginal likelihood is the weighted sum of those of its components, each expanded
   at its own mode. With several levels, for example one per individual in a site, the
   integral is taken along the nested structure, where each level contributes the sum over its
-  components. Levels fixed by `constants_re` are allowed. In batches without such a structure
+  components. Levels fixed by `constants_re` are allowed.
+  - Components that are all smooth densities on the real line (such as `Normal`), or all
+    `LogNormal`: given the effects that individuals share, each individual is expanded once per
+    component at the mode of that component, `LogNormal` components in log b. The integral over
+    up to two shared effects is numerical, the one over more (for example crossed item effects)
+    a sum over the combinations of the components of all individuals. Above 4096 combinations it
+    is a sum of Laplace approximations at the modes that are found from a few starts. Except for
+    these sums the value is exact for normal components and an outcome that is normal and linear
+    in the effects.
+  - Outcomes without a closed-form expected information (see
+    [Supported Outcome Families](focei.md#Supported-Outcome-Families)), such as `Gamma` or `TDist`:
+    the expansion per component is used only for `LogNormal` components and crossed effects. The
+    curvature at a component that the data contradict says little there, and the value can be
+    several units too high. The fit warns and is marked as not converged when the value depends on
+    the expansion point by more than 0.5 in a batch, which finds most of these cases, not all.
+  - Other components, FOCE, nested batches with three or more shared effects, and nested batches
+    with an outcome without a closed-form expected information: the likelihood
+    is expanded once for all components. This is exact for an outcome that is normal and linear
+    in the effects. For other outcomes the value can be off by several units, without a warning;
+    [`GHQuadrature`](ghquadrature.md) is more accurate there.
+  - Mixtures that cannot be integrated by component, for example several levels of a
+    multivariate mixture or of one with `Gamma` components: the whole mixture is expanded around
+    one mode. The fit warns and is marked as not converged.
+
+  For a component with a Laplace kink in batches without a nested structure
   the integral is not split: when a mode is at
   such a kink, or so close that the kink changes the value of the batch by more than 0.01,
   the fit warns and is marked as not converged. `SAEM`, `MCEM` and `MCMC` do not use this

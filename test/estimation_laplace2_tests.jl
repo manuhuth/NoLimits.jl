@@ -228,6 +228,29 @@ const _LAPLACE_OUTCOME_MODEL = @Model begin
     end
 end
 
+@testset "draws of the random effects next to a Distributions.Laplace outcome" begin
+    # the Hessian at the mode lacks the outcome, so draws with it would have the SD of the prior
+    rng = Xoshiro(4)
+    df = DataFrame(ID = repeat(["a", "b"]; inner = 20), t = repeat(0.0:19.0, 2))
+    df.y = [1.0 + (id == "a" ? 0.8 : -0.5) - 0.2 * t + rand(rng, Distributions.Laplace(0.0, 0.5)) for (id, t) in zip(df.ID, df.t)]
+    dm = DataModel(_LAPLACE_OUTCOME_MODEL, df; primary_id = :ID, time_col = :t)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        res = fit_model(dm, m; constants = (; b0 = 1.0, sh = 0.5, ω = 0.7))
+        s = sample_random_effects(res; n_samples = 2000, rng = Xoshiro(5)).η
+        for id in ("a", "b")
+            r = df.y[df.ID .== id] .- 1.0 .+ 0.2 .* (0.0:19.0)
+            x = -3.0:0.001:3.0
+            l = [logpdf(Normal(0.0, 0.7), e) + sum(v -> logpdf(Distributions.Laplace(e, 0.5), v), r) for e in x]
+            p = exp.(l .- maximum(l)) ./ sum(exp, l .- maximum(l))
+            exact = sqrt(sum(p .* x .^ 2) - sum(p .* x)^2)
+            v = s[s.ID .== id, end]
+            sd = sqrt(sum(abs2, v .- sum(v) / length(v)) / length(v))
+            @test sd ≈ inv(sqrt(20 / 0.5^2 + 1 / 0.7^2)) rtol = 0.1
+            @test 0.6 < sd / exact < 1.6
+        end
+    end
+end
+
 # DE models take tr(A⁻¹ ∂H) from one pass per column of A⁻¹ = VV' (`_onepass_dir_kernel`): the
 # same gradient as differentiating the log-determinant directly.
 @testset "Laplace gradient of a DE model with two random effects per batch" begin
@@ -475,6 +498,42 @@ const _LAPLACE_OUTCOME_MODEL2 = @Model begin
     @formulas begin
         y ~ Distributions.Laplace(a + η1 + (β + η2) * t, s)
     end
+end
+
+@testset "EBE gradient check of block-arrow batches is scaled by the curvature" begin
+    dm = fx_mg_dm()
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    θ = copy(NoLimits.get_params(dm; scale = :untransformed))
+    θ.σ = 1.0e-3       # precise outcomes: a rounding step in b changes the gradient by far more
+    tol = 1.0e-8
+    for m in (NoLimits.FOCEI(), NoLimits.Laplace())
+        inner = NoLimits._resolve_inner_options(m.inner, dm)
+        ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        bs = NoLimits._laplace_get_bstar!(
+            ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+            adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+        )
+        @test all(bi -> NoLimits._ba_get(ebe, bi, infos[bi]) !== nothing, eachindex(infos))
+        hmode = m isa NoLimits.FOCEI ? NoLimits._FOCEIHess(true) : NoLimits._ExactHess()
+        norms(tol) = NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc; hmode, tol)
+        check() = NoLimits._warn_ebe_grad_tol(ebe, dm, infos, θ, cc, llc, tol; hmode)
+        shift(δ) = foreach(i -> bs[i] = bs[i] .+ δ, eachindex(bs))
+        shift(5.0e-11)
+        @test maximum(norms(Inf)) > 100 * tol > maximum(norms(100 * tol))
+        @test_logs check()
+        shift(1.0e-5)      # a wrong mode still counts
+        @test_logs (:warn, r"EBE gradient tolerance") check()
+    end
+end
+
+# The generic chart density of a Normal random effect doubled the time to compile nested derivatives.
+@testset "the log chart compiles for log-normal random effects only" begin
+    fx_laplace()
+    m = which(NoLimits._logpdf_alr, Tuple{Any, Any})
+    @test !any(mi -> Base.unwrap_unionall(mi.specTypes).parameters[2] <: Normal, Base.specializations(m))
+    @test NoLimits._logpdf_log(LogNormal(0.2, 0.5), [0.3]) ≈ logpdf(Normal(0.2, 0.5), 0.3)
+    @test_throws ArgumentError NoLimits._logpdf_log(Normal(), [0.3])
 end
 
 # Nested random effects (site, individual): a site batch is block-arrow structured.

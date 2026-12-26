@@ -1,17 +1,23 @@
 # Marginal log-likelihood by importance sampling, batch by batch. It compares estimates whatever method found them: the
 # ranking of Multistart runs, the accepted finish of SAEM and MCEM, the check of the quadrature, the score of new persons.
-# Half of the draws of a batch come from a t distribution (4 degrees of freedom) at its mode, half from the random-effect
-# distribution itself, so that a mode far from the stored one counts as well. A weight is at most twice the conditional
+# Half of the draws of a batch come from a t distribution (4 degrees of freedom) at its mode, or from a mixture of them with one
+# at the mode of each component of a random-effect mixture (`_mis_parts`), half from the random-effect distribution itself, so that a mode far from the stored one counts as well. A weight is at most twice the conditional
 # likelihood of its draw. With a number of draws fixed before drawing, the estimate of the likelihood of a batch is
 # unbiased, so a value far too high is rare. This does not hold when batches get more draws because of their first ones:
 # `_marginal_refine!` therefore draws anew, `_marginal_race!` does not. A value is far too low when all draws miss the mass
 # of a batch, and its standard error does not show that.
 
+# One t distribution of the proposal: log weight, mode and factor of the covariance there (log-normal effects: of log b).
+struct _MISPart
+    lw::Float64
+    u::Vector{Float64}
+    S::LowerTriangular{Float64, Matrix{Float64}}
+end
+
 mutable struct _MarginalBatch{I}
     const info::I
     const b::Vector{Float64}
-    # factor of the covariance at the mode (log-normal effects: of log b); nothing: draws from the random-effect distribution only
-    const S::Union{Nothing, LowerTriangular{Float64, Matrix{Float64}}}
+    const parts::Vector{_MISPart}      # empty: draws from the random-effect distribution only
     seed::UInt
     const logw::Vector{Float64}
     val::Float64
@@ -49,10 +55,8 @@ function _marginal_is(
         b = Vector{Float64}(bstars[k])
         # shortcut: simplex-valued random effects get draws from their distribution only, which can miss the posterior without
         # a sign, so the ranking of Multistart and the score of fit_cv do not use them; upgrade: propose in their chart
-        S = isempty(b) || simplex ? nothing : _mis_factor(
-                empirical_bayes_covariance(dm, θu, infos[k], b; const_cache = cc, cache = caches[slot])
-            )
-        batches[k] = _MarginalBatch{eltype(infos)}(infos[k], b, S, hash((seed, k)), Float64[], NaN, NaN)
+        parts = isempty(b) || simplex ? _MISPart[] : _mis_parts(dm, θu, infos[k], b, cc, caches[slot])
+        batches[k] = _MarginalBatch{eltype(infos)}(infos[k], b, parts, hash((seed, k)), Float64[], NaN, NaN)
     end
     w = Float64[weighted ? _batch_weight(dm, get_inds(i)) : 1.0 for i in infos]
     c = _MarginalIS(dm, θu, cc, caches, batches, w, Float64(offset))
@@ -69,6 +73,36 @@ function _marginal_is(dm::DataModel, res::FitResult; constants_re::NamedTuple = 
     offset = -volume - _penalty_value(θu, _fit_kw(res, :penalty, NamedTuple())) - (extra === nothing ? 0.0 : extra(θu)) +
         (notes isa NamedTuple && hasproperty(notes, :log_prior) ? notes.log_prior : 0.0)
     return _marginal_is(dm, θu; constants_re, ll_cache = ll_cache === nothing ? cache : ll_cache, bstars, offset, kw...)
+end
+
+# A mixture gets one t distribution per component, at the mode and with the curvature of that component alone (one in all if
+# several levels of the mixture share the batch, or with too many combinations: unbiased, but noisier). The weights are
+# half the Laplace approximations of the shares of the components, half equal, so that no component is missed where these are wrong.
+function _mis_parts(dm::DataModel, θ, info, b, const_cache, cache)
+    cinfo = _chart_batch_info(dm, info; logs = true)
+    u0 = _chart_from_natural(cinfo, b)
+    mix = _kink_mixture(dm, info, θ, const_cache, cache; check = false)
+    if mix === nothing || _kink_leaves(mix)
+        S = _mis_factor(empirical_bayes_covariance(dm, θ, info, b; const_cache, cache))
+        return S === nothing ? _MISPart[] : [_MISPart(0.0, u0, S)]
+    end
+    return Base.invokelatest(_mis_mixture_parts, dm, θ, info, cinfo, u0, const_cache, cache, mix)::Vector{_MISPart}
+end
+function _mis_mixture_parts(dm, θ, info, cinfo, u0, const_cache, cache, mix)
+    parts = _kink_foreach_part(dm, cinfo, θ, const_cache, cache, u0, mix) do dmc, ebe, cc
+        u = Vector{Float64}(ebe.bstar_cache.b_star[1])
+        f = _laplace_logf_batch(dmc, cinfo, θ, u, cc, cache)
+        isfinite(f) || return nothing
+        S = _mis_factor(empirical_bayes_covariance(dmc, θ, info, _natural_from_chart(cinfo, u); const_cache = cc, cache))
+        return S === nothing ? nothing : _MISPart(f + logabsdet(S)[1], u, S)
+    end
+    lw = _kink_logweights(dm, info, θ, cache, mix)
+    ks = [k for k in eachindex(parts) if parts[k] !== nothing && isfinite(lw[k])]
+    isempty(ks) && return _MISPart[]
+    l = [lw[k] + parts[k].lw for k in ks]
+    share = exp.(l .- maximum(l))
+    share ./= sum(share)
+    return [_MISPart(log((share[i] + 1 / length(ks)) / 2), parts[k].u, parts[k].S) for (i, k) in enumerate(ks)]
 end
 
 _mis_factor(::Nothing) = nothing
@@ -90,7 +124,7 @@ function _mis_try(f)
 end
 
 # n more draws of batch k. Each half has its own random numbers, which start anew with every call: a sampler with rejection
-# (gamma, beta) uses a different number of them at another estimate, and one estimate can lack the factor S.
+# (gamma, beta) uses a different number of them at another estimate, and one estimate can lack the t distributions.
 function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
     s = c.batches[k]
     q = length(s.b)
@@ -98,7 +132,7 @@ function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
         s.val, s.se = _laplace_logf_batch(c.dm, s.info, c.θ, Float64[], c.const_cache, cache), 0.0
         return nothing
     end
-    m = s.S === nothing ? 0 : n ÷ 2
+    m = isempty(s.parts) ? 0 : n ÷ 2
     rngs = [Random.Xoshiro(hash((s.seed, length(s.logw), half))) for half in 1:2]
     B, logp = _is_prior_sample_batch(
         c.dm, s.info, c.θ, c.const_cache, cache, rngs[1], n - m, get_re_names(get_random(get_model(c.dm)))
@@ -108,8 +142,16 @@ function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
         # log-normal effects are proposed in u = log b, whose density is that of b times b
         cinfo = _chart_batch_info(c.dm, s.info; logs = true)
         inlog = [j for ri in cinfo.re_info if ri.chart === :log for r in ri.ranges for j in r]
-        mode = _chart_from_natural(cinfo, s.b)
-        X = mode .+ s.S * rand(rngs[2], t, m)
+        X = rand(rngs[2], t, m)
+        if length(s.parts) == 1
+            X = s.parts[1].u .+ s.parts[1].S * X
+        else
+            cum = cumsum([exp(p.lw) for p in s.parts])
+            for r in 1:m
+                p = s.parts[min(searchsortedfirst(cum, rand(rngs[2])), length(cum))]
+                X[:, r] = p.u .+ p.S * X[:, r]
+            end
+        end
         X[inlog, :] .= exp.(X[inlog, :])
         append!(logp, [_mis_try(() -> re_logprior(c.dm, s.info, c.θ, X[:, r]; const_cache = c.const_cache, cache = cache)) for r in 1:m])
         B = hcat(B, X)
@@ -120,7 +162,8 @@ function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
         logq = logp[r]
         if m > 0
             b[inlog] .= log.(b[inlog])
-            logq = logaddexp(logq, logpdf(t, s.S \ (b - mode)) - logabsdet(s.S)[1] - sum(b[inlog])) - log(2)
+            lt = reduce(logaddexp, [p.lw + logpdf(t, p.S \ (b - p.u)) - logabsdet(p.S)[1] for p in s.parts])
+            logq = logaddexp(logq, lt - sum(b[inlog])) - log(2)
         end
         push!(s.logw, isfinite(logf) ? logf - logq : -Inf)
     end

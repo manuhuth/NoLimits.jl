@@ -3,6 +3,7 @@
 # differences of the gradient, with BFGS updates. Once a full step promises less than _NE_TOL, the
 # first step that does not do what it promises ends the fit: it met the noise of the ODE solutions.
 # LBFGS alone spends many evaluations there on line searches that find no step.
+# These amounts are for weights of mean 1 or more; smaller weights scale the objective, and them (`scale`).
 # shortcut: up to _NE_MAX_DIM parameters, since the Hessian costs one gradient per parameter.
 const _NE_SWITCH = 1.0
 const _NE_TOL = 1.0e-4
@@ -53,17 +54,17 @@ function _lbfgs_gain(S, Y, g)
 end
 
 # Minimizer p of g'p + p'Hp / 2 over |p| <= Δ, the decrease it promises, and whether H is positive definite
-function _trust_region_step(H::Matrix{Float64}, g::Vector{Float64}, Δ::Float64)
+function _trust_region_step(H::Matrix{Float64}, g::Vector{Float64}, Δ::Float64, scale::Float64 = 1.0)
     λ, Q = eigen(Symmetric(H))
     a = Q' * g
     # the shift is s - λ[1]: exact also where it is next to -λ[1]
     step(s) = -a ./ ((λ .- λ[1]) .+ s)
-    pd = λ[1] > 1.0e-12 * max(1.0, abs(λ[end]))
+    pd = λ[1] > 1.0e-12 * max(scale, abs(λ[end]))
     # a negative curvature that promises less than _NE_TOL over a step of length 1 is noise
-    saddle = λ .< -2 * _NE_TOL
+    saddle = λ .< -2 * _NE_TOL * scale
     s, inside = λ[1], false
     if !pd || norm(step(s)) > Δ
-        lo = max(0.0, λ[1]) + 1.0e-14 * max(1.0, abs(λ[1]))
+        lo = max(0.0, λ[1]) + 1.0e-14 * max(scale, abs(λ[1]))
         inside = saddle[1] && norm(step(lo)) < Δ
         hi = lo + norm(a) / Δ
         for _ in 1:100
@@ -75,7 +76,7 @@ function _trust_region_step(H::Matrix{Float64}, g::Vector{Float64}, Δ::Float64)
     c = step(s)
     # not along a direction that promises nothing: the log of an SD at 0 would drift from its start,
     # and the check after the fit takes a scale that moved for an estimate
-    c[.!saddle .& (abs.(a .* c) .< 0.1 * _NE_END)] .= 0
+    c[.!saddle .& (abs.(a .* c) .< 0.1 * _NE_END * scale)] .= 0
     # (almost) no gradient along the most negative curvature, a saddle: along it to the boundary
     if inside
         c[1] = (a[1] > 0 ? -1 : 1) * sqrt(max(Δ^2 - sum(abs2, @view(c[2:end])), 0.0))
@@ -88,8 +89,9 @@ end
 # the package image holds the code. Without `hessians` it is LBFGS alone.
 function _newton_end_solve(
         @nospecialize(lbfgs), @nospecialize(fg!), u::Vector{Float64}, maxiters::Int, hessians::Int = _NE_HESSIANS,
-        @nospecialize(accept! = (z, f) -> nothing)
+        @nospecialize(accept! = (z, f) -> nothing), scale::Float64 = 1.0
     )
+    tol, stop = _NE_TOL * scale, _NE_END * scale
     n, it = length(u), 0
     # an infeasible point has a finite wall as its value, and the gradient 0 or NaN
     usable(f, g) = isfinite(f) && all(isfinite, g) && any(!iszero, g)
@@ -98,7 +100,7 @@ function _newton_end_solve(
         stats = SciMLBase.OptimizationStats(; iterations = it)
     )
     for m in 0:(hessians - 1)
-        c = _NewtonEndSwitch(_NE_SWITCH / 10^m)
+        c = _NewtonEndSwitch(_NE_SWITCH / 10^m * scale)
         sol = lbfgs(c, u)
         # after a failed line search, the usual end in the noise, the trust region goes on too
         (c.switched || (it == 0 && _ls_stalled(sol))) || return it == 0 ? sol : finish(sol, sol.u, sol.objective, sol.retcode)
@@ -114,10 +116,10 @@ function _newton_end_solve(
         H = (H .+ H') ./ 2
         Δ, rejected, near = 1.0, 0, false
         while rejected < 2 && (near || Δ > 1.0e-3)
-            p, decrease, pd = _trust_region_step(H, g, Δ)
-            rest = _trust_region_step(H, g, pd ? Inf : max(Δ, 1.0))[2]
-            rest <= _NE_END && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
-            near |= rest <= _NE_TOL
+            p, decrease, pd = _trust_region_step(H, g, Δ, scale)
+            rest = _trust_region_step(H, g, pd ? Inf : max(Δ, 1.0), scale)[2]
+            rest <= stop && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
+            near |= rest <= tol
             it >= maxiters && return finish(sol, x, f, SciMLBase.ReturnCode.MaxIters)
             it += 1
             ft = fg!(gt, x + p)::Float64
@@ -140,7 +142,7 @@ function _newton_end_solve(
                 rejected += 1
             end
             # not `near`: since then the model can have become indefinite, at a saddle
-            rest <= _NE_TOL && ρ < 0.25 && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
+            rest <= tol && ρ < 0.25 && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
         end
         u = x        # the quadratic model does not hold here: LBFGS goes on
     end

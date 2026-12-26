@@ -565,7 +565,7 @@ function _re_kink_count(
     c.re_kink || return (held, unsplit)
     for (info, b) in zip(infos, bstars)
         (b === nothing || iszero(_batch_weight(dm, get_inds(info)))) && continue
-        if _re_kink_unsplit(dm, info, θ, b, const_cache, c; ghq = ghq)
+        if _rare(_re_kink_unsplit)(dm, info, θ, b, const_cache, c; ghq = ghq)::Bool
             unsplit += 1
         elseif _re_kink_held(dm, info, θ, b, c)
             held += 1
@@ -604,7 +604,8 @@ function _re_kink_postfit(
     )
     held, unsplit = _re_kink_count(dm, infos, θ, bstars, const_cache, cache; ghq = ghq)
     _note_re_kink(label, held, ghq ? "quadrature rule" : "Laplace approximation")
-    return _warn_re_kink(label, unsplit; ghq = ghq, fit = true)
+    return _warn_re_kink(label, unsplit; ghq = ghq, fit = true) |
+        _warn_mix_unsplit(label, dm, infos, θ, bstars, const_cache, cache; ghq = ghq, fit = true)
 end
 
 # The gradient g of log f at a stored mode b without the coordinates held at a kink by slopes
@@ -967,26 +968,27 @@ const _KINK_MAX_PARTS = 64
 # The random effects of a batch with such a distribution as (index, name, number of components),
 # or `nothing`. One with several free levels in the batch has the number 0: the product over the
 # components of all levels is not formed, its levels are leaves of a nested integral
-# (laplace_nest.jl), and so are all of them beyond `_KINK_MAX_PARTS` combinations.
-function _kink_mixture(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache, cache::_LLCache)
+# (laplace_nest.jl), and so are all of them beyond `_KINK_MAX_PARTS` combinations. `check`: stop at
+# classes that would be such leaves.
+function _kink_mixture(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache, cache::_LLCache; check::Bool = true)
     (cache.re_kink && get_n_b(info) > 0) || return nothing
-    return Base.invokelatest(_kink_mixture_parts, dm, info, θ, cache)::Union{Nothing, Vector{Tuple{Int, Symbol, Int}}}
+    return Base.invokelatest(_kink_mixture_parts, dm, info, θ, cache, check)::Union{Nothing, Vector{Tuple{Int, Symbol, Int}}}
 end
-function _kink_mixture_parts(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
+function _kink_mixture_parts(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache, check::Bool = true)
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
     tctx === nothing && return nothing
     out = Tuple{Int, Symbol, Int}[]
     for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
         ds = [getproperty(d, re) for d in tctx.dists[ri]]
         any(_kink_composite, ds) || continue
-        # several levels: only scalar mixtures whose components all have pieces (`_nest_mix_term`)
-        length(ds) == 1 || (get_is_scalar(get_re_info(info)[ri]) && all(_nest_mix_possible, ds)) || continue
+        # several levels: only scalar mixtures that `_nest_mix_term` covers
+        length(ds) == 1 || (get_is_scalar(get_re_info(info)[ri]) && _nest_mix_levels(ds)) || continue
         push!(out, (ri, re, length(ds) == 1 ? length(_kink_parts(only(ds))) : 0))
     end
     isempty(out) && return nothing
     prod(m -> max(m[3], 1), out) > _KINK_MAX_PARTS && (out = [(ri, re, 0) for (ri, re, _) in out])
     for (ri, re, n) in out   # a leaf expands the likelihood in the class code, which only jumps
-        n == 0 && any(d -> _is_latent_class(getproperty(d, re)), tctx.dists[ri]) &&
+        check && n == 0 && any(d -> _is_latent_class(getproperty(d, re)), tctx.dists[ri]) &&
             error("Laplace, FOCEI and GHQuadrature need the classes `$(re)` of one level at a time: here several levels of a LatentClass share another random effect (such as a site effect), or there are more than $(_KINK_MAX_PARTS) combinations of classes. Use SAEM, or remove the shared random effect.")
     end
     return out
@@ -1079,6 +1081,41 @@ function _kink_foreach_part(f::F, dm, info, θ, const_cache, cache, b, mix; kept
         dmc = _kink_part_dm(dm, mix, part)
         f(dmc, _kink_part_mode(dmc, info, θ, cc, cache, b, kept === nothing ? nothing : kept[k]), cc)
     end
+end
+
+# The stored modes of batches with a mixture (`LatentClass`, `MixtureModel`): one search ends in one
+# component, often not the likely one, so every component is searched and the mode with the highest
+# joint density is kept.
+# shortcut: not when several levels of the mixture share a batch (`_kink_leaves`), which would need a
+# search over all combinations; search level by level if such models need it
+_best_part_modes!(ebe_cache, dm::DataModel, infos, θ, const_cache, ll_cache, active = nothing) =
+    (ll_cache isa AbstractVector ? first(ll_cache) : ll_cache).re_kink ?
+    Base.invokelatest(__best_part_modes!, ebe_cache, dm, infos, θ, const_cache, ll_cache, active) : nothing
+function __best_part_modes!(ebe_cache, dm::DataModel, infos, θ, const_cache, ll_cache, active)
+    caches = ll_cache isa AbstractVector ? ll_cache : [ll_cache]
+    θf = _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm)))
+    _greedy_foreach(length(infos), length(caches)) do bi, slot
+        (active === nothing || bi in active) || return
+        info, cache = infos[bi], caches[slot]
+        mix = _kink_mixture(dm, info, θf, const_cache, cache; check = false)
+        (mix === nothing || _kink_leaves(mix)) && return
+        logf(x) = (v = _laplace_logf_batch(dm, info, θf, x, const_cache, cache); isnan(v) ? -Inf : v)
+        mode(ebe) = ebe.bstar_cache.b_star[1]
+        b0 = Float64[_laplace_value(x) for x in ebe_cache.bstar_cache.b_star[bi]]
+        b, f = b0, logf(b0)
+        for (_, ebe, _) in _kink_foreach_part(tuple, dm, info, θf, const_cache, cache, b0, mix)
+            x = mode(ebe)
+            fx = logf(x)
+            fx > f - 1 || continue
+            # from the mode of the component to that of the mixture, a small step
+            y = mode(_kink_part_mode(dm, info, θf, const_cache, cache, x))
+            fy = logf(y)
+            fy >= fx - _MODE_GAIN_TOL && ((x, fx) = (y, fy))
+            fx > f + _MODE_GAIN_TOL && ((b, f) = (x, fx))
+        end
+        b === b0 || _laplace_store_bstar!(ebe_cache, bi, b)
+    end
+    return nothing
 end
 _kink_const_ok(dm, info, θ, const_cache, cache) = isfinite(
     _const_re_prior_logf(dm, info, _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm))), const_cache, cache)

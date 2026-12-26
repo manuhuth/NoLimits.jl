@@ -561,7 +561,26 @@ end
     @test out === r
 end
 
-@testset "store_compiled: the next session loads the code" begin
+@testset "a whole number as t0 keeps the fingerprint of the data" begin
+    model = _simple_model_with_re()
+    dm = DataModel(model, _df_with_re(); primary_id = :ID, time_col = :t, t0 = 0)
+    loaded = NoLimits._reconstruct_data_model(NoLimits.get_df(dm), NoLimits._build_saved_config(dm), model)
+    @test NoLimits._data_fingerprint(loaded) == NoLimits._data_fingerprint(dm)
+end
+
+# Julia 1.10 finds the code that a newer Julia stored in the same depot, but cannot renew it.
+VERSION < v"1.11" && @testset "stored code is ignored before Julia 1.11" begin
+    depot = mktempdir()
+    dir = joinpath(depot, "nolimits_code", NoLimits._stored_prefix((:(1 + 1),)) * "0")
+    mkpath(dir; mode = 0o700)
+    chmod(dirname(dir), 0o700)
+    write(joinpath(dir, "Project.toml"), "[deps]\n")
+    pushfirst!(DEPOT_PATH, depot)
+    @test_logs NoLimits._use_stored_code((:(1 + 1),))
+    popfirst!(DEPOT_PATH)
+end
+
+VERSION >= v"1.11" && @testset "store_compiled: the next session loads the code" begin
     depot = mktempdir()
     script = tempname() * ".jl"
     write(
@@ -570,16 +589,17 @@ end
         model = @Model begin
             @fixedEffects begin
                 a = RealNumber(1.0)
+                ζ = FFNNParameters((1, 1, 1); function_name = :NN1, seed = 1)
                 σ = RealNumber(0.5, scale=:log)
             end
             @covariates begin t = Covariate() end
             @randomEffects begin
                 η = RandomEffect(Normal(a, 1.0); column=:ID)
             end
-            @formulas begin y ~ Normal(η, σ) end
+            @formulas begin y ~ Normal((t > 1 ? η : η + 0.1) + NN1([t], ζ)[1], σ) end
         end
         df = DataFrame(ID = repeat(["kolibri1", "kolibri2", "kolibri3"]; inner = 3), t = repeat(0.0:2.0, 3), y = [1.0, 1.2, 0.9, 2.0, 1.7, 2.1, 0.3, 0.6, 0.2])
-        dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+        dm = scale_inputs(DataModel(model, df; primary_id = :ID, time_col = :t))
         if ARGS[1] == "store"
             store_compiled(dm, NoLimits.Laplace())
             files = [joinpath(r, f) for (r, _, fs) in walkdir(joinpath(first(DEPOT_PATH), "nolimits_code")) for f in fs]
@@ -622,6 +642,23 @@ end
         @test (@test_logs (:warn, r"belongs to another user") match_mode = :any NoLimits._use_stored_code((nothing,))) === nothing
         popfirst!(DEPOT_PATH)
     end
+    # another type at every `@Model`: refused before the fit runs
+    helped = @Model begin
+        @helpers begin
+            half(u) = u / 2
+        end
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(half(a), σ)
+        end
+    end
+    @test_throws "@helpers" store_compiled(DataModel(helped, _df_no_re(); primary_id = :ID, time_col = :t), NoLimits.MLE())
     # an editor package that no environment holds is not a dependency of the stored code
     @eval Main module NLEditorTool end
     id = Base.PkgId(Base.UUID("6c1a6ff2-1111-4c4c-9a9a-0123456789ab"), "NLEditorTool")

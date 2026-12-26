@@ -1240,9 +1240,9 @@ end
 #
 # Values are matched to the declared bounds by name: a ComponentArray in another order is a
 # valid start. `check_bounds = false` (methods with `ignore_model_bounds = true`) skips only
-# the declared-bound check.
+# the declared-bound check, `constant` names parameters without it: their start is not used.
 function _validate_theta_override(
-        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true
+        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true, constant = ()
     )
     θ === nothing && return nothing
     fe = get_fixed(get_model(dm))
@@ -1266,12 +1266,13 @@ function _validate_theta_override(
     lo_all, hi_all = get_bounds_untransformed(fe)
     if check_bounds && length(present) == length(known)
         for n in present
+            n in constant && continue
             xs = _vals(getproperty(θ, n))
             lo = _vals(getproperty(lo_all, n))
             hi = _vals(getproperty(hi_all, n))
             (length(lo) == length(xs) && length(hi) == length(xs)) || continue
             for i in eachindex(xs)
-                lo[i] <= xs[i] <= hi[i] ||
+                _in_bounds(xs[i], lo[i], hi[i]) ||
                     error("Value $(_label(n, i, length(xs))) in $(option) is $(xs[i]), outside its declared bounds [$(lo[i]), $(hi[i])].")
             end
         end
@@ -1304,7 +1305,10 @@ function _validate_theta_override(
     return nothing
 end
 
-function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
+# Up to rounding: an estimate at a bound can lie beyond it, as in exp(log(0.1)) > 0.1, or after a Float32 phase.
+_in_bounds(x, lo, hi; atol = 0) = lo <= x <= hi || any(b -> isapprox(x, b; atol, rtol = 1.0e-6), (lo, hi))
+
+function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true, constant = ())
     # Every estimator needs a complete start, including parameters fixed by constants (#465).
     if θ0 !== nothing
         for n in get_names(get_fixed(get_model(dm)))
@@ -1312,7 +1316,7 @@ function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
         end
     end
     return _validate_theta_override(
-        dm, θ0, "theta_0_untransformed"; check_bounds = check_bounds
+        dm, θ0, "theta_0_untransformed"; check_bounds, constant
     )
 end
 
@@ -1720,8 +1724,8 @@ end
     # which is ±Inf for a half-infinite box.
     if use_bounds
         v = collect(θ0_init)
-        outside = findall(i -> !(lb[i] <= v[i] <= ub[i]), eachindex(v))
-        on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
+        outside = findall(i -> !_in_bounds(v[i], lb[i], ub[i]; atol = 1.0e-6), eachindex(v))
+        on_bound = findall(i -> v[i] <= lb[i] || v[i] >= ub[i], eachindex(v))
         isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
         if !isempty(outside)
             coord_names = try
@@ -2144,9 +2148,10 @@ end
 
 # Post-hoc EBE convergence diagnostic: max|∂ℓ/∂b| per batch at the stored modes. Shared by
 # the final EBE passes (SAEM/MCEM/`reestimate_ebes`) and the Laplace-family/GHQ finishes.
+# tol: norms up to it need no scaling by the curvature of a structured batch (`hmode`), which is not stored.
 @once function _ebe_grad_norms(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
-        const_cache, ll_cache, active_set = nothing
+        const_cache, ll_cache, active_set = nothing; hmode = _ExactHess(), tol = Inf
     )
     ll_local = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
     norms = Vector{Float64}(undef, length(batch_infos))
@@ -2168,7 +2173,11 @@ end
         coords = ebe_cache.edge ? Base.invokelatest(_edge_coords, dm, info, θu, b, ll_local) : nothing
         ebe_cache.edge && (g = Base.invokelatest(_re_kink_project, g, dm, info, θu, b, ll_local))
         ebe_cache.edge && (g = Base.invokelatest(_edge_hold_project, g, dm, info, θu, b, ll_local))
-        gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
+        H = _ebe_mode_hess(ebe_cache, bi, b)
+        if H === nothing && maximum(abs, g) > tol && _ba_get(ebe_cache, bi, info) !== nothing
+            H = _rare(_ebe_structured_hess)(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local, hmode)
+        end
+        gn = _edge_projected_norm(_ebe_grad_scaled(g, H), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
@@ -2198,6 +2207,16 @@ function _ebe_mode_hess(ebe_cache, bi, b)
     return hc.last_b[bi] == b ? hc.last_H[bi] : nothing
 end
 
+# The same for a structured batch (block_arrow.jl), whose inner solve stores no Hessian.
+function _ebe_structured_hess(ebe_cache, bi, dm, info, θu, b, const_cache, ll_cache, hmode)
+    return try
+        -_mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, ll_cache, hmode, _safe_theta_ctx(dm, info, θu, ll_cache))
+    catch err
+        _is_numeric_error(err) || rethrow()
+        nothing
+    end
+end
+
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
 # for models without random effects and outside plain floating-point θ (never inside AD).
 # NewtonInner also stops on a small step (x_abstol), which leaves gradients up to ~1e-7 on
@@ -2206,12 +2225,12 @@ _ebe_grad_exceeds(norms, tol) = any(>(100 * tol), norms)
 
 @once function _warn_ebe_grad_tol(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
-        const_cache, ll_cache, grad_tol; label::AbstractString = "Fit"
+        const_cache, ll_cache, grad_tol; label::AbstractString = "Fit", hmode = _ExactHess()
     )
     (eltype(θu) <: AbstractFloat && !isempty(batch_infos)) || return nothing
     tol = Float64(grad_tol)
     isfinite(tol) && tol > 0 || return nothing
-    norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
+    norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache; hmode = hmode, tol = 100 * tol)
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
@@ -2325,6 +2344,8 @@ end
         end
     end
 
+    _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, active_set)
+    bstars = ebe_cache.bstar_cache.b_star
     charted && (
         bstars = [_natural_from_chart(batch_infos[bi], bstars[bi]) for bi in eachindex(batch_infos)]
     )
@@ -2599,7 +2620,7 @@ function _data_fingerprint(dm::DataModel)
     cfg = dm.config
     opts = (
         cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
-        cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
+        cfg.obs_cols, cfg.saveat_mode, cfg.t0 === nothing ? nothing : float(cfg.t0), cfg.weights_col, _lik_weights_col(dm),
     )
     # appended only when set, so that fingerprints of saved fits stay the same
     all(isnothing, (cfg.ss_col, cfg.ii_col, cfg.addl_col)) ||
@@ -2818,13 +2839,14 @@ function _bstars_to_re_df(
 end
 
 # Cholesky factor of the negative Hessian of the joint log-density of batch `bi` at its EB
-# mode: the precision of the Laplace approximation of p(b | y, θu).
+# mode: the precision of the Laplace approximation of p(b | y, θu). As in the objective, the expected
+# curvature for outcomes with a kink (Distributions.Laplace), whose Hessian lacks the data.
 function _laplace_batch_chol(
         dm::DataModel, info, θu, bstar, const_cache, ll_cache_local, bi::Int, jitter::Real
     )
-    H = _laplace_hessian_b(
-        dm, info, θu, bstar, const_cache, ll_cache_local,
-        nothing, bi; ctx = "sample_random_effects"
+    hmode = _batch_hmode(ExactHessianCurvature(), dm, info, θu, bstar, const_cache, ll_cache_local)
+    H = _build_hess_b(
+        hmode, dm, info, θu, bstar, const_cache, ll_cache_local, nothing, bi; ctx = "sample_random_effects"
     )
     chol, _ = _laplace_cholesky_negH(
         H; jitter = jitter, max_tries = 8,
@@ -3125,10 +3147,12 @@ conditional distribution, so the draws are consistent with the E-step:
 - `Laplace`, `FOCEI`, `GHQuadrature`: Gaussian Laplace
   approximation centered at the EBE mode ``b^\\star`` with covariance
   ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``,
-  restricted to the support of bounded random effects (e.g. `LogNormal`, `Gamma`,
-  `Beta`): a batch draw outside it is redrawn, up to 100 times, after which the last
-  draw is kept with a warning. Simplex random effects are drawn in their additive
-  log-ratio chart.
+  restricted to the support of bounded random effects (e.g. `Gamma`, `Beta`): a batch
+  draw outside it is redrawn, up to 100 times, after which the last draw is kept with a
+  warning. Simplex random effects are drawn in their additive log-ratio chart. After
+  `Laplace` and `FOCEI` fits `LogNormal` and `MvLogNormal` random effects are drawn on the
+  log scale; after a `GHQuadrature` fit they count as bounded. With a `Distributions.Laplace`
+  outcome the expected (Fisher) curvature takes the place of ``-H``.
 - `VEM`: draws from the fitted variational distribution ``q_i`` of each batch
   (`get_result(res).notes.variational_params`), also for a fit loaded with
   [`load_fit`](@ref). For a [`PlanarFlowFamily`](@ref) only the moment-matched Gaussian
@@ -4023,7 +4047,7 @@ end
 # distribution finds it: more draws (about max_mean per batch on average at most) until every batch is clearly higher
 # than its quadrature value or not higher by tol. If one of them or the sum is higher, all are sampled, because the others
 # then often miss a little. A quadrature that has not settled is compared with a more precise sampled value.
-function _quadrature_checked(
+@once function _quadrature_checked(
         dm::DataModel, res::FitResult, v::Float64, parts, kw; settled = true, tol = 0.05, max_draws = 32_000, max_mean = 1000
     )
     isfinite(v) || return v
@@ -4271,6 +4295,7 @@ function _cdll_terms(
         elseif eta === :mean
             # The value of `predict(re_mode = :population)`, Dual-typed under AD (#592).
             dim = get_dims(re_cache)[ri]
+            _check_class_mean(rn, level_dist[ri][li], "complete_data_loglikelihood(eta = :mean)", "`eta = :ebe`")
             m = _re_population_mean(rn, level_dist[ri][li], dim)
             (get_is_scalar(re_cache)[ri] || dim == 1) || return collect(m)
             return m isa AbstractVector ? first(m) : m
@@ -4450,7 +4475,7 @@ Fit a model to data using the specified estimation method.
   the natural-scale parameters, expressing extra log-likelihood contributions as a
   *cost* — added to the negative log-likelihood (and, for gradient-based methods,
   differentiated via ForwardDiff). A no-op when `nothing` (default), so existing fits
-  are unaffected. Honored by every estimator except `BayesVEM`: the optimization methods (`MLE`, `MAP`,
+  are unaffected. Honored by every estimator except `BayesVEM` and `MCMC(sampler = :bayesvem)`: the optimization methods (`MLE`, `MAP`,
   `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled`, `PooledMap`) add it to
   the objective, and `MCMC`/`VI` add it to the Turing target via `@addlogprob!` as
   `-extra_objective` (i.e. a log-likelihood contribution on the natural scale). Under
@@ -4571,6 +4596,7 @@ Fit a model to data using the specified estimation method.
         error("Cannot fit: every observation of $(join(string.(get_obs_cols(dm)), ", ")) is missing (or excluded by the EVID column). At least one observed value is required.")
     kwargs = _normalize_fit_options(NamedTuple(kwargs))
     fit_options_pooled_init = _as_namedtuple(fit_options_pooled_init)
+    _validate_fit_overrides(dm, kwargs)
     if haskey(kwargs, :theta_0_untransformed)
         kwargs = merge(
             kwargs,
@@ -4579,10 +4605,10 @@ Fit a model to data using the specified estimation method.
         bm = _base_method(method)
         _validate_theta_0(
             dm, kwargs.theta_0_untransformed;
-            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds)
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
+            constant = keys(get(kwargs, :constants, NamedTuple()))
         )
     end
-    _validate_fit_overrides(dm, kwargs)
     kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
@@ -4976,7 +5002,7 @@ end
     return ComponentArray(vals, axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, CF, SL, XO, TW}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -4993,7 +5019,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
     # per-individual `_RowRELayout` of the rowwise path (`_row_re_layout`), filled lazily
     # like `prob_templates`
     row_re::Vector{Any}
-    closed_form_plan::ClosedFormPlan
+    # `nothing` when not eligible: a numerical solve then compiles without the closed-form code
+    closed_form_plan::CF
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
@@ -5042,7 +5069,7 @@ _with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 @inline get_vary_cache(c::_LLCache) = c.vary_cache
 @inline get_saveat_cache(c::_LLCache) = c.saveat_cache
 @inline get_event_cbs(c::_LLCache) = c.event_cbs
-@inline get_closed_form_plan(c::_LLCache) = c.closed_form_plan
+@inline get_closed_form_plan(c::_LLCache) = something(c.closed_form_plan, _NO_CLOSED_FORM)
 
 # `_is_hmm_dist` (the 7 HMM-family outcome types) is defined in
 # distributions/outcomes/_HMMSimulationUtils.jl.
@@ -6118,7 +6145,7 @@ function _ll_solve_de(
     # Closed-form fast path: diagonal-linear system with no mid-trajectory events
     # (t0 doses already folded into u0). Analytic states over the saveat grid.
     plan = cache.closed_form_plan
-    if isempty(crossings) && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
+    if isempty(crossings) && plan !== nothing && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         saveat_use = _ll_saveat(cache, idx, ind)
         # Dense mode: an empty grid makes a whole closed form evaluate only the times
@@ -7293,8 +7320,12 @@ end
 # The rule is inlined at the call: passing the state through a call costs more than the update.
 @inline function _rec_update(::Type{T}, rec, ctx, const_cov, row_prev, y_prev, row) where {T}
     h = ctx.helpers.recursion_update
-    return _rec_state(T, @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row))
+    new = @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row)
+    keys(new) === keys(rec) || _rec_check_names(rec, new)
+    return _rec_state(T, new)
 end
+@noinline _rec_check_names(rec, new) = issetequal(keys(rec), keys(new)) ||
+    error("`recursion_update` returns the state(s) $(join(keys(new), ", ")), but `recursion_start` returns $(join(keys(rec), ", ")). Both must return the same names.")
 # `__rec` marks a row that has its state (`_rec_check`).
 @inline _rec_row(row, rec) = merge(row, rec, (; __rec = nothing))
 _rec_check(h, row) = _has_recursion(h) && !haskey(row, :__rec) &&
@@ -8006,10 +8037,11 @@ function _container_logpdf(d::MixtureModel, y)
     return m == -Inf ? m : m + log(s)
 end
 
-# At a censoring bound the mass is a cdf, left to Distributions.
+# At a censoring bound the mass is a cdf (`_censored_mass`).
 function _container_logpdf(d::Distributions.Censored, y::Real)
     inside = (d.lower === nothing || y > d.lower) && (d.upper === nothing || y < d.upper)
-    return inside ? _component_logpdf(d.uncensored, y) : _censored_mass(d.uncensored, d.lower, d.upper, y)
+    inside || return _censored_mass(d.uncensored, d.lower, d.upper, y)
+    return _has_dual(d.uncensored) ? _component_logpdf(d.uncensored, y) : nothing
 end
 _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
@@ -8086,10 +8118,12 @@ function _logpdf_ad(d::Truncated, x::Real)
     d0 = d.untruncated
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return _outcome_logpdf(d0, x)
-    # plain numbers keep logcdf, which is finite below 1e-308 as well
-    d0 isa _OwnCdf && !(d.logtp isa AbstractFloat) && return _outcome_logpdf(d0, x) - d.logtp
-    lo_inf && return _outcome_logpdf(d0, x) - logcdf(d0, d.upper)
-    hi_inf && d0 isa ContinuousUnivariateDistribution && return _outcome_logpdf(d0, x) - logccdf(d0, d.lower)
+    # plain numbers keep the cdf itself, which is finite below 1e-308 as well
+    own = d0 isa _OwnCdf
+    own && !(d.logtp isa AbstractFloat) && return _outcome_logpdf(d0, x) - d.logtp
+    lo_inf && return _outcome_logpdf(d0, x) - (own ? _mass_log(d0, d.upper, Val(1)) : logcdf(d0, d.upper))
+    hi_inf && d0 isa ContinuousUnivariateDistribution &&
+        return _outcome_logpdf(d0, x) - (own ? _mass_log(d0, d.lower, Val(2)) : logccdf(d0, d.lower))
     return _outcome_logpdf(d0, x) - d.logtp
 end
 
@@ -8100,7 +8134,9 @@ function _trunc_inert(d::Truncated)
 end
 
 # `d` without its inert bounds: the moments of a Truncated with a Dual bound at ±Inf have
-# NaN partials, which demoted the Pooled plug-in to zero (#566).
+# NaN partials, which demoted the Pooled plug-in to zero (#566), as has the normalizer that
+# `logpdf` reads in the samplers of the Turing extension.
+_trunc_finite(d) = d
 function _trunc_finite(d::Truncated)
     lo_inf, hi_inf = _trunc_inert(d)
     lo_inf && hi_inf && return d.untruncated
@@ -8268,7 +8304,7 @@ function _build_ll_cache_single(
         dense_tstops,
         event_cbs,
         Any[nothing for _ in get_individuals(dm)],
-        get_closed_form_plan(dm),
+        is_cf_eligible(get_closed_form_plan(dm)) ? get_closed_form_plan(dm) : nothing,
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),

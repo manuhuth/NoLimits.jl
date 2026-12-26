@@ -520,6 +520,7 @@ _cv_obs_float(y) = y isa Number ? Float64(y) : NaN
 
 # RE value of an unseen level, shaped like `ref` (a scalar or vector component of a
 # reference η): the population value of `predict(re_mode = :population)` (#603).
+const _CV_NO_MEAN = ("fit_cv(unseen_re_mode = :mean)", "`unseen_re_mode = :montecarlo`")
 function _cv_prior_mean(re::Symbol, dist, ref)
     v = _re_population_mean(re, dist, length(ref))
     ref isa AbstractVector || return Float64(first(v))
@@ -669,6 +670,9 @@ function _cv_evaluate_ebe(
                         model_funs_test, helpers_test, re_names, ref_eta
                     )
                 )
+                _check_class_mean(
+                    re, getproperty(dists_builder(θu, get_const_cov(ind), model_funs_test, helpers_test), re), _CV_NO_MEAN...
+                )
                 return _cv_first_level(getproperty(prior, re), length(_cv_levels(get_re_groups(ind), re)))
             end
         )
@@ -786,6 +790,7 @@ function _cv_evaluate_mc(
                     elseif unseen_re_mode == :montecarlo
                         rand(srng, getproperty(unseen_dists(), re))
                     else                       # :mean — same for every sample
+                        _check_class_mean(re, getproperty(unseen_dists(), re), _CV_NO_MEAN...)
                         _cv_first_level(getproperty(prior_eta(), re), length(_cv_levels(g, re)))
                     end
                 end

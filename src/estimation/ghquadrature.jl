@@ -218,6 +218,33 @@ end
 _ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
     (L = _ghq_auto_level(dm, info); get_n_b(info) >= 2 ? _GHQTensorLevel(L) : L)
 
+# Densities that end at an edge of their support. Not LogNormal: its transport is exact.
+function _has_support_edge(d)
+    d isa Distributions.LogNormal && return false
+    d isa Distributions.MixtureModel && return any(_has_support_edge, Distributions.components(d))
+    d isa Distributions.ContinuousUnivariateDistribution &&
+        return isfinite(Distributions.minimum(d)) || isfinite(Distributions.maximum(d))
+    return any(_has_support_edge, something(_re_marginals(d), ()))
+end
+
+# With such random effects the Smolyak grid of an integer level can be less accurate than Laplace.
+# Batches of one random effect are accurate at any level with the node map of `PowerEdgeRE`.
+# shortcut: with other effects of this kind, one per batch, no warning from level 5 on, because `:auto`
+# arrives here as such a level; tell the two apart if fits at level 5 to 9 turn out too inaccurate.
+function _ghq_warn_edge_level(dm::DataModel, batch_infos, level)
+    level isa Int || return nothing
+    maxdim = maximum(get_n_b, batch_infos; init = 0)
+    maxdim <= 1 && level >= 5 && return nothing
+    names = [
+        re for (re, d) in Base.pairs(_start_re_dists(dm))
+            if _has_support_edge(d) && (maxdim > 1 || _power_edge(d) === nothing)
+    ]
+    isempty(names) || @warn "GHQuadrature: level = $level can be inaccurate, less accurate than Laplace, " *
+        "for random effects of bounded support ($(join(names, ", "))), and a higher integer level need not " *
+        "be better. Use level = :auto (the default)."
+    return nothing
+end
+
 # `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
 # Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
 # the full tensor grid where it has at most `_max_tensor_nodes` nodes, else the Smolyak grid
@@ -446,6 +473,7 @@ function _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b_star, mix)
     F = _LaplaceLogfBatch(dmc, info, θ, const_cache, ll_cache)
     dual = eltype(θ) <: ForwardDiff.Dual
     lvf = _nest_mix_leaves(dm, info, θf, ll_cache, mix)
+    all(l -> _nest_mix_possible(l[2]), lvf) || return nothing     # log-normal components, for example
     lv = dual ? _nest_mix_leaves(dm, info, θ, ll_cache, mix) : lvf
     e = dual ? _edge_values(dmc, info, θ, ll_cache, coords) : ef
     prior = _NestMixPrior(_CenteredPriorLogf(dmc, info, θ, ll_cache), lv)
@@ -651,7 +679,7 @@ function _ghq_adaptive_measure(
     mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b)
     mk === nothing || return mk
     H = fisher ? -Matrix{Float64}(
-            _focei_negH_batch(dm, info, θ_val, Vector{Float64}(b), const_cache, ll_cache; interaction = true)
+            _rare(_focei_negH_batch)(dm, info, θ_val, Vector{Float64}(b), const_cache, ll_cache; interaction = true)
         ) : b_star === nothing ? nothing : H_star
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache; θ_prior = θu_re, H_star = H
@@ -1225,6 +1253,7 @@ function _fit_model_scalar(
         theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
         const_cache, ll_cache
     )
+    _ghq_warn_edge_level(dm, batch_infos, method.level)
 
     # Pre-populate sparse-grid cache for all unique free-RE dimensions.
     _check_batch_grid_sizes(dm, batch_infos, method.level, 10_000, "GHQuadrature")
@@ -1495,6 +1524,7 @@ function _fit_model_scalar(
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    _best_part_modes!(ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache)
     eb_modes = ebe_cache.bstar_cache.b_star
     any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
         eb_modes = [
@@ -1714,7 +1744,7 @@ function _ghq_laplace_start(dm::DataModel, method::GHQuadrature, args, θ0, kwar
     quiet = _GHQHeldLogs(Logging.current_logger(), Any[], ReentrantLock())
     lres = try
         Logging.with_logger(quiet) do
-            _fit_model(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
+            _rare(_fit_model)(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
         end
     catch e
         e isa InterruptException && rethrow()

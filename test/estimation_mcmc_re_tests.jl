@@ -757,7 +757,7 @@ end
         @randomEffects begin
             η = RandomEffect(Normal(a + c * x.w, ω); column = :ID)
             ρ = RandomEffect(Normal(0.0, τ); column = :SITE)
-            κ = RandomEffect(LogNormal(c * v, τ); column = :SITE)
+            κ = RandomEffect(truncated(Normal(c * v, τ), 0.0, Inf); column = :SITE)
             ζ = RandomEffect(MvNormal([a, 0.0], Ω); column = :ID)
         end
         @formulas begin
@@ -781,7 +781,7 @@ end
         @test lp ≈ f(x) rtol = 1.0e-12
         @test g ≈ ForwardDiff.gradient(f, x) rtol = 1.0e-10
     end
-    # log-normal effects: the density of `:bayesvem` differentiates the likelihood in the standardized effects
+    # a non-Gaussian effect: the density of `:bayesvem` differentiates the likelihood in the standardized effects
     @test _check_fit_gradient(dm; fixed...).outcome === nothing
 end
 
@@ -848,6 +848,10 @@ end
     noise = randn(Xoshiro(1), 1000)
     report(x) = ext._mcmc_convergence(dm, MCMCChains.Chains(reshape(x, :, 1, 1), [:σ]), 0)
     @test report(noise).converged && !report(noise .+ (1:1000) ./ 200).converged
+    # a parameter that never moved is not converged; the zero of a block matrix is no such parameter
+    two(n, x) = ext._mcmc_convergence(dm, MCMCChains.Chains(reshape([noise; fill(x, 1000)], :, 2, 1), n), 0)
+    @test (@test_logs (:warn, r"σ never moved") match_mode = :any two([Symbol("μ[1]"), :σ], 0.3)).converged === false
+    @test two([Symbol("Ω[1, 1]"), Symbol("Ω[2, 1]")], 0.0).converged
 
     # what this sampler cannot do is refused
     @test_throws r"discard_adapt" fit(short(; sampler = :bayesvem, discard_adapt = true))
