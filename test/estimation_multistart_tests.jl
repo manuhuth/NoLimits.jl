@@ -156,10 +156,11 @@ end
 
         @fixedEffects begin
             a = RealNumber(0.2; lower = -1.0, upper = 1.0, scale = :identity)
+            σ = RealNumber(1.0, scale = :log)
         end
 
         @formulas begin
-            y ~ Normal(a, 1.0)
+            y ~ Normal(a, σ)
         end
     end
     df = DataFrame(
@@ -174,6 +175,23 @@ end
     @test_throws ErrorException fit_model(
         ms, dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
     )
+
+    # an explicit start is checked as in a single fit: not with `ignore_model_bounds`, not
+    # where a constant replaces it, and up to the rounding of an estimate at a bound
+    ms1 = NoLimits.Multistart(n_draws_used = 1, progress = false)
+    first_start(a; ignore = false, kwargs...) = first(
+        NoLimits.get_multistart_starts(
+            fit_model(
+                ms1, dm, NoLimits.MLE(; ignore_model_bounds = ignore, optim_kwargs = (maxiters = 2,));
+                theta_0_untransformed = (; a = a), kwargs...
+            )
+        )
+    ).a
+    @test first_start(1.5; ignore = true) == 1.5
+    @test first_start(2.0; constants = (; a = 2.0)) == 2.0
+    @test first_start(1.0 + 1.0e-9) == 1.0 + 1.0e-9
+    @test_throws r"Value a in theta_0_untransformed is 1.1, outside" first_start(1.1)
+    @test_throws r"Value a in theta_0_untransformed is NaN" first_start(NaN; ignore = true)
 end
 
 @testset "Multistart default sampling respects bounds" begin
@@ -492,14 +510,16 @@ end
     starts = NoLimits.get_multistart_starts(res)
     @test length(starts) == 4
     @test any(s -> s.v != starts[1].v, starts[2:end])
-    # LHS keeps the correlation of a multivariate normal
+    # LHS keeps the correlation of a multivariate normal, and of the logs of a log-normal
     using LinearAlgebra, Statistics
-    ms_c = NoLimits.Multistart(
-        dists = (; v = MvNormal(zeros(3), [1.0 0.95 0.0; 0.95 1.0 0.0; 0.0 0.0 1.0])),
-        n_draws_requested = 401, n_draws_used = 10, sampling = :lhs
-    )
-    st = NoLimits._multistart_initials(dm, ms_c)
-    @test cor([s.v[1] for s in st[2:end]], [s.v[2] for s in st[2:end]]) > 0.9
+    d = MvNormal(zeros(3), [1.0 0.95 0.0; 0.95 1.0 0.0; 0.0 0.0 1.0])
+    for (dist, f) in ((d, identity), (MvLogNormal(d), log))
+        ms_c = NoLimits.Multistart(
+            dists = (; v = dist), n_draws_requested = 401, n_draws_used = 10, sampling = :lhs
+        )
+        st = NoLimits._multistart_initials(dm, ms_c)
+        @test cor([f(s.v[1]) for s in st[2:end]], [f(s.v[2]) for s in st[2:end]]) > 0.9
+    end
 end
 
 @testset "Multistart Wishart VCV (LHS fallback)" begin
