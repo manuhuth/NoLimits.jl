@@ -264,13 +264,29 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
             log(0.04 * 0.02 * sum(prior[j, k] * exp(sum(logpdf.(Normal.(x1[j] .+ x2[k] .* di.t, θg.s), di.y))) for j in eachindex(x1), k in eachindex(x2)))
         end
         @test NoLimits.ghq_marginal(dm_gam, θg; level = 15) ≈ exact atol = 1.0e-3
-        for (method, marginal) in (
-                (NoLimits.GHQuadrature(; level = 5), θ -> NoLimits.ghq_marginal(dm_gam, θ; level = 5)),
-                (NoLimits.Laplace(), θ -> NoLimits.laplace_marginal(dm_gam, θ)),
+        # Both marginals on the whole line, one with an estimated location and scale.
+        fx_t = @Model fx_gam begin
+            @fixedEffects begin
+                a = nothing
+                m = RealNumber(0.3)
+                b = RealNumber(0.5, scale = :log)
+            end
+            @randomEffects begin
+                D = RandomEffect(
+                    Copulas.SklarDist(Copulas.FrankCopula(2, 3.0), (Normal(0.0, 0.8), m + b * TDist(4.0))); column = :ID
+                )
+            end
+        end
+        dm_t = DataModel(fx_t, df_re; primary_id = :ID, time_col = :t)
+        for (dm, method, marginal) in (
+                (dm_gam, NoLimits.GHQuadrature(; level = 5), (dm, θ) -> NoLimits.ghq_marginal(dm, θ; level = 5)),
+                (dm_gam, NoLimits.Laplace(), NoLimits.laplace_marginal),
+                (dm_t, NoLimits.GHQuadrature(; level = 3), (dm, θ) -> NoLimits.ghq_marginal(dm, θ; level = 3)),
             )
-            v, gr = NoLimits.objective_and_gradient(method, dm_gam, θg)
-            @test v ≈ marginal(θg) rtol = 1.0e-8
-            @test collect(gr) ≈ FiniteDifferences.grad(fdm, x -> marginal(ComponentArray(x, getaxes(θg))), collect(θg))[1] rtol = 1.0e-4
+            θ = NoLimits.get_params(dm; scale = :untransformed)
+            v, gr = NoLimits.objective_and_gradient(method, dm, θ)
+            @test v ≈ marginal(dm, θ) rtol = 1.0e-8
+            @test collect(gr) ≈ FiniteDifferences.grad(fdm, x -> marginal(dm, ComponentArray(x, getaxes(θ))), collect(θ))[1] rtol = 1.0e-4
         end
         res_g = fit_model(
             dm_gam, NoLimits.MCMC(; turing_kwargs = (n_samples = 5, n_adapt = 4, progress = false)); rng = Xoshiro(3)

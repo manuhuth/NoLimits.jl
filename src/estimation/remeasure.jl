@@ -229,8 +229,7 @@ _marginal_transport(m::Distributions.AffineDistribution{<:Any, Distributions.Con
 # The random effect `dist` with the level info `info` has support ℝ^d.
 function _re_unbounded(dist, info)
     marg = _re_marginals(dist)
-    marg === nothing ||
-        return all(d -> Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf, marg)
+    marg === nothing || return all(d -> _re_unbounded(d, info), marg)
     # by value: a Dual scale times Inf has NaN partials, which ForwardDiff's == compares
     dist isa Distributions.ContinuousUnivariateDistribution &&
         return _laplace_value(Distributions.minimum(dist)) == -Inf && _laplace_value(Distributions.maximum(dist)) == Inf
