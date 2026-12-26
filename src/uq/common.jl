@@ -316,7 +316,8 @@ end
 # Returns (extended_names_n, extended_est_n, extended_draws_n, extended_intervals_n)
 # or nothing if no stickbreak/stickbreakrows parameters are active.
 # Appends derived last-probability entries for ProbabilityVector and
-# derived last-column entries for DiscreteTransitionMatrix.
+# derived last-column entries for DiscreteTransitionMatrix. `active_idx` holds the positions of the
+# active coordinates among the free ones: Wald UQ also holds those at a limit of their scale.
 function _extend_natural_stickbreak(
         fe::FixedEffects,
         free_names::Vector{Symbol},
@@ -324,27 +325,23 @@ function _extend_natural_stickbreak(
         active_kinds::AbstractVector,
         est_n::Vector{Float64},
         draws_n::Union{Nothing, Matrix{Float64}},
-        intervals_n::Union{Nothing, UQIntervals}
+        intervals_n::Union{Nothing, UQIntervals};
+        active_idx::Vector{Int} = findall(_active_mask_for_free(fe, free_names))
     )
     has_sb = any(k -> k == :stickbreak || k == :stickbreakrows, active_kinds)
     has_sb || return nothing
 
     spec_map = _spec_map(fe)
-    params_nt = get_params(fe)
     θt = get_θ0_transformed(fe)
 
     # Build parameter -> contiguous range in active array
     param_active_ranges = Dict{Symbol, UnitRange{Int}}()
-    active_pos = 0
+    pos = 0
     for name in free_names
-        p = getfield(params_nt, name)
-        spec = spec_map[name]
-        v = getproperty(θt, name)
-        n_t = v isa Number ? 1 : length(vec(v))
-        if p.calculate_se
-            param_active_ranges[name] = (active_pos + 1):(active_pos + n_t)
-            active_pos += n_t
-        end
+        len = length(getproperty(θt, name))
+        k = findall(in((pos + 1):(pos + len)), active_idx)
+        pos += len
+        0 < len == length(k) && (param_active_ranges[name] = first(k):last(k))
     end
 
     level = intervals_n !== nothing ? intervals_n.level : 0.95
@@ -357,8 +354,7 @@ function _extend_natural_stickbreak(
     draw_cols = Vector{Float64}[]
 
     for name in free_names
-        p = getfield(params_nt, name)
-        !p.calculate_se && continue
+        haskey(param_active_ranges, name) || continue
         spec = spec_map[name]
         rng = param_active_ranges[name]
 
