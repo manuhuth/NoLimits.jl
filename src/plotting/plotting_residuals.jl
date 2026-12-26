@@ -105,6 +105,7 @@ const _ResidualCell = Union{
     ismissing(v) && return missing
     if v isa AbstractArray
         all(ismissing, v) && return missing
+        all(x -> x isa Union{Missing, Number}, v) || return missing    # a set of state labels
         return _narrow_components(
             Union{Missing, Float64}[ismissing(x) ? missing : Float64(x) for x in vec(v)]
         )
@@ -318,6 +319,7 @@ function _compute_mv_residual_metrics(
     )
 end
 
+# `y_raw`: the cell as the likelihood reads it, for state labels, which need not be numbers.
 function _compute_residual_metrics(
         dist,
         y::_ResidualCell,
@@ -325,12 +327,13 @@ function _compute_residual_metrics(
         fitted_stat,
         randomize_discrete::Bool,
         cdf_fallback_mc::Int,
-        rng::AbstractRNG
+        rng::AbstractRNG,
+        y_raw = y
     )
     if dist isa CoarsedObservedStatesMarkovModel
         # A set-valued cell is one observation with no fitted value or ordering (#483).
         @info "get_residuals: fitted values and PIT/quantile/raw/Pearson residuals are undefined for set-valued (coarsed) observations; only logscore is reported." maxlog = 1
-        ls = (:logscore in residual_list) && y isa AbstractVector ? -Float64(logpdf(dist, y)) : missing
+        ls = (:logscore in residual_list) && !_obs_is_missing(y_raw) ? -Float64(logpdf(dist, y_raw)) : missing
         return (
             fitted = missing, pit = missing, res_quantile = missing,
             res_raw = missing, res_pearson = missing, logscore = ls,
@@ -406,8 +409,9 @@ function _compute_residual_metrics(
 
     logscore = missing
     if :logscore in req
-        if !ismissing(y) && applicable(logpdf, dist, y)
-            ls = -Float64(logpdf(dist, y))
+        ys = dist isa _ObservedStatesMarkovModel ? y_raw : y
+        if !ismissing(ys) && applicable(logpdf, dist, ys)
+            ls = -Float64(logpdf(dist, ys))
             # `Inf` is a real score for an impossible observation; only `NaN` means failure.
             isnan(ls) || (logscore = ls)
         end
@@ -557,7 +561,8 @@ For HMM / observed-states outcomes every column is an **emission-level** quantit
 forward-filtered mixture distribution, not a hidden-state summary: `fitted` is the mixture
 mean (for a Bernoulli emission, a probability near the mixture average, not a state
 probability), and `pit`/`res_*` are the usual mixture-distribution residuals, which for a
-discrete outcome sit on the CDF steps. Use [`plot_hidden_states`](@ref) or
+discrete outcome sit on the CDF steps. For observed states whose labels are not numbers only
+`logscore` is reported; `y`, `fitted` and the other residuals are `missing`. Use [`plot_hidden_states`](@ref) or
 `posterior_hidden_states` for state-level diagnostics.
 """
 function get_residuals(
@@ -697,7 +702,7 @@ function get_residuals(
                     for d in 1:n_draws
                         met = _compute_residual_metrics(
                             dists_by_draw[d][j], yval, residual_list, fitted_stat,
-                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed)
+                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed), yvals[j]
                         )
                         fitted_vals[d] = met.fitted
                         pit_vals[d] = met.pit
@@ -825,7 +830,7 @@ function get_residuals(
 
                     met = _compute_residual_metrics(
                         dist, yval, residual_list, fitted_stat,
-                        randomize_discrete, cdf_fallback_mc, rng
+                        randomize_discrete, cdf_fallback_mc, rng, yvals[j]
                     )
                     push!(
                         rows,
