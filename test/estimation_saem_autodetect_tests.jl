@@ -365,6 +365,14 @@ end
     θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
     upd, _ = NoLimits.saem_closed_form_mstep(dm, NoLimits.saem_sufficient_statistics(dm, θ0, draws), nothing, θ0, 1.0)
     @test upd.Ω ≈ S2 rtol = 1.0e-6
+    # Second component in small units: every variance got at least 1.5e-8 on top. One without
+    # variation still leaves Ω positive definite.
+    for c in (1.0e-6, 0.0)
+        d = [NoLimits.RandomEffectPosteriorSample(NoLimits.get_draws(d) .* [1, c], nothing, nothing, :mcmc) for d in draws]
+        Ω = NoLimits.saem_closed_form_mstep(dm, NoLimits.saem_sufficient_statistics(dm, θ0, d), nothing, θ0, 1.0)[1].Ω
+        @test isposdef(Ω)
+        c > 0 && @test Ω ./ [1 c; c c^2] ≈ S2 rtol = 1.0e-5
+    end
     for re0 in ((η = DataFrame(ID = [:A, :B], η_1 = E, η_2 = F),), (η = DataFrame(ID = [:A, :B], η_2 = F, η_1 = E),))
         r = fit_model(dm, m1; re_0 = re0, store_eb_modes = false)
         Ω = NoLimits.get_params(r; scale = :untransformed).Ω

@@ -919,6 +919,53 @@ end
     @test !isapprox(gamma[:, 1], posterior_hidden_states(dists[1], 1); atol = 1.0e-6)
 end
 
+@testset "SAEM closed form: only HMM parameters with statistics are announced" begin
+    # The transition matrix of a multivariate HMM and emissions without a Baum–Welch update were
+    # announced too, and one of them switched off the updates of all HMM outcomes.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            P = DiscreteTransitionMatrix([0.8 0.2; 0.3 0.7])
+            q = RealVector([0.2, 0.7, 0.3, 0.6]; scale = fill(:logit, 4))
+            m = RealVector([0.0, 2.0, 1.0, 3.0])
+            r = RealVector([0.2, 0.7, 0.3, 0.6]; scale = fill(:logit, 4))
+            Q = ContinuousTransitionMatrix([-0.2 0.2; 0.3 -0.3])
+            v = RealVector([0.2, 0.7]; scale = fill(:logit, 2))
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            qm = reshape(q, 2, 2)
+            mm = reshape(m, 2, 2)
+            rr = reshape(r, 2, 2)
+            y1 ~ MVDiscreteTimeDiscreteStatesHMM(P, ntuple(k -> ntuple(j -> Bernoulli(qm[k, j]), 2), 2), Categorical([0.5, 0.5]))
+            y2 ~ MVDiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], ntuple(k -> ntuple(j -> Normal(mm[k, j], 1.0), 2), 2), Categorical([0.5, 0.5]))
+            y3 ~ MVContinuousTimeDiscreteStatesHMM([-0.2 0.2; 0.3 -0.3], ntuple(k -> ntuple(j -> Bernoulli(rr[k, j]), 2), 2), Categorical([0.5, 0.5]), 1.0)
+            y4 ~ ContinuousTimeDiscreteStatesHMM(Q, (Bernoulli(v[1]), Bernoulli(v[2])), Categorical([0.5, 0.5]), 1.0)
+            z ~ Normal(η, 1.0)
+        end
+    end
+    bits = [[0, 1], [1, 1], [0, 0], [1, 0], [1, 1], [0, 1]]
+    df = DataFrame(ID = repeat(1:2; inner = 3), t = repeat(0.0:2.0, 2), y1 = bits, y2 = [float(b) for b in bits], y3 = bits, y4 = first.(bits), z = [0.1, 0.4, -0.2, 0.3, 0.0, 0.6])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    el = NoLimits.saem_closed_form_eligibility(dm)
+    @test issetequal(el.closed_form, [:q, :Q, :ω]) && issetequal(el.numerical, [:P, :m, :r, :v])
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    draws = [NoLimits.RandomEffectPosteriorSample([0.3 -0.2], nothing, nothing, :mcmc) for _ in 1:2]
+    upd, _ = NoLimits.saem_closed_form_mstep(dm, NoLimits.saem_sufficient_statistics(dm, θ, draws), nothing, θ, 1.0)
+    @test issetequal(keys(upd), el.closed_form)
+    # q against the enumeration of the state paths, with both items as one outcome of four values
+    q = reshape(collect(θ.q), 2, 2)
+    joint(k) = DiscreteNonParametric(0:3, vec([1 - q[k, 1], q[k, 1]] * [1 - q[k, 2] q[k, 2]]))
+    d = DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (joint(1), joint(2)), Categorical([0.5, 0.5]))
+    γ = reduce(hcat, [_saem_exact_discrete_hmm_gamma([d, d, d], [b[1] + 2b[2] for b in bits[rows]]) for rows in (1:3, 4:6)])
+    @test reshape(collect(upd.q), 2, 2) ≈ γ * reduce(vcat, transpose.(bits)) ./ sum(γ; dims = 2)
+end
+
 @testset "SAEM builtin_stats HMM emission handles fully missing rows (regression)" begin
     res = fit_model(
         _SAEM_HMM2_DM_MISSING,
