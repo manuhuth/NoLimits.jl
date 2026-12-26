@@ -448,7 +448,7 @@ from the corresponding `NPFParameter` in `@fixedEffects`.
 
 The `@randomEffects` block is typically used inside `@Model`.
 """
-macro randomEffects(block, declared = ())
+macro randomEffects(block, declared = (), called = ())
     RuntimeGeneratedFunctions.init(__module__)
     re_names, dist_exprs, columns = _parse_random_effects(block)
     dist_exprs_rewritten = _rewrite_npf_calls.(dist_exprs)
@@ -508,7 +508,7 @@ macro randomEffects(block, declared = ())
         [
             s
                 for s in call_syms
-                if !(
+                if s in called || !(
                     isdefined(Base, s) || isdefined(Distributions, s) ||
                     isdefined(@__MODULE__, s)
                 )

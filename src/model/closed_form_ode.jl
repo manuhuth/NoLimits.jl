@@ -778,7 +778,7 @@ SciMLBase.successful_retcode(::ClosedFormLinearSolution) = true
 
 Shared closed-form solve for all consumers (fit / plotting / simulation / SAEM).
 Extracts the (constant) linear system exactly from the out-of-place RHS —
-`b = f(0)` and `A[:, j] = f(eⱼ) − b` — keeping θ/η at a single Dual level (the
+`b = f(0)` and `A[:, j] = (f(h eⱼ) − b) / h` — keeping θ/η at a single Dual level (the
 probes are plain `Float64`). `mode` selects the per-state scalar form
 (`:diagonal`) or the matrix-exponential action (`:linear`). `events` (an
 `EventCallbacks` or `nothing`) splits the trajectory into event-free
@@ -812,7 +812,7 @@ end
 
 _cf_finite(x) = all(v -> isfinite(ForwardDiff.value(v)), x)
 
-# The linear system at time `t`: `b = f(0)`, `A[a, j] = f(e_{idxs[j]})[idxs[a]] - b[a]`. For a
+# The linear system at time `t`: `b = f(0)`, `A[a, j] = (f(h e_{idxs[j]})[idxs[a]] - b[a]) / h`. For a
 # self-contained subset the excluded states are zero in the probe (they don't feed in).
 function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
     m = length(idxs)
@@ -820,13 +820,17 @@ function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
     b_full = f(e, compiled, t)
     T = promote_type(eltype(b_full), X)
     b = T[b_full[i] for i in idxs]
+    # Beside a large `b` a unit probe would lose the digits of A. With a subset h stays small, because
+    # the other equations need not be defined at a large state.
+    bmax = maximum(v -> abs(_primal(v)), b; init = 1.0)
+    h = exp2(ceil(log2(m == n ? bmax : max(1.0, bmax / 2^20))))
     A = Matrix{T}(undef, m, m)
     for j in 1:m
         fill!(e, 0.0)
-        e[idxs[j]] = 1.0
+        e[idxs[j]] = h
         col = f(e, compiled, t)
         for a in 1:m
-            @inbounds A[a, j] = col[idxs[a]] - b_full[idxs[a]]
+            @inbounds A[a, j] = (col[idxs[a]] - b_full[idxs[a]]) / h
         end
     end
     return A, b

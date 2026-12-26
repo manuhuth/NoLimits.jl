@@ -148,9 +148,9 @@ Each statement must be an assignment `name = expr`. The right-hand side may refe
 
 A variable name resolves from constant covariates, random effects and fixed effects first,
 then from a global of the calling module, then from a NoLimits global. A function name in
-call position resolves from model functions and helper functions only, except a name
-NoLimits also sees: that calls the NoLimits function, or the calling module's function if
-the module defines the name differently (its own `norm`).
+call position resolves from the model functions and helper functions of the `@Model`. Another
+name must be one that NoLimits sees: it calls the NoLimits function, or the calling module's
+function if the module defines the name differently (its own `norm`).
 
 The symbols `t` and `ξ` are forbidden (pre-DE variables are time-constant).
 DE state names are rejected by `@Model`: pre-DE variables are computed before the ODE is
@@ -161,7 +161,7 @@ are available inside `@DifferentialEquation` and `@initialDE`.
 
 Mutating operations trigger a warning since they may break some reverse-mode AD backends.
 """
-macro preDifferentialEquation(block, declared = ())
+macro preDifferentialEquation(block, declared = (), called = ())
     RuntimeGeneratedFunctions.init(__module__)
     names, exprs, lines = _parse_prede(block)
     call_syms = Set{Symbol}()
@@ -184,7 +184,7 @@ macro preDifferentialEquation(block, declared = ())
         [
             s
                 for s in call_syms
-                if !(
+                if s in called || !(
                     isdefined(Base, s) || isdefined(Distributions, s) ||
                     isdefined(@__MODULE__, s)
                 )

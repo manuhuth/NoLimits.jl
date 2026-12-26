@@ -877,22 +877,25 @@ end
         end
         @DifferentialEquation begin
             D(x) ~ ifelse(T1 < t < T2, 200.0, 0.0) - 0.1 * x
+            D(w) ~ ifelse(14.3 < t < 14.35, 200.0, 0.0) - 0.1 * w
             D(z) ~ -0.1 * z^p
         end
         @initialDE begin
             x = 0.0
+            w = 0.0
             z = -2.0
         end
         @formulas begin
-            y ~ Normal(sum(x(nodes)) / 2 + z(t), σ)
+            y ~ Normal(sum(x(nodes)) / 2 + w(t) + z(t), σ)
         end
     end
-    # an input of 10 between 10.3 and 10.35, and z^2 = 4 - 0.2 t
+    # inputs of 10 between 10.3 and 10.35 and between 14.3 and 14.35, and z^2 = 4 - 0.2 t
     x(t) = t < 10.3 ? 0.0 : 2000 * (1 - exp(-0.005)) * exp(-0.1 * (t - 10.35))
     ts = [1.0, 4.0, 8.0, 12.0, 16.0]
     nodes = [[t - 0.5, t] for t in ts]
-    y = [sum(x, n) / 2 - sqrt(4 - 0.2 * t) for (n, t) in zip(nodes, ts)]
+    y = [sum(x, n) / 2 + x(t - 4) - sqrt(4 - 0.2 * t) for (n, t) in zip(nodes, ts)]
     dm = DataModel(model, DataFrame(; ID = 1, t = ts, nodes, y); primary_id = :ID, time_col = :t)
+    @test NoLimits.get_tstops(get_individual(dm, 1)) == [14.3, 14.35]
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
     @test NoLimits.loglikelihood(dm, θ, ComponentArray()) ≈ 5 * logpdf(Normal(0.0, 0.1), 0.0) rtol = 1.0e-3
     @test simulate_data(dm; noise = false).y ≈ y rtol = 1.0e-3
