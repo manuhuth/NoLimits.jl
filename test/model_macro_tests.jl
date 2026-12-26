@@ -990,6 +990,101 @@ end
     )
 end
 
+@testset "Model blocks mean what the same Julia code means" begin
+    model = @Model begin
+        @fixedEffects begin
+            b = RealNumber(0.5)
+            k0 = RealNumber(0.3)
+            a0 = RealNumber(0.2)
+            _v = RealNumber(0.4)
+            σ = RealNumber(1.0)
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(3), [b^abs(i - j) for i in 1:3, j in 1:3]); column = :ID)
+        end
+        @preDifferentialEquation begin
+            pd = sum(u * v for u in 1:2, v in 1:3) * b
+            pl = let b = b * 2
+                b + 1
+            end
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -0.01 * sum([i, j][n] for i in 1:2, j in 1:2, n in 1:2) * sum(b for b in [b, b]) * x1
+            D(x2) ~ -x2
+        end
+        @initialDE begin
+            x1 = sum(i * j for i in 1:2, j in 1:2)
+            x2 = 1.0
+        end
+        @formulas begin
+            m = [b, 2b, 3b]
+            blk = begin
+                k0 = k0 * t
+                exp(k0)
+            end
+            acc = begin
+                a0 += t
+                a0
+            end
+            dbl = sum(i * j * t for i in 1:2, j in 1:3)
+            nest = sum(i * j for i in 1:2 for j in i:2) * t
+            brd = sum(exp.(m) .* t)
+            idx = m[end - 1] * t + sum(m[1:(end - 1)] .* t)
+            dob = sum(m) do q
+                q * t
+            end
+            tr = try
+                log(m[1] - 1.0)
+            catch
+                0.0
+            end + t
+            named = _v * t + x
+            y ~ Normal(x1(t) + pd + pl + blk + acc + dbl + nest + brd + idx + dob + tr + named, σ)
+        end
+    end
+
+    ts, xs, ys, η = [0.5, 1.0], [2.0, 3.0], [30.0, 60.0], [0.1, -0.2, 0.3]
+    dm = DataModel(model, DataFrame(ID = [1, 1], t = ts, x = xs, y = ys); primary_id = :ID, time_col = :t)
+    function reference(b)
+        m = [b, 2b, 3b]
+        mu(t, x) = 9 * exp(-0.24 * b * t) + 18b + (2b + 1) + exp(0.3 * t) + (0.2 + t) + 18t + 7t +
+            sum(exp.(m)) * t + (m[2] + m[1] + m[2]) * t + sum(m) * t + t + 0.4 * t + x
+        Σ = [b^abs(i - j) for i in 1:3, j in 1:3]
+        return logpdf(MvNormal(zeros(3), Σ), η) + sum(logpdf.(Normal.(mu.(ts, xs), 1.0), ys))
+    end
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    ηc = ComponentArray(η = η)
+    @test NoLimits.complete_data_loglikelihood(dm, 1, θ, ηc) ≈ reference(0.5) rtol = 1.0e-5
+
+    base = set_solver_config(model; kwargs = (; abstol = 1.0e-10), closed_form = :off)
+    ext = @Model base begin
+        @DifferentialEquation begin
+            D(x2) ~ nothing
+        end
+        @initialDE begin
+            x2 = nothing
+        end
+    end
+    @test get_de_states(ext.de.de) == [:x1]
+    @test get_solver_config(ext) == get_solver_config(base)
+    @test_throws "removes nothing" @Model base begin
+        @fixedEffects begin
+            nope = nothing
+        end
+    end
+    @test_throws "reserved" get_formulas_builders(
+        @formulas(
+            begin
+                y ~ Normal(prede, 1.0)
+            end
+        ); fixed_names = [:prede]
+    )
+end
+
 @testset "Model macro hygiene" begin
     fixed = :outer_fixed
     random = :outer_random

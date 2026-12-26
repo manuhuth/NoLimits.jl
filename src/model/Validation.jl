@@ -114,9 +114,10 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         end
         # Named-tuple keys and `let` targets are not free.
         return _nl_collect_free_syms!(out, ex.args[2], bound)
-    elseif ex.head == :let
-        inner = union(bound, _macro_scope_bound(ex))
-        foreach(a -> _nl_collect_free_syms!(out, a, inner), ex.args)
+    elseif ex.head in (:let, :generator)
+        for (part, local_names) in _nl_scoped_parts(ex)
+            _nl_collect_free_syms!(out, part, union(bound, local_names))
+        end
         return out
     elseif ex.head == :kw && length(ex.args) == 2
         return _nl_collect_free_syms!(out, ex.args[2], bound)
@@ -142,16 +143,6 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
             _nl_collect_bound_syms!(inner, iter.args[1])
         end
         return _nl_collect_free_syms!(out, ex.args[2], inner)
-    elseif ex.head == :generator || ex.head == :comprehension ||
-            ex.head == :typed_comprehension
-        inner = copy(bound)
-        for a in ex.args[2:end]
-            _nl_collect_bound_syms!(inner, a)
-        end
-        for a in ex.args
-            _nl_collect_free_syms!(out, a, inner)
-        end
-        return out
     end
     for a in ex.args
         _nl_collect_free_syms!(out, a, bound)

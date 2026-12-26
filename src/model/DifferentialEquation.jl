@@ -1343,6 +1343,15 @@ function _de_rewrite_all(
         # Rewrite the body only; parameters shadow model variables.
         inner = setdiff(var_syms, _macro_scope_bound(ex))
         return Expr(:->, ex.args[1], _de_rewrite_all(ex.args[2], state_map, inner, fun_syms))
+    elseif ex.head == :generator
+        # Loop variables shadow model variables and states, not in the iterators.
+        bound = _macro_scope_bound(ex)
+        inner = setdiff(var_syms, bound)
+        states = filter(p -> !(p.first in bound), state_map)
+        spec(a) = a.head == :filter ?
+            Expr(:filter, _de_rewrite_all(a.args[1], states, inner, fun_syms), map(spec, a.args[2:end])...) :
+            Expr(:(=), a.args[1], _de_rewrite_all(a.args[2], state_map, var_syms, fun_syms))
+        return Expr(:generator, _de_rewrite_all(ex.args[1], states, inner, fun_syms), map(spec, ex.args[2:end])...)
     elseif ex.head == :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head == :tuple
         # broadcast call `f.(args...)`: rewrite the arguments; `f` is a function
@@ -1609,24 +1618,6 @@ function _de_collect_dotted_call_bases(ex, out::Set{Symbol})
     end
     for arg in ex.args
         _de_collect_dotted_call_bases(arg, out)
-    end
-    return out
-end
-
-# Symbols used inside index expressions (`x[N]`, `x[1:(N - 1)]`); `_macro_collect_var_symbols`
-# only descends into the indexed object. `end`/`begin` are index keywords.
-function _de_collect_index_symbols(ex, out::Set{Symbol})
-    ex isa Expr || return out
-    if ex.head == :ref
-        for arg in ex.args[2:end]
-            _macro_collect_var_symbols(arg, out)
-            _de_collect_index_symbols(arg, out)
-        end
-        _de_collect_index_symbols(ex.args[1], out)
-        return out
-    end
-    for arg in ex.args
-        _de_collect_index_symbols(arg, out)
     end
     return out
 end
@@ -1955,7 +1946,6 @@ macro DifferentialEquation(block, declared = ())
         _macro_collect_property_bases(ex, prop_syms)
         _de_collect_time_calls(ex, time_call_syms)
         _de_collect_dotted_call_bases(ex, dotted_bases)
-        _de_collect_index_symbols(ex, var_syms)
         _de_collect_dotcalls(ex, call_syms, var_syms, dotcall_fns)
     end
     # `f.(args)`: `f` is a function, not a variable
