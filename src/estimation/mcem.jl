@@ -284,6 +284,10 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `convergence_window::Int = 20`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests, so the earliest possible stop is
   iteration `convergence_window + consecutive_params - 1`.
+  A fit whose drift tests pass is converged only if the score check of [`SAEM`](@ref) puts the
+  estimate close to the maximum of the likelihood (`get_notes(res).score_check`, `score_checks`,
+  `not_converged`). The check does not change the estimate.
+  With more than 30 free coordinates the drift tests decide alone.
 - `ebe_optimizer`, `ebe_optim_kwargs`, `ebe_adtype`, `ebe_grad_tol`: EBE inner optimizer.
 - `ebe_multistart_n`, `ebe_multistart_k` (default 1), `ebe_multistart_max_rounds`,
   `ebe_multistart_sampling`: multistart settings for EBE mode computation.
@@ -2461,6 +2465,20 @@ function _fit_model(
     # Reconstruct final parameter estimates from the last full θu
     θ_hat_u = θu_last
     θ_hat_t = transform(θ_hat_u)
+    louis_map = _LouisThetaMap(axs_free, θ_const_t, axs_full, free_names, inv_transform)
+    # Slow EM steps pass the drift tests far from the maximum, so the score at the estimate decides.
+    window_converged, score_check = converged, nothing
+    score_checks = @NamedTuple{iter::Int, outcome::Symbol, draws::Int}[]
+    chk = converged ? _mcem_score_check(
+            dm, dm_s, batch_infos, θ_hat_t, louis_map, const_cache, fit_bounds,
+            _MCEMDraws(method.e_step, prev_use_mcmc === true, re_types, proposal_blocks), batch_rngs, re_names,
+            last_params, length(diag.Q_hist), penalty, fit_extra; ode_args, ode_kwargs, serialization
+        ) : nothing
+    if chk !== nothing
+        score_check = chk.sc
+        converged = _saem_score_passed(score_check)
+        push!(score_checks, _saem_score_record(length(diag.Q_hist), chk, converged))
+    end
     # the spreads that the closed form would update, whether or not this fit uses it
     spreads = filter(
         !in(keys(constants)), collect(
@@ -2503,6 +2521,22 @@ function _fit_model(
         ) - _em_offset(penalty, fit_extra)(θ)
     end
     converged &= isempty(limit_fails)
+    not_converged = String[]   # why `converged` is false
+    if !converged
+        finish === nothing || push!(
+            not_converged, finish.converged ? "the final Laplace fit does not count: a standard deviation is at its lower limit" : finish.why
+        )
+        isempty(limit_fails) || push!(not_converged, "$(join(limit_fails, ", ")) stands at a limit of its scale, but the likelihood rises away from it")
+        window_converged || push!(not_converged, "the stopping test did not pass within maxiters")
+        if !isempty(score_checks)
+            d, k = score_check === nothing ? (NaN, 1) : findmax(score_check.distance)
+            why = score_check === nothing ? "gives no usable result, as when EM is very slow" :
+                "puts $(_flat_names_for_free(fe, free_names)[k]) about $(round(d; sigdigits = 2)) standard errors from the maximum of the likelihood (Monte Carlo sd up to $(round(maximum(score_check.mc_sd); sigdigits = 2)))"
+            push!(not_converged, "the score check at iteration $(score_checks[end].iter) $why")
+            isempty(limit_fails) &&
+                @warn "MCEM: the iterates passed the stopping test at iteration $(score_checks[end].iter), but the score check $why. The fit is marked as not converged; compare with `laplace_finish = true` or another estimator. `rtol_theta = 0` and `atol_theta = 0` run all `maxiters` iterations."
+        end
+    end
 
     # See the SAEM driver: a non-finite Q is reported as-is so the objective always
     # belongs to the returned parameters; the count records how often it happened.
@@ -2546,7 +2580,7 @@ function _fit_model(
     elseif method.louis === :deferred || (finish_moved && method.louis === :online)
         louis_deferred = _LouisDeferred(
             (;
-                map = _LouisThetaMap(axs_free, θ_const_t, axs_full, free_names, inv_transform),
+                map = louis_map,
                 names = copy(free_names), batch_rngs = deepcopy(batch_rngs), chains = deepcopy(last_params),
                 proposal_blocks = deepcopy(proposal_blocks), use_mcmc = prev_use_mcmc === true,
                 re_types = re_types, iter = length(diag.Q_hist) + 1, constants_re = constants_re,
@@ -2558,16 +2592,13 @@ function _fit_model(
         _louis_note(:deferred)
     else
         louis_st = _louis_init(
-            dm, batch_infos,
-            _LouisThetaMap(axs_free, θ_const_t, axs_full, free_names, inv_transform),
-            const_cache, Vector{Float64}(collect(θ_hat_t[free_names]));
+            dm, batch_infos, louis_map, const_cache, Vector{Float64}(collect(θ_hat_t[free_names]));
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
             segments = _LOUIS_MC_SEGMENTS
         )
         smp_l, ws_l = if method.louis === :posterior
             _mcem_louis_draws(
-                dm_s, batch_infos, θ_hat_u, const_cache,
-                louis_st.cache isa Vector ? louis_st.cache[1] : louis_st.cache,
+                dm_s, batch_infos, θ_hat_u, const_cache, louis_st.cache, serialization,
                 method.e_step, prev_use_mcmc === true, batch_rngs, re_names, re_types,
                 last_params, proposal_blocks, method.louis_draws, length(diag.Q_hist) + 1; burn = louis_burn
             )
@@ -2610,7 +2641,11 @@ function _fit_model(
             diagnostics_every = method.diagnostics_every,
             louis = louis_note,
             louis_deferred = louis_deferred,
+            score_check = score_check === nothing ? nothing :
+                (; coords = _flat_names_for_free(fe, free_names), score_check.distance, score_check.mc_sd),
+            score_checks = score_checks,
             laplace_finish = _em_finish_note(finish),
+            not_converged = not_converged,
             at_limit = _em_at_limit("MCEM", fe, θ_hat_t, free_names),
         )
     )

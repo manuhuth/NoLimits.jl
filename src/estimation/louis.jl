@@ -784,13 +784,13 @@ end
 
 # MCEM louis_draws: fresh draws at θ̂ from copies of the per-batch RNGs and sampler state.
 function _mcem_louis_draws(
-        dm_s::DataModel, batch_infos, θu, const_cache, cache, e_step, use_mcmc::Bool,
+        dm_s::DataModel, batch_infos, θu, const_cache, ll_cache, serialization, e_step, use_mcmc::Bool,
         batch_rngs, re_names, re_types, last_params, proposal_blocks, n_draws::Int, iter::Int; burn::Int = 0
     )
     nb = length(batch_infos)
     smp = Vector{Matrix{Float64}}(undef, nb)
     ws = use_mcmc ? nothing : Vector{Vector{Float64}}(undef, nb)
-    for bi in 1:nb
+    _saem_foreach_batch(dm_s, ll_cache, nb, serialization) do bi, cache
         info = batch_infos[bi]
         rng = copy(batch_rngs[bi])
         if get_n_b(info) == 0
@@ -819,6 +819,41 @@ function _mcem_louis_draws(
     return smp, ws
 end
 
+# The E-step of MCEM in the place of the SAEM sampler, for `_saem_score_check`.
+struct _MCEMDraws{E, R, P}
+    e_step::E
+    use_mcmc::Bool
+    re_types::R
+    proposal_blocks::P
+end
+function _saem_louis_postfit!(
+        st, dm::DataModel, dm_s::DataModel, batch_infos, θu, x::Vector{Float64}, const_cache,
+        m::_MCEMDraws, tkwargs, batch_rngs, re_names, warm_start, last_params,
+        nc::Int, serialization, n_iter::Int, iter::Int; burn::Int = 0
+    )
+    smp, ws = _mcem_louis_draws(
+        dm_s, batch_infos, θu, const_cache, st.cache, serialization, m.e_step, m.use_mcmc,
+        batch_rngs, re_names, m.re_types, last_params, m.proposal_blocks, n_iter, iter + 1; burn
+    )
+    return _louis_average!(st, dm, batch_infos, x, bi -> eachcol(smp[bi]), bi -> ws === nothing ? nothing : ws[bi], serialization)
+end
+
+# The final score check of SAEM (`_saem_score_check`) for an MCEM fit whose iterates passed the drift
+# tests. No result does not count as converged: nearly all information is missing then, and EM is very slow.
+@once function _mcem_score_check(
+        dm::DataModel, dm_s::DataModel, batch_infos, θt::ComponentArray, map::_LouisThetaMap, const_cache, bounds,
+        e_step::_MCEMDraws, batch_rngs, re_names, last_params, iter::Int, penalty, extra; ode_args, ode_kwargs, serialization
+    )
+    x = Vector{Float64}(collect(θt[map.free_names]))
+    length(x) <= _SAEM_SCORE_MAX_COORDS || return nothing
+    st = _louis_init(dm, batch_infos, map, const_cache, x; ode_args, ode_kwargs, serialization, segments = _LOUIS_MC_SEGMENTS)
+    return _saem_score_check(
+        st, θt, map.free_names, map.inv_transform, bounds.lb, bounds.ub, dm, dm_s, batch_infos, const_cache,
+        e_step, nothing, batch_rngs, re_names, last_params, 1, serialization, iter; retries = true,
+        offset = isempty(keys(penalty)) && extra === nothing ? nothing : _em_offset(penalty, extra) ∘ map
+    )
+end
+
 # louis = :deferred (#642): the :posterior phase of a finished fit, run at the first Wald
 # compute_uq that uses it. The state holds copies of the fit's final chains and per-batch
 # streams, so the result is bitwise that of :posterior; `note` caches it.
@@ -836,13 +871,10 @@ _louis_deferred_draws!(m::_SAEMLike, st, s, dm, batch_infos, const_cache, θu, x
 )
 
 function _louis_deferred_draws!(m::_MCEMLike, st, s, dm, batch_infos, const_cache, θu, x)
-    smp, ws = _mcem_louis_draws(
-        _sampling_dm(dm), batch_infos, θu, const_cache, st.cache isa Vector ? st.cache[1] : st.cache,
-        m.e_step, s.use_mcmc, s.batch_rngs, get_re_names(get_random(get_model(dm))), s.re_types,
-        s.chains, s.proposal_blocks, m.louis_draws, s.iter; s.burn
-    )
-    return _louis_average!(
-        st, dm, batch_infos, x, bi -> eachcol(smp[bi]), bi -> ws === nothing ? nothing : ws[bi], s.serialization
+    return _saem_louis_postfit!(
+        st, dm, _sampling_dm(dm), batch_infos, θu, x, const_cache,
+        _MCEMDraws(m.e_step, s.use_mcmc, s.re_types, s.proposal_blocks), nothing, s.batch_rngs,
+        get_re_names(get_random(get_model(dm))), true, s.chains, 1, s.serialization, m.louis_draws, s.iter - 1; s.burn
     )
 end
 

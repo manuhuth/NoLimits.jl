@@ -71,6 +71,11 @@
   - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
     prevents convergence, unless the likelihood rises away from the limit;
     `get_notes(res).at_limit` names it.
+- `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
+  maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
+  `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and
+  `get_notes(res).not_converged` gives the reason. The estimates are unchanged. Where the check gives no
+  result, a right estimate can also be marked as not converged.
 - The first `compute_uq` after a `Laplace` or `FOCEI` fit compiles less code, in particular for models
   with occasions, where it uses the same split of the random effects as the fit (#753).
 - `Laplace` and `FOCEI` name the individuals whose log-density is nearly flat at the mode of the random

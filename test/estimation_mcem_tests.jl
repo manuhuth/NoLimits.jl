@@ -115,11 +115,30 @@ end
             progress = false
         )
     )
-    @test NoLimits.get_converged(res)
-    @test 5 <= res.result.iterations < 30
+    @test res.result.iterations == 5
+    @test only(NoLimits.get_notes(res).score_checks).iter == 5   # the score check decides `converged`
     diag = res.result.notes.diagnostics
     @test isnan(diag.drift_θ[1])  # window not yet full
     @test isfinite(diag.drift_θ[end])
+end
+
+@testset "MCEM slow EM steps are not convergence" begin
+    # A penalty switches the centering of `a` off, and with precise data EM then hardly moves it.
+    rng, n = Xoshiro(3), 6
+    b, ids = 0.5 .* randn(rng, n), repeat(1:n, inner = 4)
+    df = DataFrame(ID = ids, t = repeat(0.0:3.0, n), y = 3 .+ b[ids] .+ 0.02 .* randn(rng, 4n))
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"passed the stopping test at iteration \d+, but the score check") match_mode = :any fit_model(
+        dm, NoLimits.MCEM(; progress = false); penalty = (; a = 1.0e-8)
+    )
+    @test abs(NoLimits.get_params(res; scale = :untransformed).a - mean(df.y)) > 1
+    @test !NoLimits.get_converged(res)
+    notes = NoLimits.get_notes(res)
+    @test first(notes.score_checks).iter < 100 && !isempty(notes.not_converged)
+
+    ok = fit_model(_MCEM_CF_DM, NoLimits.MCEM(; progress = false))
+    @test NoLimits.get_converged(ok) && isempty(NoLimits.get_notes(ok).not_converged)
+    @test maximum(NoLimits.get_notes(ok).score_check.distance) <= 0.75
 end
 
 @testset "MCEM no early stop before drift window fills" begin
