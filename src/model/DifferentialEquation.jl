@@ -1481,7 +1481,11 @@ _de_is_comparison(ex, ops = _DE_ORDER) = ex.head === :call && length(ex.args) ==
 function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
     ex isa Expr || return ex
     # loop variables and arguments hide parameters of the same name
-    ex.head in (:->, :generator) && (var_syms = setdiff(var_syms, _macro_scope_bound(ex)))
+    if ex.head in (:->, :generator)
+        bound = _macro_scope_bound(ex)
+        :t in bound && return ex   # `t` is not the time in here
+        var_syms = setdiff(var_syms, bound)
+    end
     if ex.head === :comparison && :t in ex.args   # T1 < t < T2
         c = ex.args
         ex = foldl((l, r) -> Expr(:&&, l, r), [Expr(:call, c[i + 1], c[i], c[i + 2]) for i in 1:2:(length(c) - 2)])

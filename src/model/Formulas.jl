@@ -386,10 +386,10 @@ function _formulas_rewrite_all(ex, fun_syms::Set{Symbol})
     end
 end
 
-# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value:
+# Built through `_outcome_dist` so a Dual probability (or Poisson rate) is range-checked on its primal value:
 # `X(...)`, `Distributions.X(...)`, `X.(...)` and `map`/`broadcast(X, ...)` (#593). Calls
 # with keyword arguments keep the user's `check_args`.
-const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Categorical, :MixtureModel)
+const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Poisson, :Categorical, :MixtureModel)
 
 _is_prob_ctor(f) = f isa Symbol ? f in _PROB_CHECKED_DISTS :
     f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode &&

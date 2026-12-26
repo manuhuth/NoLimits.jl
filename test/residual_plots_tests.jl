@@ -1181,6 +1181,10 @@ end
     pit = [NoLimits._pit_from_dist(d, 0.0; rng = rng) for _ in 1:4000]
     @test all(0 .<= pit .<= mass)
     @test sum(pit) / length(pit) ≈ mass / 2 atol = 0.01
+    # the end of the support that is not a censoring bound has no mass
+    d0 = MixtureModel([censored(Normal(-1.0, 1.0); upper = 0.0), censored(Exponential(1.0); upper = 5.0)], [0.5, 0.5])
+    @test NoLimits._pit_mass(d0, 0.0) ≈ cdf(Normal(), -1.0) / 2
+    @test NoLimits._pit_from_dist(censored(Uniform(0.0, 1.0); lower = 0.3), 1.0; rng = rng) == 1.0
 end
 
 @testset "random-effect panels name the grouping column of the effect" begin

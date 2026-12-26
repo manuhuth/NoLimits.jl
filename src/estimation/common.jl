@@ -8122,14 +8122,14 @@ end
 @inline _outcome_logpdf(d::Poisson{<:ForwardDiff.Dual}, y) =
     iszero(y) && iszero(_primal(d.λ)) ? -d.λ : logpdf(d, y)
 
-# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Categorical and
+# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Poisson, Categorical and
 # MixtureModel (its weights, #604) through here (`_PROB_CHECKED_DISTS`). Float64 arguments
 # take the plain constructor; with Duals the argument check runs on the primal values (same
 # DomainError as Float64) and is skipped on the Duals, whose lexicographic order rejects a
 # saturated p = Dual(1.0, +ε).
 @inline _outcome_dist(D, args...) = D(args...)
 @inline function _outcome_dist(
-        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Categorical}},
+        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Poisson}, Type{Categorical}},
         args...
     )
     _any_dual(args...) || return D(args...)
@@ -8159,7 +8159,7 @@ struct _OutcomeCtor{D} end
 
 @inline function _fast_logpdf(dist::Poisson, y)
     λ = dist.λ
-    λ >= 0 || return -Inf
+    _primal(λ) >= 0 || return -Inf
     y < 0 && return -Inf
     y_int = floor(Int, y)
     y_int == y || return -Inf

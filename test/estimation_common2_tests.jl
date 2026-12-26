@@ -1300,6 +1300,8 @@ end
         (Binomial, x -> (3, 1 - sat(x)), 0, 3ε),
         (NegativeBinomial, x -> (2.0, sat(x)), 0, 2ε),
         (Categorical, x -> ([sat(x), 1 - sat(x)],), 1, ε),
+        (Poisson, x -> (1 - sat(x),), 0, ε),   # rate 0 with a negative partial
+        (Poisson, x -> (1 - sat(x),), 1, nothing),
         (Geometric, x -> (sat(x),), 2, nothing),
         (Geometric, x -> (sat(x),), 0, ε),
     )

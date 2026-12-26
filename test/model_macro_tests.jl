@@ -1104,6 +1104,17 @@ end
         )
     )
     @test get_de_f(de)([1.0], pc, 0.6) == [1.5]
+    # and one named `t` is not the time
+    de_t = @DifferentialEquation begin
+        D(x1) ~ sum((t > b) * 1.0 for t in T) + sum(t -> (t > b) * 1.0, T) - b * x1
+    end
+    pc_t = get_de_compiler(de_t)(
+        (;
+            fixed_effects = ComponentArray(b = 0.5, T = [0.4, 0.8]), random_effects = ComponentArray(), constant_covariates = (;),
+            varying_covariates = (;), helpers = (;), model_funs = (;), preDE = (;),
+        )
+    )
+    @test [get_de_f(de_t)([1.0], pc_t, t) for t in (0.3, 0.9)] == [[1.5], [1.5]]
 
     base = set_solver_config(model; kwargs = (; abstol = 1.0e-10), closed_form = :off)
     ext = @Model base begin

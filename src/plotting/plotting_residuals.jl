@@ -194,7 +194,7 @@ end
 
 # Discrete outcomes, and censored ones at a censoring bound (where pdf is the bound's mass).
 _pit_point_mass(dist, y) = dist isa DiscreteDistribution ||
-    (dist isa Distributions.Censored && (y == minimum(dist) || y == maximum(dist)))
+    (dist isa Distributions.Censored && (y == dist.lower || y == dist.upper))   # the support can end elsewhere, without mass
 _pit_point_mass(dist::Distributions.AbstractMixtureModel, y) = dist isa DiscreteDistribution ||
     any(c -> _pit_point_mass(c, y), Distributions.components(dist))
 

@@ -839,11 +839,14 @@ end
 
 # An edge of the support can come back from the transformed scale just outside it
 # (`exp(log(10.0)) > 10.0`), and a Dual on the edge with an outward seed compares as outside
-# (`_edge_inside`); the density is 0 there. Such a value is shifted just inside the edge, which
-# keeps its derivative.
+# (`_edge_inside`); the density is 0 there. On the edge itself the derivative can be NaN
+# (`Gamma(1, 2)` at 0). Such a value is shifted just inside the edge, which keeps its derivative.
+_ad_finite(x::Real) = isfinite(x)
+_ad_finite(x::ForwardDiff.Dual) = _ad_finite(ForwardDiff.value(x)) && all(_ad_finite, ForwardDiff.partials(x).values)
+
 function _logprior_eval(prior::UnivariateDistribution, val::Real)
     lp = logpdf(prior, val)
-    _primal(lp) == -Inf || return lp
+    _ad_finite(lp) && return lp
     x = float(_primal(val))
     for (edge, s) in zip(_edge_support(prior), (-1, 1))
         isfinite(edge) && isapprox(x, edge; rtol = 1000 * eps(typeof(x))) && _edge_density_finite(prior, edge) &&
@@ -855,7 +858,7 @@ end
 # The same for each element of a product of univariate priors.
 function _logprior_eval(prior::MultivariateDistribution, val::AbstractVector)
     lp = logpdf(prior, val)
-    _primal(lp) == -Inf || return lp
+    _ad_finite(lp) && return lp
     ps = _element_priors(prior)
     return ps === nothing ? lp : oftype(lp, sum(map(_logprior_eval, ps, val)))
 end

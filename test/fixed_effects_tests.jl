@@ -537,6 +537,11 @@ end
     p32 = truncated(Normal(5.0f0, 5.0f0), 0.1f0, 10.0f0)
     @test NoLimits._logprior_eval(p32, nextfloat(10.0f0)) === logpdf(p32, prevfloat(10.0f0))
     @test ForwardDiff.derivative(x -> NoLimits._logprior_eval(p32, x), 10.0f0) ≈ -0.2f0
+    # a finite density on the edge with a NaN derivative
+    for (pr, e, d) in ((Gamma(1.0, 2.0), 0.0, -0.5), (Chisq(2.0), 0.0, -0.5), (Beta(1.0, 3.0), 0.0, -2.0), (Beta(3.0, 1.0), 1.0, 2.0)), s in (1, -1)
+        @test ForwardDiff.derivative(x -> NoLimits._logprior_eval(pr, e + s * x), 0.0) ≈ s * d
+        @test ForwardDiff.gradient(x -> NoLimits._logprior_eval(product_distribution([pr, Normal()]), x), [e, 1.0]) ≈ [d, -1.0]
+    end
 end
 
 @testset "_param_spec for :logit RealNumber" begin
