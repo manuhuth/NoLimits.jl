@@ -406,6 +406,20 @@ function _model_colliding_helpers(helpers_expr)
     return names
 end
 
+# The other names that a model calls as functions: dynamic covariates (`length(t)`) and the
+# `function_name` of a parameter. The blocks get these to put them before Base and NoLimits names.
+_model_function_names!(names, ex) = names
+function _model_function_names!(names, ex::Expr)
+    if ex.head === :kw && ex.args[1] === :function_name
+        ex.args[2] isa QuoteNode && push!(names, ex.args[2].value)
+    elseif ex.head === :(=) && ex.args[2] isa Expr && ex.args[2].head === :call &&
+            _macro_call_name(ex.args[2].args[1]) === :DynamicCovariate
+        push!(names, ex.args[1])
+    end
+    foreach(a -> _model_function_names!(names, a), ex.args)
+    return names
+end
+
 _rename_helper_calls(ex, ::Set{Symbol}) = ex
 function _rename_helper_calls(ex::Expr, names::Set{Symbol})
     args = map(a -> _rename_helper_calls(a, names), ex.args)
@@ -957,10 +971,14 @@ macro Model(block)
         _block_line_key(ln) for ex in (fixed_expr, cov_expr, random_expr, prede_expr)
             if ex !== nothing for ln in _block_body(ex).args
     )
+    funs = _model_function_names!(Set{Any}(), fixed_expr)
+    # a covariate only if an equation calls it with `t`, so that `max(x, 0.0)` stays the function of Base
+    timed = _de_collect_time_calls(de_expr, Set{Symbol}())
+    de_funs = union(funs, intersect(_model_function_names!(Set{Any}(), cov_expr), timed))
     random_block, prede_block, de_block, initial_block =
-        map((random_block, prede_block, de_block, initial_block)) do blk
+        map((random_block, prede_block, de_block, initial_block), (funs, funs, de_funs, funs)) do blk, called
         blk = _model_rename_helper_calls(blk, helper_clash)
-        blk isa Expr && blk.head == :macrocall ? Expr(:macrocall, blk.args..., declared) : blk
+        blk isa Expr && blk.head == :macrocall ? Expr(:macrocall, blk.args..., declared, called) : blk
     end
 
     helpers_var = gensym(:helpers)

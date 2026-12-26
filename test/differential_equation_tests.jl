@@ -1,6 +1,7 @@
 using Test
 using NoLimits
 using ComponentArrays
+using ForwardDiff
 using SciMLStructures
 
 struct DEContext
@@ -216,6 +217,54 @@ end
     @test get_de_f(de_filt)([2.0], pc_filt, 0.0) ≈ [-2.6]
 end
 
+_de_context(; kw...) = DEContext(ComponentArray(; kw...), ComponentArray(), (;), (;), (;), (;), (;))
+
+@testset "DifferentialEquation state names" begin
+    # Every name is free for a state, also in a signal and with element-wise equations.
+    de = @DifferentialEquation begin
+        r(t) = vars * p / sol
+        D(vars) ~ -k * vars
+        D(sol) ~ k * vars - p
+        D(funs) ~ r(t)
+        D(p) ~ funs
+        D(pc) ~ pc
+    end
+    pc = get_de_compiler(de)(_de_context(k = 0.5))
+    du = zeros(5)
+    get_de_f!(de)(du, [1.0, 2.0, 3.0, 4.0, 5.0], pc, 0.0)
+    @test du == get_de_f(de)([1.0, 2.0, 3.0, 4.0, 5.0], pc, 0.0) == [-0.5, -3.5, 2.0, 3.0, 5.0]
+    @test get_de_accessors_builder(de)(FakeSol(), pc).r(0.5) == 1.5 * 4.5 / 2.5
+    de_el = @DifferentialEquation begin
+        D(p) ~ -k * p
+        D(x[1]) ~ p
+        D(x[2]) ~ x[1]
+    end
+    pc_el = merge(get_de_compiler(de_el)(_de_context(k = 0.5)), (; states = (p = 1, x = 2:3)))
+    @test get_de_f(de_el)([2.0, 3.0, 4.0], pc_el, 0.0) == [-1.0, 2.0, 3.0]
+end
+
+@testset "DifferentialEquation signals read after the solve" begin
+    # Read at the switching time itself, a signal follows its comparison. FakeSol: x1 = t + 1.
+    de_sig = @DifferentialEquation begin
+        side(t) = (t > T1) + 2 * (t >= T1) + 4 * (t < T1) + 8 * (t <= T1) + 16 * (T1 < t) + 32 * (T1 <= t) + 64 * (T1 > t) + 128 * (T1 >= t)
+        window(t) = ifelse(T1 <= t < T2, 1.0, 0.0)
+        lg(t) = log(x1 - 1.5)
+        bad(t) = asin(x1 + 5)
+        D(x1) ~ log(x1) - side(t)
+    end
+    side(t) = (t > 1.0) + 2 * (t >= 1.0) + 4 * (t < 1.0) + 8 * (t <= 1.0) + 16 * (1.0 < t) + 32 * (1.0 <= t) + 64 * (1.0 > t) + 128 * (1.0 >= t)
+    for T1 in (1.0, ForwardDiff.Dual(1.0, 1.0), ForwardDiff.Dual(1.0, -1.0))
+        pc_sig = get_de_compiler(de_sig)(_de_context(; T1, T2 = 2.0))
+        acc = get_de_accessors_builder(de_sig)(FakeSol(), pc_sig)
+        @test [acc.side(t) for t in (0.5, 1.0, 1.5)] == side.([0.5, 1.0, 1.5])
+        @test [acc.window(t) for t in (0.5, 1.0, 1.5, 2.0, 2.5)] == [0.0, 1.0, 1.0, 0.0, 0.0]
+        # The log of zero is -Inf as in @formulas, but finite in an equation, which also does not
+        # evaluate the signals that it does not read.
+        @test acc.lg.([0.0, 0.5, 1.5]) == [-Inf, -Inf, 0.0]
+        @test isfinite(get_de_f(de_sig)([0.0], pc_sig, 0.0)[1])
+    end
+end
+
 @testset "DifferentialEquation tunable random effects" begin
     de = @DifferentialEquation begin
         D(x1) ~ a + η1
@@ -234,4 +283,18 @@ end
     pη = build_de_params(de, θ; random_effects = η, tunable = :η)
     valsη, _, _ = SciMLStructures.canonicalize(SciMLStructures.Tunable(), pη)
     @test length(valsη) == length(η)
+    # New values, also dual numbers in one of the two parts, give a struct of the same kind.
+    for q in (p, pθ, pη)
+        v0, repack, _ = SciMLStructures.canonicalize(SciMLStructures.Tunable(), q)
+        for new in (repack, v -> SciMLStructures.replace(SciMLStructures.Tunable(), q, v))
+            rhs(v) = get_de_f(de)([0.0], new(v), 0.0)[1]
+            @test rhs(v0 .+ 1) == 1.5 + length(v0)
+            @test ForwardDiff.gradient(rhs, v0) == ones(length(v0))
+            @test ForwardDiff.gradient(v -> sum(collect(new(v))), v0) == ones(length(v0))
+        end
+    end
+    de0 = @DifferentialEquation begin
+        D(x1) ~ a
+    end
+    @test eltype(build_de_params(de0, θ)) == Float64
 end

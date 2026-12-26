@@ -93,7 +93,7 @@ another right-hand side of the block uses.
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.
 """
-macro initialDE(block, declared = ())
+macro initialDE(block, declared = (), called = ())
     names, exprs = _parse_initialde(block)
     call_syms = Set{Symbol}()
     var_syms = Set{Symbol}()
@@ -136,7 +136,7 @@ macro initialDE(block, declared = ())
         [
             s
                 for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || s in caller_funs
+                if s in called || !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || s in caller_funs
         ]
     )
     var_syms = _macro_filter_var_syms(var_syms)
@@ -196,18 +196,10 @@ function get_initialde_builder(
     )
     ordered_exprs = [expr_by_name[s] for s in state_names]
 
-    call_syms = Set(i.ir.call_syms)
+    fun_syms = Set(i.ir.call_syms)
     var_syms = Set(i.ir.var_syms)
     prop_syms = Set(i.ir.prop_syms)
     globals = Dict{Symbol, Expr}(g.args[3].value => g for g in i.ir.globals)
-
-    fun_syms = Set(
-        [
-            s
-                for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || haskey(globals, s)
-        ]
-    )
 
     # `sym in prop_syms` is decidable at generation time — emit the chosen branch
     # directly. (The old code carried the membership test into the generated function
