@@ -1056,7 +1056,7 @@ function fit_model(ms::Multistart, dm::DataModel, methods::Union{FittingMethod, 
         end
     end
     if isempty(results_ok)
-        msgs = unique(first(sprint(showerror, e), 300) for e in errors_err)
+        msgs = unique(first(sprint(showerror, e isa MethodChainError ? e.cause : e), 300) for e in errors_err)
         error("All $(n_starts) multistart runs failed. Distinct errors:\n" * join(msgs, "\n"))
     end
     isempty(errors_err) ||

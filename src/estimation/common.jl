@@ -4863,6 +4863,8 @@ end
 # "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
 # `kwargs...`, so their keywords are checked against the extension implementations.
 @once function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+    any(a -> a isa FittingMethod, args) &&
+        throw(ArgumentError("Several methods that run one after the other are passed as a tuple, e.g. fit_model(dm, (SAEM(), Laplace()))."))
     method isa Union{Laplace, FOCEI, Pooled, PooledMap} || _check_re_correlation(dm, nameof(typeof(method)))
     m = _base_method(method)
     f = m isa GHQuadrature ? _fit_model_scalar :

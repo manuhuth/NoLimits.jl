@@ -1035,6 +1035,14 @@ end
     zero_sd = NoLimits.build_fit_result(dm, laplace, NoLimits.ComponentArray(a = 0.3, σ = 0.2, ω = 0.0); objective = 0.0)
     start = @test_logs (:warn, r"ω is at the edge") NoLimits._stage_start(dm, zero_sd, laplace, NamedTuple())
     @test collect(start) == [0.3, 0.2, 0.4]
+    # nor from a value that a prior of the next method excludes (the density of 1e200 underflows to 0)
+    dm_p = fx_nore_prior_dm()
+    excluded = NoLimits.build_fit_result(dm_p, NoLimits.MLE(), NoLimits.ComponentArray(a = 1.0e200, b = 0.3, σ = 0.5); objective = 0.0)
+    start = @test_logs (:warn, r"a is at the edge .* or outside its prior") NoLimits._stage_start(dm_p, excluded, NoLimits.MAP(), NamedTuple())
+    @test collect(start) == [0.2, 0.3, 0.5]
+    @test NoLimits._stage_start(dm_p, excluded, NoLimits.MLE(), NamedTuple()).a == 1.0e200
+    # methods without the parentheses of a tuple
+    @test_throws r"passed as a tuple" fit_model(dm, saem, laplace)
     # a stage that fails while it runs keeps the finished fits
     err = NoLimits.MethodChainError(2, :Laplace, FitResult[r1], ErrorException("boom"))
     @test occursin(r"stage 2 \(Laplace\).*boom.*theta_0_untransformed = \(a = "s, sprint(showerror, err))

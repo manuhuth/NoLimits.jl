@@ -7,7 +7,7 @@ const _MethodChain = Union{Tuple, AbstractVector}
 _method_or_chain(m::FittingMethod) = m
 function _method_or_chain(methods::_MethodChain)
     if isempty(methods) || !all(m -> m isa FittingMethod, methods)
-        got = isempty(methods) ? "nothing" : join((m isa FittingMethod ? _stage_name(m) : repr(m; context = :limit => true) for m in methods), ", ")
+        got = isempty(methods) ? "nothing" : join((m isa FittingMethod ? _stage_name(m) : string(nameof(typeof(m))) for m in methods), ", ")
         hint = any(m -> m isa Multistart, methods) ?
             " Put `Multistart` around the whole chain: fit_model(Multistart(...), dm, (SAEM(), Laplace()))." : ""
         throw(ArgumentError("A chain of methods is a non-empty tuple or vector of fitting methods, e.g. (SAEM(), Laplace()); got $(got).$(hint)"))
@@ -48,7 +48,8 @@ end
 
 # The estimate of a stage as the start of `method`. `_validate_theta_0` would stop the chain at a value
 # outside the declared bounds (`ignore_model_bounds`, a posterior mean), which moves to the bound, and
-# at one without a finite transformed value (a standard deviation of 0), which starts afresh.
+# at one without a finite transformed value (a standard deviation of 0), which starts afresh, as does one
+# that a prior of the next method excludes.
 @once function _stage_start(dm::DataModel, res::FitResult, method, constants)
     θ = copy(get_params(res; scale = :untransformed))
     m, fe = _base_method(method), get_fixed(get_model(dm))
@@ -63,6 +64,7 @@ end
             alone = copy(declared)
             setproperty!(alone, n, v)
             _validate_theta_0(dm, alone; check_bounds = false)
+            (m isa Union{MAP, PooledMap, MCMC} || method isa BayesVEM) && logprior(fe, alone) == -Inf && error("outside the prior")
         catch err
             err isa InterruptException && rethrow()
             setproperty!(θ, n, getproperty(declared, n))
@@ -76,7 +78,7 @@ end
     isempty(moved) ||
         @warn "The estimate of $(join(moved, ", ")) lies outside the declared bounds; $(_stage_name(method)) starts at the bound."
     isempty(reset) ||
-        @warn "The estimate of $(join(reset, ", ")) is at the edge of its range (e.g. a variance of 0), where $(_stage_name(method)) cannot start; it starts from the value in @fixedEffects."
+        @warn "The estimate of $(join(reset, ", ")) is at the edge of its range (e.g. a variance of 0) or outside its prior, where $(_stage_name(method)) cannot start; it starts from the value in @fixedEffects."
     return θ
 end
 

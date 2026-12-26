@@ -104,14 +104,15 @@ want, for example `SAEM` followed by `Laplace` for its marginal likelihood and W
 never chained by default.
 
 - Keywords go to every method; `theta_0_untransformed`, `pooled_init` and `re_0` go to the first only.
-- The settings of all methods are checked before the first one runs.
+- The settings of all methods are checked before the first one runs. A few errors, for example when every parameter is held constant, only show when the method starts.
 - Do not compare the objectives of the stages: different methods minimize different functions.
 - `get_converged` refers to the last method. The convergence of the others is in the notes.
 - If a later method fails, the error holds the finished fits:
   `try ... catch err; err.results; end`.
-- After `MCMC` or `VI`, the next method starts from the posterior mean.
-- An estimate from which no method can start, such as a standard deviation of exactly 0, goes back to its
-  value in `@fixedEffects`, with a warning. An estimate close to such an edge is used as it is, and like any
+- After `MCMC`, `VI` or `BayesVEM`, the next method starts from the mean of the (variational) posterior.
+- An estimate outside the declared bounds moves to the bound. One from which the next method cannot start, such
+  as a standard deviation of exactly 0 or a value that a prior excludes, goes back to its value in
+  `@fixedEffects`. Both give a warning. An estimate close to such an edge is used as it is, and like any
   start there it can make the next method stop early, so check `get_converged`.
 - `Multistart`, `fit_cv` and `store_compiled` also accept a chain. `MiniBatch` wraps single methods inside it.
 
