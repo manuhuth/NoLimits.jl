@@ -1463,6 +1463,13 @@ function objective_and_gradient(method::FittingMethod, dm::DataModel, θ::Compon
     )
 end
 
+for f in (:fit_fixed_effects, :fit_laplace_family)
+    @eval $f(::DataModel, ::_MethodChain, args...; kwargs...) =
+        throw(ArgumentError($("$(f) takes one method. A chain of methods is fitted with fit_model.")))
+end
+objective_and_gradient(::_MethodChain, args...; kwargs...) =
+    throw(ArgumentError("objective_and_gradient takes one method, not a chain of methods."))
+
 # ── Laplace / FOCEI: the shared analytic kernel ───────────────────────────────
 
 _dev_curvature(::Laplace) = ExactHessianCurvature()

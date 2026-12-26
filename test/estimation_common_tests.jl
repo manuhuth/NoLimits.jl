@@ -1018,6 +1018,10 @@ end
     @test_throws r"around the whole chain" fit_model(dm, (saem, NoLimits.Multistart()))
     @test_throws r"MLE" fit_model(dm, (saem, NoLimits.MLE()))
     @test_throws r"takes one method" NoLimits.fit_method(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.fit_fixed_effects(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.fit_laplace_family(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.objective_and_gradient((saem, laplace), dm, NoLimits.get_params(r1; scale = :untransformed))
+    @test_throws r"takes one method" NoLimits.uq_family((saem, laplace))
     @test_throws r"MiniBatch takes one method" NoLimits.MiniBatch((saem, laplace))
     @test_throws r"^ArgumentError: SAEM: lb/ub name" fit_model(dm, (laplace, NoLimits.SAEM(; lb = (; zz = 1.0))))
     # a stage cannot start from a standard deviation of 0

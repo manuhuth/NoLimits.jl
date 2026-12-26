@@ -31,6 +31,7 @@ uq_family(::VEM) = :wald_re
 uq_family(::BayesVEM) = :chain
 uq_family(::MCMC) = :chain
 uq_family(::VI) = :chain
+uq_family(::_MethodChain) = throw(ArgumentError("uq_family takes one method. The result of a chain of methods is the fit of the last one, so pass that method."))
 
 # The leverage correction is derived for the likelihood alone: no weights, priors, penalties.
 function _check_cr_fit(res::FitResult, vcov::Symbol, penalty)
