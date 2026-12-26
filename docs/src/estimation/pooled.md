@@ -257,7 +257,8 @@ Inside [`Multistart`](multistart.md) the pre-fit runs once per starting point. P
 custom `Pooled`/`PooledMap` instance instead of `true` for full control of the pre-fit, and
 use `fit_options_pooled_init` to override its keywords. The warm start requires random
 effects and is not available when the fitted method is itself `Pooled`/`PooledMap`; a
-failing pre-fit warns and falls back to the unmodified start.
+failing pre-fit warns and falls back to the unmodified start. The pre-fit gives no warning about
+held parameters that matter at its optimum, because the main fit estimates them.
 
 The pre-fit is a local optimisation from the initial values, and the main fit continues from
 its result without comparing it with the original start. In models with first-order
