@@ -324,6 +324,17 @@ end
     return _bij_log_jac_forward(Val(s), z)
 end
 
+# Prior log-density of a proposal, which can lie outside the support: some densities (`InverseGamma`)
+# raise an error there instead of giving -Inf.
+function _amh_logpdf(dist, v)
+    return try
+        logpdf(dist, v)
+    catch err
+        _is_numeric_error(err) || rethrow()
+        -Inf
+    end
+end
+
 # ---------------------------------------------------------------------------
 # Initial proposal covariance from prior distribution
 # ---------------------------------------------------------------------------
@@ -641,7 +652,7 @@ function _amh_fill_ll!(
                 dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, block.re_name))
             end
             v = _re_value_from_b(re_info, level_id, b)
-            re_lp[lp_idx] = (v === nothing) ? 0.0 : Float64(logpdf(dist, v))
+            re_lp[lp_idx] = (v === nothing) ? 0.0 : Float64(_amh_logpdf(dist, v))
         end
     end
 
@@ -744,7 +755,7 @@ function _amh_step!(
                 dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, block.re_name))
             end
             η_for_lp = get_is_scalar(re_info) ? b[first(r)] : b[r]
-            new_re_lp = Float64(logpdf(dist, η_for_lp))
+            new_re_lp = Float64(_amh_logpdf(dist, η_for_lp))
             old_re_lp = state.re_lp[lp_idx]
             delta_re = new_re_lp - old_re_lp
 
