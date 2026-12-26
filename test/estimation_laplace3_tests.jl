@@ -319,6 +319,12 @@ end
     for method in (NoLimits.Laplace(), NoLimits.FOCEI())   # reference: integral on a grid
         @test NoLimits.objective_and_gradient(method, in_units(d, 1.0), θ_in(1.0))[1] ≈ -14.12915 atol = 1.0e-3
     end
+    # only oral doses determine f / v alone: a long ridge that leaves the box at f = 1. Reference: the
+    # expansion at the mode integrated over the box on a grid
+    for (y, value) in (([118.6, 87.96, 65.17, 48.35], -10.55766), ([22.36, 16.8, 11.7, 9.0], -8.34674)), U in (1.0, 1.0e-9)
+        oral = DataFrame(ID = "p1", t = 0.0:3.0, dose = 100.0, oral = 1.0, y = y)
+        @test NoLimits.objective_and_gradient(NoLimits.Laplace(), in_units(oral, U), θ_in(U))[1] ≈ value atol = 1.0e-4
+    end
     # the Fisher curvature of a trust-region search stays the curvature of the log-determinant
     dm = in_units(df[df.oral .== 0, :], 1.0e3)
     trust = NewtonInner(; curvature = FisherInformationCurvature(true), globalization = :trust_region)
