@@ -963,7 +963,8 @@ maps the simplex to `k-1` unconstrained reals.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreak`: reparameterization. Must be in `PROBABILITY_SCALES`.
 - `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
-  distributions matching the length of the probability vector.
+  distributions matching the length of the probability vector. A prior that is not defined on the
+  simplex, such as a vector of `Beta` distributions, is restricted to it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.
@@ -1021,7 +1022,8 @@ stick-breaking transform, yielding `n*(n-1)` unconstrained reals.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreakrows`: reparameterization. Must be in `TRANSITION_SCALES`.
-- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size, restricted to transition
+  matrices, or `Priorless()`. [`MCMC`](@ref) needs `sampler = :bayesvem` for it, and [`VI`](@ref) rejects it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.
@@ -1090,7 +1092,8 @@ and is not an independent free parameter.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :lograterows`: reparameterization. Must be in `RATE_MATRIX_SCALES`.
-- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size, restricted to transition
+  matrices, or `Priorless()`. [`MCMC`](@ref) needs `sampler = :bayesvem` for it, and [`VI`](@ref) rejects it.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
   other parameters are conditional on it, not marginal.

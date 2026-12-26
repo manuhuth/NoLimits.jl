@@ -285,6 +285,7 @@ function NoLimits._vi_fit_impl(
         error("VI requires at least one sampled parameter. Leave at least one fixed effect free.")
     end
     NoLimits._require_all_priors(priors, free_names, "VI")
+    NoLimits._check_transition_matrix_priors(fe, free_names, "VI")
     # The rotation of a block of 3 or more dimensions is restricted by a -Inf wall (#561),
     # which a Gaussian variational family on the linked space cannot represent.
     for pr in values(NoLimits._turing_priors(fe, free_names))

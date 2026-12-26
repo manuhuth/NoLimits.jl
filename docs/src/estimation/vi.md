@@ -25,6 +25,7 @@ The following conditions must hold to use `VI`:
 - All free fixed effects must have priors.
 - At least one fixed effect must remain free (not held constant).
 - `penalty` is not supported.
+- `DiscreteTransitionMatrix` and `ContinuousTransitionMatrix` parameters must be held in `constants`, unless their prior is a user-defined distribution on transition matrices.
 
 `VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`, are not enforced; `VI` warns when the prior extends beyond them, and for every eigenvalue bound.
 
