@@ -816,6 +816,12 @@
     variance of zero with `converged = true`, and the empirical Bayes estimates of the other methods
     were wrong as well; the search now also needs a small Newton decrement, which has no units, and
     this includes modes on the edge of a bounded random effect.
+  - `Laplace`, `FOCEI` and the empirical Bayes modes could be wrong by up to a few log-likelihood
+    units, or `-Inf`, for random effects of about 1e-8 or smaller, because the inner solve stopped on
+    a step below `x_abstol = 1e-8`; the Newton decrement must now be small as well.
+  - With a bounded random effect on its edge, `Laplace` could return `-Inf` for a person whose data
+    are far more precise than the population, and the fit then kept its start values; the search
+    along the edge now also passes regions where the curvature is indefinite.
   - `Laplace` and `FOCEI` returned `-Inf`, or a wrong value with a `NaN` gradient, for a random
     effect with a truncated `Exponential` or truncated `Distributions.Laplace` distribution as soon
     as one person had no information on it, for example a placebo person with a random dose effect.
