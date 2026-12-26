@@ -896,6 +896,7 @@ end
     y = [sum(x, n) / 2 + x(t - 4) - sqrt(4 - 0.2 * t) for (n, t) in zip(nodes, ts)]
     dm = DataModel(model, DataFrame(; ID = 1, t = ts, nodes, y); primary_id = :ID, time_col = :t)
     @test NoLimits.get_tstops(get_individual(dm, 1)) == [14.3, 14.35]
+    @test NoLimits._de_literal_times!(Float64[], :((t .>= 14.3) .& (14.35 .> t) .* x)) == [14.3, 14.35]
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
     @test NoLimits.loglikelihood(dm, θ, ComponentArray()) ≈ 5 * logpdf(Normal(0.0, 0.1), 0.0) rtol = 1.0e-3
     @test simulate_data(dm; noise = false).y ≈ y rtol = 1.0e-3

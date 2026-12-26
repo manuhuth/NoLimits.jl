@@ -246,10 +246,10 @@ end
 @testset "DifferentialEquation signals read after the solve" begin
     # Read at the switching time itself, a signal follows its comparison. FakeSol: x1 = t + 1.
     de_sig = @DifferentialEquation begin
+        bad(t) = asin(x1 + 5)
         side(t) = (t > T1) + 2 * (t >= T1) + 4 * (t < T1) + 8 * (t <= T1) + 16 * (T1 < t) + 32 * (T1 <= t) + 64 * (T1 > t) + 128 * (T1 >= t)
         window(t) = ifelse(T1 <= t < T2, 1.0, 0.0)
         lg(t) = log(x1 - 1.5)
-        bad(t) = asin(x1 + 5)
         D(x1) ~ log(x1) - side(t)
     end
     side(t) = (t > 1.0) + 2 * (t >= 1.0) + 4 * (t < 1.0) + 8 * (t <= 1.0) + 16 * (1.0 < t) + 32 * (1.0 <= t) + 64 * (1.0 > t) + 128 * (1.0 >= t)
@@ -258,8 +258,8 @@ end
         acc = get_de_accessors_builder(de_sig)(FakeSol(), pc_sig)
         @test [acc.side(t) for t in (0.5, 1.0, 1.5)] == side.([0.5, 1.0, 1.5])
         @test [acc.window(t) for t in (0.5, 1.0, 1.5, 2.0, 2.5)] == [0.0, 1.0, 1.0, 0.0, 0.0]
-        # The log of zero is -Inf as in @formulas, but finite in an equation, which also does not
-        # evaluate the signals that it does not read.
+        # The log of zero is -Inf as in @formulas, but finite in an equation. Neither a signal nor an
+        # equation evaluates the signals that it does not read (`bad`).
         @test acc.lg.([0.0, 0.5, 1.5]) == [-Inf, -Inf, 0.0]
         @test isfinite(get_de_f(de_sig)([0.0], pc_sig, 0.0)[1])
     end
