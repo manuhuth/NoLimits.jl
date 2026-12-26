@@ -391,6 +391,21 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         end
         ff = v -> lp(Copulas.SklarDist(Copulas.FGMCopula(2, v[1]), (Poisson(v[2]), P2)), [12, 12])
         @test ForwardDiff.gradient(ff, [0.5, 2.0]) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), ff, [0.5, 2.0])[1] rtol = 1.0e-8
+        # Margins off the whole numbers: a cell starts just below y, not at y - 1.
+        half = collect(0:0.5:3)
+        hm = (DiscreteNonParametric(half, [0.1, 0.2, 0.15, 0.25, 0.1, 0.15, 0.05]), DiscreteNonParametric(half, [0.3, 0.1, 0.2, 0.1, 0.1, 0.1, 0.1]))
+        cum(m, k) = sum(pdf.(m, half[1:k]); init = 0.0)
+        frank_cdf(u, v, θ) = -log1p(expm1(-θ * u) * expm1(-θ * v) / expm1(-θ)) / θ
+        frank_cell(i, j, θ) = sum((-1)^(a + b) * frank_cdf(cum(hm[1], i - a), cum(hm[2], j - b), θ) for a in 0:1, b in 0:1)
+        fh = θ -> Copulas.SklarDist(Copulas.FrankCopula(2, θ), hm)
+        @test all(isapprox(exp(lp(fh(5.0), [half[i], half[j]])), frank_cell(i, j, 5.0); rtol = 1.0e-10) for i in 1:7, j in 1:7)
+        @test ForwardDiff.derivative(θ -> lp(fh(θ), [0.5, 2.0]), 5.0) ≈
+            FiniteDifferences.central_fdm(5, 1)(θ -> log(frank_cell(2, 5, θ)), 5.0) rtol = 1.0e-8
+        @test lp(fh(5.0), [0.25, 1.0]) == -Inf
+        @test_throws r"whole numbers" lp(Copulas.SklarDist(Copulas.FrankCopula(2, 5.0), (0.5 * Poisson(2.0), Poisson(3.0))), [1.0, 2.0])
+        # a truncation bound between two counts
+        tr(lo, hi) = Copulas.SklarDist(Copulas.FrankCopula(2, 5.0), (truncated(Poisson(3.0), lo, hi), Poisson(2.0)))
+        @test all(isapprox(lp(tr(0.5, 6.5), y), lp(tr(1, 6), y); rtol = 1.0e-12) for y in ([1, 0], [3, 2], [6, 12]))
         # Classes without an accurate small-cell evaluator are rejected.
         for C in (Copulas.GumbelCopula(3, 2.0), Copulas.FrankCopula(3, 5.0), Copulas.PlackettCopula(5.0), Copulas.ClaytonCopula(3, -0.2))
             @test_throws ArgumentError lp(Copulas.SklarDist(C, ntuple(_ -> P2, length(C))), fill(1, length(C)))
