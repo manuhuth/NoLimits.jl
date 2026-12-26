@@ -157,6 +157,59 @@ end
     return nothing
 end
 
+# The parameters of each optimization of `m`, without those that only the fit itself can tell
+# (parameters that `Pooled` may freeze, closed-form updates), so that no fit that works is rejected.
+_optimized_names(dm, ::Union{MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM}, free, constants, kwargs) = [free]
+function _optimized_names(dm, m::Union{Pooled, PooledMap}, free, constants, kwargs)
+    model = get_model(dm)
+    keep = union(_pooled_structural_syms(model), m.force_free)
+    return [setdiff(free, setdiff(_pooled_re_dist_syms(model), keep))]
+end
+function _optimized_names(dm, m::Union{_SAEMLike, _MCEMLike}, free, constants, kwargs)
+    fe, extra = get_fixed(get_model(dm)), get(kwargs, :extra_objective, nothing)
+    opts = m isa _SAEMLike ? m.saem : _mcem_saem_opts(m)
+    opts.builtin_mean === :none || return Vector{Symbol}[]
+    cfg = _saem_resolve_closed_form_config(
+        dm, opts, extra; label = string(_stage_name(m)), penalty = get(kwargs, :penalty, NamedTuple()),
+        constants, prior_names = _is_em_map(m) ? _em_prior_names(fe, constants) : Symbol[]
+    )
+    closed = m isa _MCEMLike && m.e_step isa MCEM_IS ? Symbol[] : _em_closed_form_targets(cfg)
+    numeric = setdiff(free, closed)
+    extra === nothing || return [numeric]
+    q2 = _partition_q1_q2_names(get_model(dm), free).q2
+    mixture = any(d -> d isa Distributions.AbstractMixtureModel, values(_saem_mixture_dists(dm, get_θ0_untransformed(fe))))
+    return [setdiff(numeric, q2), mixture ? Symbol[] : intersect(numeric, q2)]
+end
+
+# `lb`, `ub` and what the optimizer needs of them, with the function that the methods call.
+@once function _check_stage_bounds(dm::DataModel, o, name, fe, free, constants, kwargs)
+    o isa Union{MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM, Pooled, PooledMap, _SAEMLike, _MCEMLike} || return nothing
+    θt, em = get_θ0_transformed(fe), o isa Union{_SAEMLike, _MCEMLike}
+    groups = _optimized_names(dm, o, free, constants, kwargs)
+    lb, ub = o.lb, o.ub
+    if em
+        lb, ub = _em_named_bounds(lb, θt, free, name), _em_named_bounds(ub, θt, free, name)
+        _em_fit_bounds(fe, free, Symbol[], lb, ub, name)
+    elseif o isa Union{Pooled, PooledMap}
+        lb, ub = _pooled_vector_bound(dm, lb, constants), _pooled_vector_bound(dm, ub, constants)
+        n(names) = sum(k -> length(getproperty(θt, k)), names; init = 0)
+        for (opt, b) in (("lb", lb), ("ub", ub))
+            b isa AbstractVector && !(b isa ComponentArray) || continue
+            n(only(groups)) <= length(b) <= n(free) ||
+                throw(ArgumentError("$(name): $(opt) has $(length(b)) entries but the model has $(n(free)) free parameter coordinate(s)."))
+            return nothing     # one entry for each parameter that is not frozen: only the fit knows them
+        end
+    end
+    for (k, names) in enumerate(groups)
+        isempty(names) || resolve_optimizer_bounds(
+            fe, names, _ca_subset(θt, names), o.optimizer, lb, ub, constants;
+            ignore_model_bounds = !em && o.ignore_model_bounds, allow_bbo = k == 1, method_label = name,
+            prior_support = o isa Union{MAP, PooledMap} || _is_em_map(o)
+        )
+    end
+    return nothing
+end
+
 @once function _check_stage_model(dm::DataModel, m, kwargs::NamedTuple)
     name, fe = string(_stage_name(m)), get_fixed(get_model(dm))
     fail(msg) = throw(ArgumentError("$(name) $(msg)"))
@@ -189,17 +242,7 @@ end
     o isa VEM && _vem_check_optimizer(o.optimizer)
     hasproperty(o, :adtype) && _require_enzyme_backend(o.adtype)
     o isa GHQuadrature && o.adtype isa Optimization.AutoEnzyme && fail("does not support adtype = AutoEnzyme().")
-    # the EM methods and `Pooled` resolve `lb` and `ub` for a part of the free parameters
-    o isa Union{MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM} && !isempty(free) && resolve_optimizer_bounds(
-        fe, free, _ca_subset(get_θ0_transformed(fe), free), o.optimizer, o.lb, o.ub, constants;
-        ignore_model_bounds = o.ignore_model_bounds, method_label = name, prior_support = o isa MAP
-    )
-    if o isa Union{_SAEMLike, _MCEMLike}
-        lb, ub = (_em_named_bounds(b, get_θ0_transformed(fe), free, name) for b in (o.lb, o.ub))
-        _em_fit_bounds(fe, free, Symbol[], lb, ub, name)
-    elseif o isa Union{Pooled, PooledMap}
-        foreach(b -> _pooled_vector_bound(dm, b, constants), (o.lb, o.ub))
-    end
+    _check_stage_bounds(dm, o, name, fe, free, constants, kwargs)
     return nothing
 end
 

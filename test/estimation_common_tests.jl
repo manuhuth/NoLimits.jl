@@ -1024,6 +1024,13 @@ end
     @test_throws r"takes one method" NoLimits.uq_family((saem, laplace))
     @test_throws r"MiniBatch takes one method" NoLimits.MiniBatch((saem, laplace))
     @test_throws r"^ArgumentError: SAEM: lb/ub name" fit_model(dm, (laplace, NoLimits.SAEM(; lb = (; zz = 1.0))))
+    # the bounds are checked for the parameters that the method optimizes: `Pooled` freezes ω
+    upside_down(n) = (; lb = NamedTuple{(n,)}((2.0,)), ub = NamedTuple{(n,)}((1.0,)))
+    for M in (NoLimits.Pooled, NoLimits.SAEM, NoLimits.MCEM)
+        @test_throws r"exceeds its upper bound" NoLimits._check_stages(dm, (laplace, M(; upside_down(:a)...)), (), NamedTuple())
+        @test_throws r"IPNewton requires finite bounds" NoLimits._check_stages(dm, (laplace, M(; optimizer = NoLimits.OptimizationOptimJL.IPNewton())), (), NamedTuple())
+        @test NoLimits._check_stages(dm, (laplace, M(; upside_down(:ω)...)), (), NamedTuple()) === nothing
+    end
     # a stage cannot start from a standard deviation of 0
     zero_sd = NoLimits.build_fit_result(dm, laplace, NoLimits.ComponentArray(a = 0.3, σ = 0.2, ω = 0.0); objective = 0.0)
     start = @test_logs (:warn, r"ω is at the edge") NoLimits._stage_start(dm, zero_sd, laplace, NamedTuple())
