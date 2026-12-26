@@ -1028,17 +1028,21 @@ function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
 end
 
 # The transform maps a covariance to one with the declared blocks and pinned eigenvalues, so
-# another constant would change without a message. A matrix typed with a few digits has a pinned
-# eigenvalue only up to these digits, hence the wide tolerance.
-function _check_lie_structure(name::Symbol, layout::LiePSDLayout, M::AbstractMatrix)
+# another constant would change without a message. Accepted are changes of up to 0.5 % of
+# √(M[i, i] M[j, j]), as rounding to three digits gives: relative to the largest entry, a small
+# variance next to a large one could be wrong by any factor. The term 1e-11 covers the rounding
+# of the transform, which is relative to the largest entry.
+function _check_lie_structure(name::Symbol, layout::LiePSDLayout, M::Matrix{Float64})
     _validate_block_diagonal(M, layout.blocks, "constants.$(name)")
     P = _liepsd_inverse_layout(_liepsd_forward_layout(M, layout), layout)
-    maximum(abs, P .- M) <= 1.0e-3 * maximum(abs, M) && return nothing
+    s = sqrt.(diag(M))
+    change, k = findmax(abs.(P .- M) ./ (s .* s' .+ 1.0e-11 * maximum(abs2, s)))
+    change <= 5.0e-3 && return nothing
     pinned = [_lie_eig_inverse(v) for (i, v) in zip(layout.fixed_idx, layout.fixed_val) if i <= layout.n]
     throw(
         ArgumentError(
-            "constants.$(name) must have the eigenvalue(s) $(join(pinned, ", ")) that `fix_eigenvalues` pins " *
-                "at the declared start; its eigenvalues are $(join(eigvals(Symmetric(M)), ", "))."
+            "constants.$(name) must have the declared blocks and the eigenvalues that `fix_eigenvalues` pins at the " *
+                "declared start ($(isempty(pinned) ? "none" : join(pinned, ", "))); with them its entry $(Tuple(k)) would be $(P[k]) instead of $(M[k])."
         )
     )
 end
@@ -1051,7 +1055,7 @@ function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
         (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
             ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
         )
-        spec.lie === nothing || _check_lie_structure(name, spec.lie, M)
+        spec.lie === nothing || _check_lie_structure(name, spec.lie, Matrix{Float64}(M))
         return nothing
     end
     if spec.kind === :elementwise && spec.mask !== nothing

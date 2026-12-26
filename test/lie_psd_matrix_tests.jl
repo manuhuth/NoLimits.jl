@@ -669,12 +669,27 @@ end
         Ω = RealLiePSDMatrix(S; fix_eigenvalues = [2], eigenvalue_upper = [1.0, Inf, Inf, Inf])
     end
 
-    # The pinned value of a diagonal matrix at another position: the other dimensions keep theirs.
+    # Also with equal eigenvalues, where the pinned dimension got the first of them: the start was
+    # turned by 90 degrees and fits ended at a worse optimum.
     layout(M, pins) = NoLimits._build_lie_layout(M, ones(Int, size(M, 1)), pins)
+    equal_variances = [1.0 0 0 0; 0 1.0 0 0; 0 0 1.0 0.5; 0 0 0.5 1.0]
+    equal_correlations = Matrix(0.6I, 5, 5) .+ 0.4
+    for M in (S, equal_variances, equal_correlations, [1.0 0.5 0; 0.5 1.0 0; 0 0 1.5]), d in axes(M, 1)
+        lay = layout(M, [d])
+        @test NoLimits._liepsd_forward_layout(M, lay) ≈ liepsd_forward(M)[lay.free_idx] atol = 1.0e-12
+    end
+
+    # The pinned value of a diagonal matrix at another position: the other dimensions keep theirs.
     back(M, lay) = NoLimits._liepsd_inverse_layout(NoLimits._liepsd_forward_layout(M, lay), lay)
     lay4 = layout(Matrix(Diagonal([1.0, 2.0, 3.0, 4.0])), [1])
     z4 = NoLimits._liepsd_forward_layout(Matrix(Diagonal([2.5, 3.5, 1.0, 4.5])), lay4)
     @test exp.(2 .* z4[1:3]) ≈ [3.5, 2.5, 4.5]
+    rank1 = [1.0 0.0; 0.0 0.0]
+    @test back(rank1, layout(rank1, [2])) ≈ rank1
+    # A free eigenvalue equal to the pinned one, whose axis is not the closest: 50 degrees
+    # between dimensions 1 and 2, eigenvalue 1 at dimension 3.
+    z50 = [log(2.0) / 2, 0.0, log(4.0) / 2, 5π / 18, 0.0, 0.0, 0.0, 0.0, 0.0]
+    @test NoLimits._liepsd_forward_layout(NoLimits._liepsd_inverse_layout(z50, lay4), lay4) ≈ z50 atol = 1.0e-10
 
     # The logarithm lost a rotation with half turns in two planes: a declared start, then a
     # matrix with both pinned values at other dimensions.
@@ -702,8 +717,30 @@ end
     M = NoLimits._liepsd_inverse_layout([0.3, -0.7, 0.2, -0.1, 0.15], spec.lie)
     @test check(M) === nothing
     @test check(round.(M; digits = 4)) === nothing      # as typed from a report
-    @test_throws r"constants.Ω must have the eigenvalue.* pins at the declared start" check(
+    @test_throws r"constants.Ω must have the declared blocks and the eigenvalues that .* pins at the declared start \(0\.\d+\)" check(
         [2.0 0.4 0.1; 0.4 0.6 0.05; 0.1 0.05 0.2]
+    )
+
+    # A change counts on the scale of its dimensions: a small variance next to a large one, and
+    # small covariances between blocks.
+    fe2 = @fixedEffects begin
+        Ω = RealLiePSDMatrix([4.0e6 0.0; 0.0 0.25]; fix_eigenvalues = [2])
+        B = RealLiePSDMatrix([1.0e-9 0.0; 0.0 1.0e-9]; blocks = [1, 2])
+        C = RealLiePSDMatrix([1.0 0.0; 0.0 1.0e-14]; fix_eigenvalues = [2])
+    end
+    specΩ, specB, specC = get_transforms(fe2).forward.specs
+    checkΩ(M) = NoLimits._validate_constant_domain(:Ω, specΩ, M)
+    for M in ([4.0e6 0.0; 0.0 0.5], [4.0e6 500.0; 500.0 0.5])
+        @test_throws r"its entry \(2, 2\) would be 0\.\d+ instead of 0\.5" checkΩ(M)
+    end
+    V = NoLimits._liepsd_inverse_layout([log(4.0e6) / 2, 1.0e-4], specΩ.lie)
+    for M in (V, round.(V; sigdigits = 3), Float32.(V))
+        @test checkΩ(M) === nothing
+    end
+    # a collapsed variance that differs only by the rounding of the largest entry
+    @test NoLimits._validate_constant_domain(:C, specC, [1.0 0.0; 0.0 1.1e-14]) === nothing
+    @test_throws r"constants.B must have the declared blocks" NoLimits._validate_constant_domain(
+        :B, specB, [1.0e-9 5.0e-10; 5.0e-10 1.0e-9]
     )
 end
 
@@ -792,9 +829,17 @@ end
         dm, NoLimits.MCMC(; sampler = :bayesvem); constants = (; a = 1.0, σ = 0.5)
     )
     # a constant outside the blocks would lose its covariances
+    coupled = [1.0 0.1 0.2; 0.1 1.0 0.0; 0.2 0.0 1.0]
     @test_throws r"constants.Ω must be block-diagonal" fit_model(
-        dm, NoLimits.Laplace(); constants = (; Ω = [1.0 0.1 0.2; 0.1 1.0 0.0; 0.2 0.0 1.0])
+        dm, NoLimits.Laplace(); constants = (; Ω = coupled)
     )
+    # Pooled holds the covariance at its start and stores it as it used it, with the declared
+    # blocks: identifiability_report and compute_uq check the stored constants again.
+    rp = fit_model(dm, NoLimits.Pooled(); theta_0_untransformed = (; Ω = coupled))
+    stored = NoLimits.get_fit_kwargs(rp).constants
+    @test stored.Ω ≈ [1.0 0.1 0.0; 0.1 1.0 0.0; 0.0 0.0 1.0]
+    @test stored.Ω == NoLimits.get_params(rp; scale = :untransformed).Ω
+    @test NoLimits._validate_constants_penalty(NoLimits.get_fixed(model), stored, NamedTuple()) === nothing
 
     res = fit_model(dm, NoLimits.Laplace())
     @test NoLimits.get_converged(res)

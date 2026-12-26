@@ -1065,7 +1065,7 @@ function _liepsd_forward_blocks(
         if isdiag(sub)
             vals = diag(sub)
             order = _liepsd_fixed_order(vals, I(length(dims)), dims, layout)
-            if order === nothing || order == 1:length(order) || _liepsd_pins_in_place(vals, dims, layout)
+            if order === nothing || order == 1:length(order)
                 for (loc, d) in enumerate(dims)
                     λ[d] = _lie_eig_forward(vals[loc])
                 end
@@ -1133,7 +1133,9 @@ end
 
 # Eigenpair order for a block with pinned eigenvalues: each pinned dimension takes the
 # eigenvalue closest to its pinned value, the free dimensions those of the rest whose
-# eigenvectors are closest to their axes. `nothing` when no dimension is pinned.
+# eigenvectors are closest to their axes. Among equal eigenvalues a pinned dimension keeps the
+# eigenpair that it has without pins, or else takes the one closest to its axis: another one
+# turns the start by up to 90 degrees. `nothing` when no dimension is pinned.
 function _liepsd_fixed_order(vals::AbstractVector, U::AbstractMatrix, dims::Vector{Int}, layout)
     layout === nothing && return nothing
     fixed = Dict(
@@ -1141,27 +1143,17 @@ function _liepsd_fixed_order(vals::AbstractVector, U::AbstractMatrix, dims::Vect
             for k in eachindex(layout.fixed_idx) if layout.fixed_idx[k] <= layout.n
     )
     any(d -> haskey(fixed, d), dims) || return nothing
+    plain = _liepsd_match_axes!(zeros(Int, length(dims)), U)
     order = zeros(Int, length(dims))
-    used = falses(length(vals))
     for (loc, d) in enumerate(dims)
         haskey(fixed, d) || continue
-        k = argmin([used[j] ? Inf : abs(_lie_eig_forward(vals[j]) - fixed[d]) for j in eachindex(vals)])
-        order[loc] = k
-        used[k] = true
+        left = setdiff(eachindex(vals), order)
+        # equal: also a pinned zero, whose slot is -Inf
+        dist = [v == fixed[d] ? 0.0 : abs(v - fixed[d]) for v in _lie_eig_forward.(vals[left])]
+        near = left[dist .<= minimum(dist) + sqrt(eps(Float64))]
+        order[loc] = plain[loc] in near ? plain[loc] : near[argmax(abs.(U[loc, near]))]
     end
     return _liepsd_match_axes!(order, U)
-end
-
-# Diagonal block whose pinned dimensions already hold a closest eigenvalue: the positional
-# assignment is valid, and ties must not trigger a rotation (identity starts).
-function _liepsd_pins_in_place(vals::AbstractVector, dims::Vector{Int}, layout)
-    for k in eachindex(layout.fixed_idx)
-        loc = findfirst(==(layout.fixed_idx[k]), dims)
-        loc === nothing && continue
-        dist = abs(_lie_eig_forward(vals[loc]) - layout.fixed_val[k])
-        any(j -> abs(_lie_eig_forward(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
-    end
-    return true
 end
 
 # Rotation with column `loc` equal to ±e_order[loc]. One sign flip per even-length cycle
