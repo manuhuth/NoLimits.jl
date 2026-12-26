@@ -107,6 +107,15 @@ end
     @test NoLimits.loglikelihood(dm2_dense, θ2, ComponentArray(); cache = c2) ≈
         NoLimits.loglikelihood(dm2, θ2, ComponentArray()) rtol = 1.0e-12
 
+    # Beside a large input the rates keep their digits (cells per litre).
+    θ_cells = ComponentArray([0.5, 0.3, 2.0e13, 1.0], getaxes(θ2))
+    acc = NoLimits._simulate_sol_accessors(dm2, 1, θ_cells, ComponentArray())
+    @test acc.x1(2.0) ≈ exp(-1.0) rtol = 1.0e-13
+    @test acc.x2(2.0) ≈ 2.0e13 / 0.3 * (1 - exp(-0.6)) + 0.5 * exp(-0.6) rtol = 1.0e-13
+    # for a part of the system without leaving the domain of the other equations
+    half(u, _, _) = [2.0e13 - 0.3 * u[1], sqrt(1.0e9 - u[1])]
+    @test NoLimits._cf_system(half, nothing, 1:1, 2, Float64, 0.0)[1][1] ≈ -0.3 rtol = 1.0e-8
+
     df = _cf_diag2_df()
     cf_plan(m) = get_closed_form_plan(DataModel(m, df; primary_id = :ID, time_col = :t))
     ineligible(m) = !cf_plan(m).eligible
