@@ -492,14 +492,14 @@ function _normalize_lie_structure(blocks, fix_eigenvalues, n::Int, name::Symbol)
     return blk, sort(unique(fixed))
 end
 
-# When `blocks` groups dimensions, the initial matrix must be block-diagonal so that its
-# recovered cross-block rotation coefficients are zero.
-function _validate_block_diagonal(v::AbstractMatrix, blk::Vector{Int}, name::Symbol)
+# When `blocks` groups dimensions, the initial matrix (or a constant) must be block-diagonal so
+# that its recovered cross-block rotation coefficients are zero.
+function _validate_block_diagonal(v::AbstractMatrix, blk::Vector{Int}, label::AbstractString)
     n = size(v, 1)
     scale = maximum(abs, v) + one(eltype(v))
     for i in 1:n, j in 1:n
         if blk[i] != blk[j] && abs(v[i, j]) > sqrt(eps(Float64)) * scale
-            error("RealLiePSDMatrix($(name)): `value` must be block-diagonal for the given `blocks`; entry ($(i),$(j)) couples different blocks but is $(v[i, j]).")
+            error("$(label) must be block-diagonal for the given `blocks`; entry ($(i),$(j)) couples different blocks but is $(v[i, j]).")
         end
     end
     return nothing
@@ -520,7 +520,7 @@ function RealLiePSDMatrix(
     v = _validated_psd_value(T.(value), name)
     lo, up = _normalize_eig_bounds(eigenvalue_lower, eigenvalue_upper, size(v, 1), name)
     blk, fixed = _normalize_lie_structure(blocks, fix_eigenvalues, size(v, 1), name)
-    blocks !== nothing && _validate_block_diagonal(v, blk, name)
+    blocks !== nothing && _validate_block_diagonal(v, blk, "RealLiePSDMatrix($(name)): `value`")
     return RealLiePSDMatrix{T, typeof(v)}(
         name, v, scale, prior, calculate_se, lo, up, blk, fixed
     )

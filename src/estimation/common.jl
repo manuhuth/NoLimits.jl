@@ -1026,6 +1026,22 @@ function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
     return nothing
 end
 
+# The transform maps a covariance to one with the declared blocks and pinned eigenvalues, so
+# another constant would change without a message. A matrix typed with a few digits has a pinned
+# eigenvalue only up to these digits, hence the wide tolerance.
+function _check_lie_structure(name::Symbol, layout::LiePSDLayout, M::AbstractMatrix)
+    _validate_block_diagonal(M, layout.blocks, "constants.$(name)")
+    P = _liepsd_inverse_layout(_liepsd_forward_layout(M, layout), layout)
+    maximum(abs, P .- M) <= 1.0e-3 * maximum(abs, M) && return nothing
+    pinned = [_lie_eig_inverse(v) for (i, v) in zip(layout.fixed_idx, layout.fixed_val) if i <= layout.n]
+    throw(
+        ArgumentError(
+            "constants.$(name) must have the eigenvalue(s) $(join(pinned, ", ")) that `fix_eigenvalues` pins " *
+                "at the declared start; its eigenvalues are $(join(eigvals(Symmetric(M)), ", "))."
+        )
+    )
+end
+
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
     spec.kind in (:stickbreak, :stickbreakrows) &&
         return _check_simplex_value(spec, val, "constants.$(name)")
@@ -1034,6 +1050,7 @@ function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
         (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
             ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
         )
+        spec.lie === nothing || _check_lie_structure(name, spec.lie, M)
         return nothing
     end
     if spec.kind === :elementwise && spec.mask !== nothing
