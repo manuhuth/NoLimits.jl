@@ -198,17 +198,16 @@ end
 const _WARNED_MC_WEIGHTS = Threads.Atomic{Bool}(false)
 
 # Log of the mean importance weight. If the weights are worth fewer than 10 equal ones, the
-# draws miss most of the integral and the estimate can be far too low.
+# draws miss most of the integral and the estimate can be far too low, down to -Inf.
 function _log_mean_weight(log_ws, remedy)
-    all(isequal(-Inf), log_ws) && return -Inf
-    amax = maximum(lw for lw in log_ws if isfinite(lw))
+    amax = maximum(lw for lw in log_ws if isfinite(lw); init = -Inf)
     w = [exp(lw - amax) for lw in log_ws if isfinite(lw)]
-    n, ess = length(log_ws), sum(w)^2 / sum(abs2, w)
+    n, ess = length(log_ws), isempty(w) ? 0.0 : sum(w)^2 / sum(abs2, w)
     ess < 10 && n >= 100 && !Threads.atomic_xchg!(_WARNED_MC_WEIGHTS, true) &&
-        @warn "MCIntegrator: a few draws carry the whole weight of a batch " *
-        "(effective sample size $(round(ess; digits = 1)) of $(n)), so the log-likelihood can be " *
-        "far too low. $(remedy)"
-    return amax + log(sum(w)) - log(n)
+        @warn "MCIntegrator: the whole weight of a batch rests on a few draws or on none " *
+        "(effective sample size $(round(ess; digits = 1)) of $(n)), so the log-likelihood is " *
+        "unreliable and can be far too low. $(remedy)"
+    return isempty(w) ? -Inf : amax + log(sum(w)) - log(n)
 end
 
 """
@@ -270,7 +269,8 @@ Estimate the batch marginal log-likelihood via MCMC-guided Gaussian importance s
    `MH()` keep every step.
 2. Fit a Gaussian proposal `q = N(μ, Σ)` to those posterior samples (mean + regularized
    covariance). This captures the location and scale of the posterior without assuming
-   anything about its shape at the mode.
+   anything about its shape at the mode. `Dirichlet` and `MvLogitNormal` effects enter in
+   additive log-ratio coordinates: a Gaussian on all their entries never meets the simplex.
 3. Draw `n_samples` **fresh** IID samples from `q`. These are the IS points.
 4. Compute importance weights and return
 
@@ -298,7 +298,8 @@ function batch_loglik_mc_turing(
     )
     get_n_b(batch_info) == 0 &&
         error("batch_loglik_mc_turing: called with n_b == 0; no RE to integrate.")
-    n_b = get_n_b(batch_info)
+    cinfo = _chart_batch_info(dm, batch_info)
+    n_b = get_n_b(cinfo)
     re_names = get_re_names(get_random(get_model(dm)))
 
     # Step 1: Run MCMC to collect posterior samples for fitting the proposal.
@@ -306,11 +307,12 @@ function batch_loglik_mc_turing(
     effective_sampler = sampler === nothing ? AdaptiveNoLimitsMH() : sampler
     n_mcmc = max(n_warmup, 50)
     tkwargs = (n_samples = n_mcmc, n_adapt = n_warmup, progress = false, verbose = false)
-    mcmc_samples, _, _ = _mcem_sample_batch(
+    nat_samples, _, _ = _mcem_sample_batch(
         dm, batch_info, θ, const_cache, ll_cache,
         effective_sampler, tkwargs, rng, re_names,
         false, NamedTuple()
     )
+    mcmc_samples = _chart_candidates(cinfo, nat_samples)
     n_mcmc_valid = size(mcmc_samples, 2)
     n_mcmc_valid == 0 && return -Inf
 
@@ -348,7 +350,7 @@ function batch_loglik_mc_turing(
     log_ws = Vector{Float64}(undef, n_samples)
     for r in 1:n_samples
         b_r = view(B_is, :, r)
-        logf = _laplace_logf_batch(dm, batch_info, θ, b_r, const_cache, ll_cache)
+        logf = _laplace_logf_batch(dm, cinfo, θ, b_r, const_cache, ll_cache)
         logq = q_logpdf(b_r)
         log_ws[r] = isfinite(logf) ? Float64(logf) - logq : -Inf
     end

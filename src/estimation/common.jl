@@ -271,7 +271,8 @@ Configuration for Monte Carlo marginal log-likelihood integration used by
 - `n_samples::Int = 1000`: number of Monte Carlo samples.
 - `mode::Symbol = :turing`: integration mode.
   - `:turing` — uses MCMC (by default the native `AdaptiveNoLimitsMH()`, or a Turing
-    sampler) to fit a Gaussian proposal `q` to the posterior `p(b|y,θ)`, then draws fresh
+    sampler) to fit a Gaussian proposal `q` to the posterior `p(b|y,θ)` (in additive log-ratio
+    coordinates for `Dirichlet` and `MvLogitNormal` effects), then draws fresh
     IID samples from `q` and applies an IS correction. More accurate than `:prior` at the
     same sample count; default.
   - `:prior` — draws `b_r ~ p(b | θ)` from the prior and estimates
