@@ -187,6 +187,9 @@ end
     # constants hold in both phases
     res_c = fit_model(dm, NoLimits.HMMEM(; saem = NoLimits.SAEM(; maxiters = 10, progress = false), mcem = NoLimits.MCEM(; maxiters = 3, progress = false)); constants = (; σ = 0.5), rng = Random.Xoshiro(3))
     @test NoLimits.get_params(res_c; scale = :untransformed).σ == 0.5
+    # the same as a chain of the two methods
+    res_t = fit_model(dm, (NoLimits.SAEM(; maxiters = 10, progress = false), NoLimits.MCEM(; maxiters = 3, progress = false)); constants = (; σ = 0.5), rng = Random.Xoshiro(3))
+    @test NoLimits.get_params(res_t; scale = :untransformed) == NoLimits.get_params(res_c; scale = :untransformed)
 
     plain = @Model begin
         @covariates begin

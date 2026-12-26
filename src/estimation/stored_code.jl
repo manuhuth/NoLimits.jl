@@ -101,11 +101,11 @@ function _stored_fit(mod::Module, dir)
 end
 
 """
-    store_compiled(dm::DataModel, method::FittingMethod; kwargs...) -> String
+    store_compiled(dm::DataModel, method; kwargs...) -> String
 
 Store the compiled code of `fit_model(dm, method; kwargs...)` on disk. Later sessions with the
 same packages load it as soon as they build the same model with [`@Model`](@ref), so that the first fit
-does not have to compile. Needs Julia 1.11 or newer. Load the packages of your script before you call this function. Returns
+does not have to compile. `method` can be a chain of methods, as in [`fit_model`](@ref). Needs Julia 1.11 or newer. Load the packages of your script before you call this function. Returns
 the folder with the code.
 
 Storing runs the fit once in a new Julia process and takes one to several minutes. A
@@ -117,8 +117,9 @@ the function again. A model that has a `@helpers` block or uses functions or con
 The 20 newest entries are kept in the folder `nolimits_code` of the first Julia depot. It may be deleted
 at any time.
 """
-function store_compiled(dm::DataModel, method::FittingMethod; kwargs...)
+function store_compiled(dm::DataModel, methods::Union{FittingMethod, _MethodChain}; kwargs...)
     VERSION >= v"1.11" || error("store_compiled needs Julia 1.11 or newer.")
+    method = _method_or_chain(methods)
     model = get_model(dm)
     get_source(model) === nothing && error("store_compiled needs a model that was built with @Model.")
     isempty(get_helper_funs(model)) || error("store_compiled does not support models with @helpers, because every @Model with this block gets a new type. Write the helpers into the other blocks, or define the model in a package.")

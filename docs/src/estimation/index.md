@@ -89,6 +89,29 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `PooledMap` requires a prior on at least one fixed effect.
 - `MCEM` and `SAEM` do not incorporate fixed-effect priors in their objective; `MCEMMAP` and `SAEMMAP` add them (posterior mode) and require a prior on at least one fixed effect.
 
+## Chains of Methods
+
+A tuple or vector of methods is run one after the other. Each method starts from the estimate of the
+one before, and the result is the ordinary `FitResult` of the last method:
+
+```julia
+res = fit_model(dm, (NoLimits.SAEM(), NoLimits.Laplace()))
+get_notes(res).method_chain.stages   # method, estimate, objective, convergence, iterations, time
+```
+
+This helps when one method finds the region of the optimum and another one gives the result you
+want, for example `SAEM` followed by `Laplace` for its marginal likelihood and Wald intervals. Methods are
+never chained by default.
+
+- Keywords go to every method; `theta_0_untransformed`, `pooled_init` and `re_0` go to the first only.
+- The settings of all methods are checked before the first one runs.
+- Do not compare the objectives of the stages: different methods minimize different functions.
+- `get_converged` refers to the last method. The convergence of the others is in the notes.
+- If a later method fails, the error holds the finished fits:
+  `try ... catch err; err.results; end`.
+- After `MCMC` or `VI`, the next method starts from the posterior mean.
+- `Multistart`, `fit_cv` and `store_compiled` also accept a chain. `MiniBatch` wraps single methods inside it.
+
 ## Multistart Wrapper
 
 For optimization-based methods, the solution found can depend on the initial parameter values. `Multistart` addresses this sensitivity by running multiple fits from different starting points and selecting the best result:

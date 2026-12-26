@@ -15,6 +15,8 @@ The result is the `MCEM` fit, so every accessor, `compute_uq` and `Multistart` w
 All `fit_model` keywords go to both phases; `theta_0_untransformed` and `pooled_init`
 only set the start of the SAEM phase.
 
+`fit_model(dm, (SAEM(), MCEM()))` runs the same two phases for any model with random effects.
+
 Both phases use their own defaults; pass configured instances to change them, e.g.
 `HMMEM(; saem = SAEM(; maxiters = 1000), mcem = MCEM(; maxiters = 200))`.
 
@@ -34,11 +36,10 @@ end
 
 _base_method(m::HMMEM) = m.mcem
 
+_check_hmmem(dm::DataModel) = isempty(_saem_hmm_outcome_names(dm)) &&
+    error("HMMEM needs an outcome with an HMM distribution; use SAEM or MCEM for other models.")
+
 function _fit_model(dm::DataModel, m::HMMEM, args...; kwargs...)
-    isempty(_saem_hmm_outcome_names(dm)) &&
-        error("HMMEM needs an outcome with an HMM distribution; use SAEM or MCEM for other models.")
-    res1 = _fit_model(dm, m.saem, args...; kwargs...)
-    θ1 = get_params(res1; scale = :untransformed)
-    kw = merge(NamedTuple(kwargs), (theta_0_untransformed = θ1,))
-    return _fit_model(dm, m.mcem, args...; kw...)
+    _check_hmmem(dm)
+    return _run_stages(_fit_model, dm, (m.saem, m.mcem), args, NamedTuple(kwargs))
 end

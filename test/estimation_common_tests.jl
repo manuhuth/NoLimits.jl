@@ -989,3 +989,37 @@ end
     sleep(0.3)
     @test 0 < k && n[] <= k + 2
 end
+
+@testset "a chain of methods equals the fits by hand" begin
+    dm = fx_re_dm()
+    saem = NoLimits.SAEM(; louis_draws = 50, maxiters = 2, q_store_max = 2, progress = false)
+    laplace = NoLimits.Laplace(; optim_kwargs = (; maxiters = 3))
+    natural(r) = collect(NoLimits.get_params(r; scale = :untransformed))
+    rng = Random.Xoshiro(1)
+    r1 = fit_model(dm, saem; rng, theta_0_untransformed = (; a = 0.3))
+    r2 = fit_model(dm, laplace; rng, theta_0_untransformed = NoLimits.get_params(r1; scale = :untransformed))
+    for methods in ((saem, laplace), [saem, laplace])
+        rng_c = Random.Xoshiro(1)
+        res = fit_model(dm, methods; rng = rng_c, theta_0_untransformed = (; a = 0.3))
+        @test rng_c == rng
+        @test natural(res) == natural(r2)
+        @test NoLimits.get_objective(res) == NoLimits.get_objective(r2)
+        @test NoLimits.get_method(res) isa NoLimits.Laplace
+        stages = NoLimits.get_notes(res).method_chain.stages
+        @test [s.method for s in stages] == [:SAEM, :Laplace]
+        @test collect(stages[1].params) == natural(r1)
+        @test stages[1].objective == NoLimits.get_objective(r1)
+    end
+    one = fit_model(dm, (laplace,))
+    @test natural(one) == natural(fit_model(dm, laplace))
+    @test !haskey(NoLimits.get_notes(one), :method_chain)
+    # errors come before the first stage runs
+    @test_throws r"non-empty tuple or vector" fit_model(dm, ())
+    @test_throws r"around the whole chain" fit_model(dm, (saem, NoLimits.Multistart()))
+    @test_throws r"MLE" fit_model(dm, (saem, NoLimits.MLE()))
+    @test_throws r"takes one method" NoLimits.fit_method(dm, (saem, laplace))
+    @test_throws r"MiniBatch takes one method" NoLimits.MiniBatch((saem, laplace))
+    # a stage that fails while it runs keeps the finished fits
+    err = NoLimits.MethodChainError(2, :Laplace, FitResult[r1], ErrorException("boom"))
+    @test occursin(r"stage 2 \(Laplace\).*boom.*theta_0_untransformed = \(a = "s, sprint(showerror, err))
+end

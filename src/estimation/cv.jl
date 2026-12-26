@@ -228,6 +228,7 @@ _cv_method_accepts_constants_re(::BayesVEM) = true
 _cv_method_accepts_constants_re(::MCMC) = true
 _cv_method_accepts_constants_re(::VI) = true
 _cv_method_accepts_constants_re(m::MiniBatch) = _cv_method_accepts_constants_re(m.method)
+_cv_method_accepts_constants_re(chain::Tuple) = all(_cv_method_accepts_constants_re, chain)
 
 # ── cross_validate ────────────────────────────────────────────────────────────
 
@@ -1029,7 +1030,7 @@ end
 # abstract types can explore the generic ODE and estimation code for longer than 20
 # minutes on a first call (#537). `invokelatest` hides both calls from inference; they
 # are compiled for the runtime types, as a direct `fit_model` call would be.
-function _cv_run_fold(cv_spec::CVSpec, f::Int, method::FittingMethod, args, kwargs, opts::NamedTuple)
+function _cv_run_fold(cv_spec::CVSpec, f::Int, method::Union{FittingMethod, Tuple}, args, kwargs, opts::NamedTuple)
     dm_ref = cv_spec.dm
     # Observation folds: evaluate on train ∪ test rows and score only the test rows.
     # Held-out observations then see the same history the training observations
@@ -1057,7 +1058,8 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::FittingMethod, args, kwar
         store_data_model = false, ode_args = opts.ode_args, ode_kwargs = opts.ode_kwargs,
         rng = opts.train_rngs[f],
     )
-    fit_kw = _cv_method_accepts_constants_re(method) ?
+    # a chain with a stage that cannot pin levels stops in `fit_model` instead of ignoring them
+    fit_kw = _cv_method_accepts_constants_re(method) || (method isa Tuple && !isempty(constants_re_f)) ?
         merge(base_kw, (constants_re = constants_re_f,)) : base_kw
     res_train = Base.invokelatest(fit_model, dm_train, method, args...; fit_kw..., kwargs...)
     obs_df = Base.invokelatest(
@@ -1142,7 +1144,7 @@ end
 
 Fit `method` on each training fold defined by `cv_spec` and evaluate predictive
 performance on the held-out test set. All `kwargs` are forwarded to
-[`fit_model`](@ref).
+[`fit_model`](@ref). `method` can be a chain of methods, which then runs in every fold.
 
 # Keyword Arguments
 - `seen_re_mode`: prediction strategy for individuals present in the training
@@ -1203,7 +1205,7 @@ A warning names the folds whose training fit did not converge (`converged` in
 Returns a [`CVResult`](@ref).
 """
 function fit_cv(
-        cv_spec::CVSpec, method::FittingMethod, args...;
+        cv_spec::CVSpec, methods::Union{FittingMethod, _MethodChain}, args...;
         seen_re_mode::Union{Symbol, AbstractString} = :ebe,
         unseen_re_mode::Union{Symbol, AbstractString} = :mean,
         n_mc_samples::Int = 100,
@@ -1217,6 +1219,8 @@ function fit_cv(
         weighted::Bool = true,
         kwargs...
     )
+    chain = _method_or_chain(methods)
+    method = last(_stages(chain))
     _check_re_correlation(cv_spec.dm, "fit_cv")
     _check_serialization(fold_serialization, "fold_serialization")
     constants_re = _normalize_constants_re(cv_spec.dm, _as_namedtuple(constants_re))
@@ -1255,11 +1259,11 @@ function fit_cv(
     )
 
     fold_results = if fold_serialization isa SciMLBase.EnsembleSerial
-        [_cv_run_fold(cv_spec, f, method, args, kwargs, opts) for f in 1:n_folds]
+        [_cv_run_fold(cv_spec, f, chain, args, kwargs, opts) for f in 1:n_folds]
     else
         buf = Vector{CVFoldResult}(undef, n_folds)
         _greedy_foreach(n_folds, Threads.nthreads()) do f, _
-            buf[f] = _cv_run_fold(cv_spec, f, method, args, kwargs, opts)
+            buf[f] = _cv_run_fold(cv_spec, f, chain, args, kwargs, opts)
         end
         buf
     end
