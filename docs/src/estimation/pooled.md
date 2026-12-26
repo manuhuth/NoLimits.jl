@@ -58,7 +58,21 @@ likelihood contribution**:
 - **Collinear** parameters whose plug-in effect is redundant given the remaining free
   parameters at every probe point (for example, only the ratio of a `Beta(α, β)` is
   identified from its mean). The parameter that changes the spread most per change of the
-  plug-in is held: for `LogNormal(log(V), ω)` this is `ω`, and `V` is estimated.
+  plug-in is held, also with a prior or `penalty`: for `LogNormal(log(V), ω)` this is `ω`,
+  and `V` is estimated.
+- A random-effect parameter that parameters outside the random-effect distributions can
+  compensate, for example the mean of a random effect next to an additive intercept, is
+  **collinear** as well. Parameters with a prior (`PooledMap`; a flat `Uniform` does not count)
+  or a `penalty` do not compensate: with a prior on the intercept the mean stays free. So does
+  a mean with its own prior or `penalty`, or one that `extra_objective` tells from the others.
+  A parameter that mainly changes the spread is held in all these cases: the `ω` of
+  `V * k` with `k ~ LogNormal(0, ω)` is treated like that of `LogNormal(log(V), ω)`.
+
+The units of outcomes, covariates, random effects and parameters cannot make a parameter
+collinear. If a parameter that should compensate a held one ends on a bound, it can no longer
+do so: the fit then warns, names the held parameter in `get_notes(res).postfit_violations`, and
+`refreeze_check = :refit` continues the fit with that parameter free. A held `ω` is again the
+exception: it stays held, without a warning, when `V` ends on a bound.
 
 The freeze classification - which parameters were held constant and why - is reported in
 [`get_notes`](@ref):
@@ -149,7 +163,7 @@ method = NoLimits.Pooled(;
 | --- | --- | --- |
 | `optimizer`, `optim_kwargs`, `adtype` | `LBFGS`, `()`, `AutoForwardDiff()` | Optimization over the free fixed effects via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | `force_free` | `Symbol[]` | Parameter names exempted from auto-freezing (kept free even if classified as non-contributing). |
-| `refreeze_check` | `:warn` | Post-fit sensitivity re-check at the optimum. `:warn` records violations in the notes; `:refit` unfreezes violators and continues, warm-started from the current optimum. |
+| `refreeze_check` | `:warn` | Post-fit re-check of the held parameters at the optimum. `:warn` names violations in a warning and in the notes; `:refit` unfreezes violators and continues, warm-started from the current optimum. |
 | `identifiable_only` | `true` | Freeze plug-in-collinear parameters via pivoted redundancy elimination; `false` keeps all contributing parameters free. |
 | `n_probes` | `3` | Number of probe points (start + jittered) for the transformed-scale sensitivity analysis. |
 | `mc_draws` | `256` | Fixed base draws for the Monte-Carlo plug-in mean of normalizing-flow random effects. |
