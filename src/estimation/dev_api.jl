@@ -1098,7 +1098,8 @@ are ignored here, as in the SAEM/MCEM E-step.
   `u_k = log(x_k / x_{d+1})` around `u(b_star)` and the weights are
   `log p(y, u | θ) − log q(u)`, both densities in `u`; the returned draws are the images on
   the simplex (natural scale, `d + 1` rows per level), with `b_star` passed on the natural
-  scale.
+  scale. Where `−H` is not positive definite, e.g. at a mode on the edge of the support, there
+  is no such proposal and the batch gets no draws (0 columns, `ess` 0); use `:mcmc` for it.
 - `method=:mcmc`: draws directly from the exact posterior with a Turing `sampler` (required, e.g.
   `MH()`, `NUTS()`) via the same batch model the MCEM E-step uses; `log_weights`/`ess` are
   `nothing`. `b_star` is unused for `:mcmc`: the chain starts at a draw from the random-effect
@@ -1794,6 +1795,7 @@ function _mcem_weights_from_draws(draws)
         n = size(get_draws(d), 2)
         lw = get_log_weights(d)
         lw === nothing && return fill(1.0 / max(n, 1), n)
+        isempty(lw) && return Float64[]     # no draws: the Q kernel reports the batch
         w = exp.(lw .- maximum(lw))
         return w ./ sum(w)
     end
