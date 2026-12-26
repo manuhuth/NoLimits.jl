@@ -168,8 +168,12 @@ declaration:
   `@preDifferentialEquation`, a new name that a replacing assignment written after it in
   the override uses is instead placed just before the first such entry.
 - Assigning a name to `nothing` (e.g. `sigma_k = nothing`) **removes** it from the block.
+  A state is removed by its name in both `@DifferentialEquation` and `@initialDE`
+  (`x = nothing`, also for the elements of a vector state). A removal that matches no entry
+  is an error.
 
-A block you do not mention at all is inherited verbatim. The merged result is rebuilt
+A block you do not mention at all is inherited verbatim, and so is the solver configuration
+of the base model (`set_solver_config`). The merged result is rebuilt
 through the full single-argument `@Model` pipeline, so **all normal validation applies**
 (required `@formulas`, at least one parameter, DE/initial-DE pairing, covariate-usage
 rules, etc.).

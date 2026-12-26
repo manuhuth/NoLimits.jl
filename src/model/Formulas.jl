@@ -592,6 +592,15 @@ function _formulas_hoistable(det_names, det_exprs, obs_exprs, blocked::Set{Symbo
     return hoisted, hoisted_obs
 end
 
+# A block that assigns names must run in order: a call lifted out of it would miss the assignment.
+_hoist_assigns(ex) = ex isa Expr &&
+    ((endswith(string(ex.head), "=") && !(ex.head in (:(==), :(<=), :(>=), :(!=), :(===)))) || any(_hoist_assigns, ex.args))
+_hoist_local_block(ex::Expr) = ex.head == :block && _hoist_assigns(ex)
+
+# `begin`/`end` of an index expression mean nothing outside it.
+_hoist_index_kw(ex) = ex === :end || ex === :begin ||
+    ex isa Expr && ex.head != :ref && any(_hoist_index_kw, ex.args)
+
 # Scope-aware lifting of row-invariant subexpressions (calls, comprehensions, array and
 # tuple literals) out of a per-row node. `bound` holds the names bound by enclosing
 # generators/lambdas, which must not leave their scope. `Val` calls stay in place: lifting
@@ -618,8 +627,9 @@ end
 
 function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs, memo, taken)
     ex isa Expr || return ex
-    # `for`/`let`/function definitions and macro calls stay untouched
-    ex.head in (:for, :let, :function, :macrocall, :quote, :$, :local, :global) && return ex
+    # `for`/`let`/function definitions, `do`, `try` and macro calls stay untouched
+    ex.head in (:for, :let, :function, :do, :try, :macrocall, :quote, :$, :local, :global) && return ex
+    _hoist_local_block(ex) && return ex
     if ex.head in _HOIST_LIFT_HEADS && !(ex.head == :call && ex.args[1] === :Val)
         s = _hoist_collect!(Set{Symbol}(), ex)
         if isdisjoint(s, blocked) && isdisjoint(s, bound)
@@ -641,6 +651,11 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
     ex.head in (:if, :&&, :||) && return Expr(
         ex.head, _hoist_lift(ex.args[1], blocked, bound, names, exprs, memo, taken), ex.args[2:end]...
     )
+    lift(a) = _hoist_lift(a, blocked, bound, names, exprs, memo, taken)
+    ex.head == :ref &&
+        return Expr(:ref, lift(ex.args[1]), (_hoist_index_kw(a) ? a : lift(a) for a in ex.args[2:end])...)
+    # the argument tuple of a broadcast is syntax: lifted, `f.(args)` would read `f.name`
+    _macro_is_broadcast(ex) && return Expr(:., ex.args[1], Expr(:tuple, map(lift, ex.args[2].args)...))
     inner = ex.head in (:->, :generator) ? union(bound, _hoist_binders(ex)) : bound
     out = Any[]
     for (i, a) in enumerate(ex.args)
@@ -707,7 +722,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     hit(ex) = (length(ex.args) == 3 && ex.args[3] isa Symbol && (whits[ex.args[3]] = get(whits, ex.args[3], 0) + 1); nothing)
     function rw(ex)
         ex isa Expr || return ex
-        ex.head in _ROWBATCH_SCOPE_HEADS && return ex
+        (ex.head in _ROWBATCH_SCOPE_HEADS || _hoist_local_block(ex)) && return ex
         if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
             haskey(memo, ex) && (hit(ex); return memo[ex])
             args = ex.args[2:end]
@@ -958,7 +973,10 @@ function _formulas_build_formulas_expr(
     # Locals of the generated function; a model name equal to one rebinds it.
     reserved = sort(
         [
-            s for s in (:fixed_effects, :random_effects, :helpers, :model_funs)
+            s for s in (
+                    :fixed_effects, :random_effects, :helpers, :model_funs, :prede,
+                    :varying_covariates, :constant_covariates_i, :sol_accessors,
+                )
                 if s in var_syms || s in prop_syms
         ]
     )
@@ -1036,11 +1054,11 @@ function _formulas_build_formulas_expr(
     for s in implicit_var
         push!(
             binds, quote
-                local _v = getproperty(varying_covariates, $(QuoteNode(s)))
-                if _v isa Function
-                    $(s) = _v(t)
+                local __nl_val__ = getproperty(varying_covariates, $(QuoteNode(s)))
+                if __nl_val__ isa Function
+                    $(s) = __nl_val__(t)
                 else
-                    $(s) = _v
+                    $(s) = __nl_val__
                 end
             end
         )
@@ -1117,11 +1135,11 @@ function _formulas_build_formulas_expr(
                 if (n = _hoist_bind_name(b)) === nothing || !(n in hoist_used) || n in rest_used
         ]
         hoist_bind = [
-            :($(n) = getproperty(_h, $(QuoteNode(n)))) for n in store_names
+            :($(n) = getproperty(__nl_hv__, $(QuoteNode(n)))) for n in store_names
         ]
         hoist_stmt = :(
             if haskey(prede, :__hoisted)
-                _h = getproperty(prede, :__hoisted)
+                __nl_hv__ = getproperty(prede, :__hoisted)
                 $(hoist_bind...)
             else
                 $(hbinds...)
