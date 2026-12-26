@@ -868,7 +868,7 @@ function _kink_outcome(dm::DataModel, info::REBatchInfo, θ::ComponentArray, con
         err isa InterruptException && rethrow(err)
         return false
     end
-    return cache.focei_memo[key] = any(_is_nonsmooth_outcome, dists)
+    return cache.focei_memo[key] = any(d -> d isa Distributions.Laplace, dists)
 end
 
 # Coordinates S of a batch at a Float64 θ, or `nothing`: not treated here.

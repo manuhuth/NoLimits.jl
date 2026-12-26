@@ -403,6 +403,20 @@ end
             k = ω > 1.0e-4 ? (1:3) : [1, 3]
             @test collect(grad)[k] ≈ ForwardDiff.gradient(exact, [0.5, ω, 0.3])[k] rtol = 1.0e-6
         end
+        # random effects in large units: the gradient is below the tolerance also far from the mode
+        U = 1.0e11
+        dmU = DataModel(model, DataFrame(ID = id, SITE = site, t = df.t, y = U .* y); primary_id = :ID, time_col = :t)
+        θU = ComponentArray(a = 0.5U, ω = 0.4U, σ = 0.3U)
+        trust = NewtonInner(; x_abstol = 1.0e-8, globalization = :trust_region)
+        lbfgs = OptimizationOptimJL.LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))
+        for m in (
+                NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.Laplace(; inner_optimizer = trust),
+                NoLimits.Laplace(; inner_optimizer = lbfgs),
+            )
+            v, g = NoLimits.objective_and_gradient(m, dmU, θU)
+            @test v ≈ exact([0.5, 0.4, 0.3]) - 18 * log(U) rtol = 1.0e-10
+            @test U .* collect(g) ≈ ForwardDiff.gradient(exact, [0.5, 0.4, 0.3]) rtol = 1.0e-6
+        end
         # objective at x, at y2 with dual numbers, at x: the modes stored in between belong to y2
         lap = NoLimits.Laplace()
         _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())

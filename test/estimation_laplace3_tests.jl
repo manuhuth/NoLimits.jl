@@ -53,9 +53,12 @@ using SciMLBase
         return ex, ne
     end
     θ0 = NoLimits.get_params(dm; scale = :untransformed)
-    for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01)
+    # the same data in large units: every slope is below the gradient tolerance
+    dmU = DataModel(model, DataFrame(ID = ids, t = df.t, y = 1.0e9 .* y); primary_id = :ID, time_col = :t)
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01), (U, dmu) in ((1.0, dm), (1.0e9, dmU))
         θ = ComponentArray([θ0.a, λ, θ0.σ], getaxes(θ0))
-        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        v, g = NoLimits.objective_and_gradient(method, dmu, U .* θ)
+        v, g = v + N * nt * log(U), U .* g
         ex, ne = reference(θ.a, θ.λ, θ.σ)
         # λ = 0.6: edge and interior modes; λ = 0.01: every mode on the edge
         @test λ == 0.01 ? ne == N : 0 < ne < N
@@ -239,6 +242,20 @@ using SciMLBase
         @test ForwardDiff.jacobian(x -> collect(og_w(x)[2]), x_w) ≈
             ForwardDiff.hessian(x -> exact_w(x...), x_w) rtol = 1.0e-6
     end
+end
+
+@testset "edge terms on a wide scale" begin
+    # an interval that is short next to the tilt: ∫_0^h φ(t) exp(βt) dt with βh = -2 and h → 0
+    ex = log((1 - exp(-2)) / 2.0e9) - log(2π) / 2
+    @test NoLimits._edge_logint(0.0, 1.0e-9, -2.0e9) ≈ ex rtol = 1.0e-12
+    @test NoLimits._edge_logint(-1.0e-9, 0.0, 2.0e9) ≈ ex rtol = 1.0e-12
+    # the density of a truncated Exponential or Laplace effect of a person without data on it
+    @test NoLimits._nest_mass((0.0, 1.5, 0.0, 0.0, 0.0), -1 / 0.6, 0.0) ≈ log(0.6 * (1 - exp(-2.5))) rtol = 1.0e-12
+    # an effect in large units next to one on its edge: its gradient is small far from the mode
+    θ = [1.0e10]
+    f(b) = -((b[1] / θ[1] - 0.3)^2 + (b[1] / θ[1] + b[2])^2) / 2 - b[2]
+    r = NoLimits._edge_pin(f, [0.0, 0.0], nothing, [-Inf, 0.0], [Inf, Inf], 1.0e-6)
+    @test r.b ≈ [0.15 * θ[1], 0.0] rtol = 1.0e-6
 end
 
 @testset "edge term: interval probability and two correlated bounded coordinates (#596)" begin

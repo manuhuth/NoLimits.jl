@@ -280,7 +280,8 @@ function _edge_logint(a, b, β)
         isinf(b) && return a * (2β - a) / 2 + _logerfcx(A / sqrt(2)) - log(2)
         # log Φc(A) + log(1 - Φc(B)/Φc(A))
         lA = _logerfcx(A / sqrt(2))
-        lr = _logerfcx(B / sqrt(2)) - lA - (B - A) * (B + A) / 2
+        # b - a, not B - A: a large β rounds the length away
+        lr = _logerfcx(B / sqrt(2)) - lA - (b - a) * (B + A) / 2
         return a * (2β - a) / 2 + lA - log(2) + log(-expm1(lr))
     elseif B <= 0
         return _edge_logint(-b, -a, -β)
@@ -820,7 +821,9 @@ function _edge_pin(
             end
         end
         free = findall(==(0), act)
-        (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
+        gf = g[free]
+        maximum(abs, gf; init = 0.0) <= tight &&
+            (isempty(free) || _newton_at_mode(tight, gf, _newton_direction(H[free, free], gf), fval)) && break
         Δ = Float64[]
         while true
             chol, _ = _laplace_cholesky_negH(
@@ -970,6 +973,8 @@ function _edge_pin_solved(
     bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
     g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
     all(isfinite, g) || return nothing
+    # in large units a slope toward an edge is below `grad_tol`
+    g .*= max(1.0, _laplace_prior_spread(dm, info, θ_val, ll_cache, tctx))
     r = _edge_pin_kinks(
         f, bc, g, lo, hi, Float64(grad_tol), ll_cache.re_kink ? _edge_kinks(dm, info, tctx) : nothing,
         _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
