@@ -1632,7 +1632,13 @@ function _dyn_nodes(y, t)
 end
 
 # Spline/polynomial interpolants need distinct nodes; constant and linear ones keep all rows.
+# SmoothedConstantInterpolation smooths over at most half the distance to the next row, so a
+# repeated row would switch it off there: rows that repeat time and value are left out.
 function _dyn_interpolant(itp, y, t)
+    if itp === SmoothedConstantInterpolation
+        keep = [i for i in 1:length(t) if i == 1 || t[i] != t[i - 1] || !_same_cov_value(y[i], y[i - 1])]
+        return length(keep) > 1 ? itp(y[keep], t[keep]) : itp(y, t)
+    end
     itp in _DUP_TIME_UNSAFE_INTERPOLATIONS || return itp(y, t)
     yu, tu, _ = _dyn_nodes(y, t)
     return itp(yu, tu)

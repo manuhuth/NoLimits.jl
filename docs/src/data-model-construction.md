@@ -297,7 +297,7 @@ using DataInterpolations
 | `QuadraticSpline` | 3 |
 | `CubicSpline` | 3 |
 
-Rows of one individual may share a time, for example a dose row and an observation row. The polynomial and spline types (`LagrangeInterpolation`, `AkimaInterpolation`, `QuadraticInterpolation`, `QuadraticSpline`, `CubicSpline`) are built on the distinct times, so rows at one time must have the same covariate value, and their minimum counts above refer to distinct times. The constant and linear types use every row as a node, so two different values at one time give a jump at that time.
+Rows of one individual may share a time, for example a dose row and an observation row. The polynomial and spline types (`LagrangeInterpolation`, `AkimaInterpolation`, `QuadraticInterpolation`, `QuadraticSpline`, `CubicSpline`) are built on the distinct times, so rows at one time must have the same covariate value, and their minimum counts above refer to distinct times. The constant and linear types use every row as a node, so two different values at one time give a jump at that time. A row that repeats the time and the value of the row before changes nothing.
 
 ## Coarsed Observed-State Markov Outcomes
 
