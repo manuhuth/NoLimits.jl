@@ -373,15 +373,20 @@ function _cf_expv2(A, b, x0, Δ)
     return [x1, x2]
 end
 
+# A power of 2 not below `x` or 1: scaling with it rounds nothing.
+_cf_scale(x) = exp2(ceil(log2(max(1.0, x))))
+
 # Propagate a linear system `x' = A x + b` over `Δ` from `x0` via the augmented
-# matrix exponential `exp([A b; 0 0]·Δ)·[x0; 1]` (the last row keeps the appended
-# 1 fixed); two states take the scalar `_cf_expv2`. Handles general/triangular `A`, repeated eigenvalues, and singular `A`
+# matrix exponential `exp([A b/s; 0 0]·Δ)·[x0; s]` (the last row keeps the appended
+# s fixed); two states take the scalar `_cf_expv2`. Handles general/triangular `A`, repeated eigenvalues, and singular `A`
 # with no `A⁻¹`. ForwardDiff-safe (single Dual level: `A`, `b`, `x0` carry Duals).
+# With s = 1 a large `b` would set the number of squarings, which costs `A` its digits.
 function _cf_expv(A, b, x0, Δ)
     n = length(x0)
     n == 2 && return _cf_expv2(A, b, x0, Δ)
-    v = vcat(x0, one(eltype(x0)))
-    return (_cf_matexp(_cf_augmented(A, b) .* Δ) * v)[1:n]
+    s = _cf_scale(_cf_size(b))
+    v = vcat(x0, s * one(eltype(x0)))
+    return (_cf_matexp(_cf_augmented(A, b ./ s) .* Δ) * v)[1:n]
 end
 
 # ---------------------------------------------------------------------------
@@ -822,8 +827,7 @@ function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
     b = T[b_full[i] for i in idxs]
     # Beside a large `b` a unit probe would lose the digits of A. With a subset h stays small, because
     # the other equations need not be defined at a large state.
-    bmax = maximum(v -> abs(_primal(v)), b; init = 1.0)
-    h = exp2(ceil(log2(m == n ? bmax : max(1.0, bmax / 2^20))))
+    h = _cf_scale(m == n ? _cf_size(b) : _cf_size(b) / 2^20)
     A = Matrix{T}(undef, m, m)
     for j in 1:m
         fill!(e, 0.0)

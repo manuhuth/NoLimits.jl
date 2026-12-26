@@ -1465,7 +1465,9 @@ _de_side_name(k::Int) = Symbol("__de_side_", k)     # t > τ
 _de_from_name(k::Int) = Symbol("__de_from_", k)     # t >= τ, another value only where a signal is read at t = τ
 
 const _DE_LATER, _DE_EARLIER = (:>, :>=, :≥), (:<, :<=, :≤)
-_de_is_comparison(ex) = ex.head === :call && length(ex.args) == 3 && ex.args[1] in (_DE_LATER..., _DE_EARLIER...)
+const _DE_ORDER = (_DE_LATER..., _DE_EARLIER...)
+const _DE_ORDER_DOTS = (_DE_ORDER..., Symbol.(".", _DE_ORDER)...)
+_de_is_comparison(ex, ops = _DE_ORDER) = ex.head === :call && length(ex.args) == 3 && ex.args[1] in ops
 
 function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
     ex isa Expr || return ex
@@ -1495,11 +1497,11 @@ function _de_compares_time(ex)
     return any(_de_compares_time, ex.args)
 end
 
-# Numbers compared with `t` (`24.0 < t < 24.5`): the solver has to stop there, or it can step
-# over a short window.
+# Numbers compared with `t` (`24.0 < t < 24.5`, also with dots): the solver has to stop there, or
+# it can step over a short window.
 function _de_literal_times!(out::Vector{Float64}, ex)
     ex isa Expr || return out
-    if ex.head === :comparison || _de_is_comparison(ex)
+    if ex.head === :comparison || _de_is_comparison(ex, _DE_ORDER_DOTS)
         a = ex.head === :comparison ? ex.args : ex.args[[2, 1, 3]]
         for i in 2:2:(length(a) - 1), (x, y) in ((a[i - 1], a[i + 1]), (a[i + 1], a[i - 1]))
             x === :t && y isa Real && push!(out, y)
@@ -1740,6 +1742,18 @@ function _de_replace_signal_calls(ex, names::Set{Symbol})
         end
     end
     return Expr(ex.head, map(arg -> _de_replace_signal_calls(arg, names), ex.args)...)
+end
+
+# Assignments of the signals that `needed` reads, directly or through another signal. The others can
+# be undefined where the solver steps, the closed form reads its matrix or a formula reads a signal.
+function _de_signal_assigns(names, exprs, needed)
+    needed, out = Any[needed...], Expr[]
+    for i in reverse(eachindex(names))
+        any(ex -> _de_mentions(ex, names[i]), needed) || continue
+        push!(needed, exprs[i])
+        pushfirst!(out, :($(names[i]) = $(exprs[i])))
+    end
+    return out
 end
 
 function _de_rewrite_small_vectors(ex)
@@ -2148,15 +2162,7 @@ macro DifferentialEquation(block, declared = (), called = ())
         :($(state_names[i]) = _de_state_get(__de_u__, __de_layout__, $(Val(state_names[i])), $i))
             for i in eachindex(state_names)
     ]
-    # The right-hand side computes only the signals that an equation needs: the others can be
-    # undefined where the solver steps or the closed form reads its matrix.
-    needed = Any[rhs_fast...]
-    signal_assigns = Expr[]
-    for i in reverse(eachindex(signal_names))
-        any(ex -> _de_mentions(ex, signal_names[i]), needed) || continue
-        push!(needed, signal_fast[i])
-        pushfirst!(signal_assigns, :($(signal_names[i]) = $(signal_fast[i])))
-    end
+    signal_assigns = _de_signal_assigns(signal_names, signal_fast, rhs_fast)
     du_assigns = [_de_du_assign(state_names[i], i, rhs_fast[i]) for i in eachindex(state_names)]
     has_segments = any(_de_is_segments, rhs_fast)
     # out-of-place: element-wise models write into a fresh buffer with the same code
@@ -2209,7 +2215,7 @@ macro DifferentialEquation(block, declared = (), called = ())
                     __de_funs__ = __de_pc__.funs
                     $(state_sol_binds...)
                     $(side_sol_binds...)
-                    $((:($(signal_names[j]) = $(signal_read[j])) for j in 1:i)...)
+                    $(_de_signal_assigns(signal_names, signal_read, signal_names[i:i])...)
                     return $(signal_names[i])
             end
             ) for i in eachindex(signal_names)
