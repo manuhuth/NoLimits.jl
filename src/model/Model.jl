@@ -217,6 +217,10 @@ end
 function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::Vector{HelperDef})
     ex isa Symbol && return push!(smooth, ex)
     ex isa Expr || return smooth
+    if ex.head === :generator   # in `t > q for q in T`, `q` stands for `T`; not in `q in 1:length(T)`
+        specs = (s for a in ex.args[2:end] for s in (a.head === :filter ? a.args[2:end] : (a,)) if s.args[1] isa Symbol)
+        ex = _de_inline(ex, Dict{Symbol, Any}(s.args[1] => Meta.isexpr(s.args[2], :call) ? nothing : s.args[2] for s in specs))
+    end
     f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
     if ex.head === :comparison || f === :sign || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
         # not in a chain: `0 < t / λ < 1` also compares with 1
