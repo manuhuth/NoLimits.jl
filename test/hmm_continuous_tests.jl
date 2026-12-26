@@ -110,6 +110,17 @@ end
     expected = _recursive_hmm_loglikelihood(fill(dist, nrow(df)), df.y)
 
     @test isapprox(ll, expected; atol = 1.0e-12)
+
+    # The filter returns a number, never `nothing`: with `Union{Nothing, Float64}` Enzyme's reverse
+    # mode gave a gradient of 0, and its own tests are opt-in.
+    ind, cache, η = only(NoLimits.get_individuals(dm)), NoLimits.build_ll_cache(dm), ComponentArray()
+    cc, obs = NoLimits.get_const_cov(ind), NoLimits.get_obs(NoLimits.get_series(ind))
+    ctx = (;
+        fixed_effects = θ, random_effects = η, prede = NoLimits.calculate_prede(model, θ, η, cc),
+        helpers = cache.helpers, model_funs = cache.model_funs,
+    )
+    args = (model.formulas.obs, ctx, NamedTuple(), cc, obs, only(cache.vary_cache), 1, Float64)
+    @test only(Base.return_types(NoLimits._ll_rows_hmm_adjoint, Base.typesof(args...))) === Float64
 end
 
 @testset "HMM missing observations still propagate hidden state in loglikelihood" begin

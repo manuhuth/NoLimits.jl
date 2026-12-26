@@ -293,6 +293,21 @@ end
     df.u = [Union{Missing, Float64}[y, z] for (y, z) in zip(df.y, df.z)]
     resv = fit_model(DataModel(model_v, df; primary_id = :ID, time_col = :t), NoLimits.MLE())
     @test vcov_t(resv) ≈ inv(info(get_params(resv; scale = :untransformed), 1:48)) rtol = 1.0e-6
+    # inside a truncated distribution it keeps its own Hessian, here that of an Exponential
+    model_t = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            b = RealNumber(0.4, scale = :log)
+        end
+        @formulas begin
+            s ~ truncated(Distributions.Laplace(0.0, b), 0.0, Inf)
+        end
+    end
+    df.s = rand(rng, Exponential(0.5), 48)
+    rest = fit_model(DataModel(model_t, df; primary_id = :ID, time_col = :t), NoLimits.MLE())
+    @test vcov_t(rest) ≈ [1 / 48;;] rtol = 1.0e-4
 end
 
 @testset "UQ chain for MCMC" begin

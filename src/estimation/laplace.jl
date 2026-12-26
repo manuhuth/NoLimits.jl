@@ -1606,7 +1606,7 @@ the LBFGS inner solves with their backtracking line search were ~2/3 of the time
   models. A matrix that is not negative definite is handled as described above.
 - `x_abstol`: step convergence tolerance (as Optim.jl's `x_abstol`). The solve has
   converged when a step, accepted or backtracked, moves `b` by at most `x_abstol` in every
-  coordinate. With ODE solutions the gradient of the log-joint has a noise floor, where the
+  coordinate and the Newton decrement is at most `1e-8 (1 + |log f|)`. With ODE solutions the gradient of the log-joint has a noise floor, where the
   backtracking cannot see a gain any more and the solve would otherwise stall at the mode.
   `0.0` (default) disables the test.
 - `globalization`: `:linesearch` (default) is the damped Newton ascent with Armijo
@@ -1691,6 +1691,11 @@ end
 _newton_at_mode(gtol::Float64, g, Δ, fval) =
     Δ === nothing || !(dot(g, Δ) > 1.0e4 * gtol^2 * (1 + abs(fval)))
 
+# A step of at most x_abstol ends the solve. In small units every step is that short, so the gain
+# that Δ promises (`slope` = g'Δ, no units) must be at the noise level of log f as well.
+_newton_small_step(newton::NewtonInner, step, slope, fval) =
+    step <= newton.x_abstol && slope <= 1.0e-8 * (1 + abs(fval))
+
 # No step along Δ raises log f. Where the gradient passes the tolerance all the same (large units),
 # the L-BFGS fallback would stop at once: log f is noise there, or b is next to a support edge or a
 # kink. The root of the decrement `slope` = g'Δ, which has no units, tells these apart as the
@@ -1770,7 +1775,7 @@ function _newton_inner_loop(
         Δmax = maximum(abs, Δ)
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
-            α * Δmax <= newton.x_abstol && return _NewtonSol(b, Float64(fval), gn, true, H)
+            _newton_small_step(newton, α * Δmax, slope, fval) && return _NewtonSol(b, Float64(fval), gn, true, H)
             @. b_try = b + α * Δ
             f_try = f(b_try)
             if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
@@ -1852,7 +1857,7 @@ function _newton_exact_loop(
         Δmax = maximum(abs, Δ)
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
-            α * Δmax <= newton.x_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
+            _newton_small_step(newton, α * Δmax, slope, fval) && return _NewtonSol(b, fval, gn, true, copy(H))
             @. b_try = b + α * Δ
             if α == 1.0
                 rt = ForwardDiff.hessian!(rt, f, b_try, cfg, Val(false))

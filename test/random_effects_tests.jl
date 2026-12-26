@@ -261,6 +261,7 @@ end
             ); column = :id
         )
         η3 = RandomEffect(Normal(0.0, sum(x -> x^2, [lo]) + (z = lo, r = 1).z^2); column = :id)
+        η4 = RandomEffect(Normal((η4 = 2lo; η4), 1.0); column = :id)   # its own name is allowed
     end
     dists = create_random_effect_distribution(re)(
         ComponentArray(lo = -0.5), NamedTuple(), NamedTuple(), NamedTuple()
@@ -268,6 +269,7 @@ end
     @test dists.η1 == Normal(0.0, 0.25 + exp(-0.5))
     @test dists.η2 == Normal(0.5, exp(-0.5))
     @test dists.η3 == Normal(0.0, 0.5)
+    @test dists.η4 == Normal(-1.0, 1.0)
     @test get_re_syms(re).η2 == [:lo]
     g = ForwardDiff.derivative(
         lo -> std(

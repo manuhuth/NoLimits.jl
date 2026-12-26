@@ -452,7 +452,7 @@ function _ba_newton_solve(
         accepted = false
         Δmax = maximum(abs, Δ)
         while α >= newton.alpha_min
-            α * Δmax <= newton.x_abstol &&
+            _newton_small_step(newton, α * Δmax, slope, fval) &&
                 return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
             b_try = b .+ α .* Δ
             if α == 1.0

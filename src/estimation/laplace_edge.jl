@@ -781,7 +781,8 @@ end
 # when the iteration fails. `kinks` (`_edge_kinks`): a step across a kink stops there, and the
 # coordinate is held while the slopes on its two sides have opposite signs.
 function _edge_pin(
-        f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnorm = nothing, kinks = nothing
+        f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 100, gnorm = nothing, kinks = nothing,
+        interior::Bool = false
     ) where {F}
     nb = length(b0)
     b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
@@ -801,11 +802,12 @@ function _edge_pin(
             b[j] = hi[j]
         end
     end
-    (any(!=(0), act) || kinks !== nothing) || return nothing
+    (any(!=(0), act) || kinks !== nothing || interior) || return nothing
     tight = min(gtol, 1.0e-8)
     rc = ForwardDiff.DiffResults.HessianResult(b)
     cfg = _logfb_hess_cfg(f, rc, b)
     b_try = similar(b)
+    grow = 1.0
     for _ in 1:maxiters
         rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
         fval = Float64(ForwardDiff.DiffResults.value(rc))
@@ -826,12 +828,10 @@ function _edge_pin(
             (isempty(free) || _newton_at_mode(tight, gf, _newton_direction(H[free, free], gf), fval)) && break
         Δ = Float64[]
         while true
-            chol, _ = _laplace_cholesky_negH(
-                H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-                adaptive = true, scale_factor = 1.0e-6
-            )
-            (chol === nothing || chol.info != 0) && break
-            Δ = chol \ g[free]
+            isempty(free) && break
+            d = _newton_direction(H[free, free], g[free])
+            d === nothing && break
+            Δ = d
             # a coordinate just released that the joint step moves back across its kink or
             # edge stays there in this step: no step length would increase f
             back = [g[j] * d < 0 && (b[j] in (lo[j], hi[j], μ[j]) || b[j] == prevfloat(μ[j], 2)) for (j, d) in zip(free, Δ)]
@@ -844,7 +844,8 @@ function _edge_pin(
             Δ = Float64[]
         end
         isempty(Δ) && break
-        α = 1.0
+        # where log f is not concave a step is at most one local unit long: double it while it holds
+        α = grow = isposdef(Symmetric(-H[free, free])) ? 1.0 : grow
         moved = false
         clamped = false
         while α >= 1.0e-8
@@ -868,6 +869,7 @@ function _edge_pin(
             end
             α /= 2
         end
+        grow = α == grow ? 2 * α : max(α, 1.0)
         (moved || clamped) || break
         for j in free
             b[j] == lo[j] && (act[j] = -1)
@@ -887,7 +889,14 @@ function _edge_pin(
     gn = maximum(abs, view(g, free); init = 0.0)
     # without a held coordinate the interior solve finds modes on kinks more accurately
     (gn > gtol && gnorm !== nothing && any(!=(0), act)) && (gn = gnorm(b, g, free))
-    gn <= gtol || return nothing
+    if gn > gtol   # in small units rounding errors of g exceed the tolerance; the decrement has no units
+        rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
+        Hf = ForwardDiff.DiffResults.hessian(rc)[free, free]
+        _edge_full_rank(Hf) || return nothing   # the decrement misses a flat direction
+        Δ = _newton_direction(Hf, g[free])
+        (Δ !== nothing && 0 <= dot(g[free], Δ) <= 1.0e-10 * (1 + abs(fval))) || return nothing
+        gn = gtol
+    end
     return (b = b, logf = fval, g_norm = gn)
 end
 
@@ -916,7 +925,7 @@ end
 function _edge_pin_kinks(f::F, b, g, lo, hi, gtol, kinks, gnorm) where {F}
     bounded = kinks !== nothing && any(j -> !isnan(kinks[1][j]) && (isfinite(lo[j]) || isfinite(hi[j])), eachindex(lo))
     if !bounded
-        r = _edge_pin(f, b, g, lo, hi, gtol; gnorm = gnorm)
+        r = _edge_pin(f, b, g, lo, hi, gtol; gnorm = gnorm, interior = kinks === nothing)
         (r !== nothing || kinks === nothing) && return r
     end
     return _edge_pin(f, b, g, lo, hi, gtol; gnorm = gnorm, kinks = kinks)

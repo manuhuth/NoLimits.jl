@@ -257,7 +257,7 @@ end
 end
 
 # Augmented matrix `[A b; 0 0]` whose exponential action advances `x' = A x + b`
-# (last row 0 keeps the appended constant 1 fixed). Constant within an event-free
+# (last row 0 keeps the appended constant fixed). Constant within an event-free
 # segment, so it is built once per segment and reused across that segment's grid.
 function _cf_augmented(A, b)
     n = length(b)

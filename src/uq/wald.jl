@@ -777,7 +777,7 @@ function _wald_kink_rows(dm::DataModel, i::Int, θu, η, cache::_LLCache)
     ys = [obs[c][r] for r in eachindex(get_obs_rows(get_row_groups(dm))[i]) for c in get_obs_cols(dm) if !_obs_is_missing(obs[c][r])]
     return [
         (p, v) for (d, y) in zip(ds, ys) for (p, v) in (d isa _UnivariateProduct ? zip(_outcome_parts(d), y) : ((d, y),))
-            if _is_nonsmooth_outcome(p) && !ismissing(v)
+            if p isa Distributions.Laplace && !ismissing(v)
     ]
 end
 function _wald_kink_term(dm::DataModel, inds, θu, η, cache::_LLCache, rows0)
