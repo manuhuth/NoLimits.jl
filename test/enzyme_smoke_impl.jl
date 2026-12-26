@@ -1328,3 +1328,137 @@ end
         Enzyme.API.strictAliasing!(false)
     end
 end
+
+# Gradient of the log-likelihood with Enzyme against ForwardDiff, under both aliasing settings:
+# models with a @DifferentialEquation block need the setting `false`, all others run with the default.
+function _smoke_ll_gradients(model, df; modes = (Enzyme.Reverse,))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    cache = NoLimits.build_ll_cache(dm)
+    fe = dm.model.fixed.fixed
+    θt = get_θ0_transformed(fe)
+    ax, inv = getaxes(θt), get_inverse_transform(fe)
+    x0 = collect(θt) .+ 0.05
+    f(v) = NoLimits.loglikelihood(
+        dm, inv(ComponentArray(v, ax)), ComponentArray(); cache = cache, serialization = NoLimits.EnsembleSerial()
+    )
+    g0 = ForwardDiff.gradient(f, x0)
+    @test all(isfinite, g0)
+    for strict in (true, false), mode in modes
+        Enzyme.API.strictAliasing!(strict)
+        try
+            g = collect(Enzyme.gradient(set_runtime_activity(mode), Const(_SmokeStrictTag{strict}(f)), copy(x0))[1])
+            @test g ≈ g0 rtol = 1.0e-8
+        finally
+            Enzyme.API.strictAliasing!(false)
+        end
+    end
+    return dm
+end
+
+const _SMOKE_ROWS = (;
+    ID = repeat(1:2, inner = 4), t = repeat([0.0, 1.0, 2.0, 3.5], 2),
+    n = [2, 0, 1, 3, 0, 1, 2, 4], b = [1, 0, 1, 1, 0, 1, 1, 0],
+    w = [0.8, 1.7, 0.4, 2.1, 0.6, 1.1, 0.9, 1.5], y = [0.2, 1.1, -0.4, 0.9, 1.5, 0.3, -0.8, 0.6],
+)
+
+@testset "Enzyme smoke: outcomes with the same parameter in all rows (rev)" begin
+    # The gradient had lost rows, and the fit stayed at its start values.
+    counts = @Model begin
+        @fixedEffects begin
+            p = RealNumber(0.3, scale = :logit)
+            a = RealNumber(0.7)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            b ~ Bernoulli(p)
+            n ~ Poisson(exp(a))
+        end
+    end
+    df = DataFrame(_SMOKE_ROWS)
+    allowmissing!(df, :b)
+    df.b[[2, 5]] .= missing
+    dm = _smoke_ll_gradients(counts, df)
+    res = fit_model(dm, NoLimits.MLE(; adtype = NoLimits.Optimization.AutoEnzyme()))
+    θ = get_params(res; scale = :untransformed)
+    @test θ.p ≈ 5 / 6 atol = 1.0e-3
+    @test θ.a ≈ log(13 / 8) atol = 1.0e-3
+    alone = @Model counts begin
+        @formulas begin
+            w ~ Weibull(exp(a), 1 + p)
+        end
+    end
+    _smoke_ll_gradients(alone, DataFrame(_SMOKE_ROWS))
+end
+
+@testset "Enzyme smoke: CAR1 and recursions over the rows (fwd + rev)" begin
+    # Both modes were wrong under the setting that models with an ODE need.
+    car1 = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.4)
+            σ = RealNumber(0.8, scale = :log)
+            τ = RealNumber(1.4, scale = :log)
+            p = RealNumber(0.3, scale = :logit)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ CAR1(a, σ, τ, t; noise = 0.3)
+            b ~ Bernoulli(p)
+        end
+    end
+    _smoke_ll_gradients(car1, DataFrame(_SMOKE_ROWS); modes = (Enzyme.Forward, Enzyme.Reverse))
+    recursion = @Model begin
+        @helpers begin
+            recursion_start(pre, cc) = (x = 0.5, v = [1.0, 1.0])
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (x = 0.3 * pre.c + 0.1 * s.v[1], v = [s.v[2], pre.c])
+        end
+        @fixedEffects begin
+            p = RealNumber(0.3, scale = :logit)
+            a = RealNumber(0.7)
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+            v = Covariate()
+        end
+        @preDifferentialEquation begin
+            c = a
+        end
+        @formulas begin
+            b ~ Bernoulli(p * x)
+        end
+    end
+    _smoke_ll_gradients(recursion, DataFrame(; _SMOKE_ROWS..., x = 0.0, v = 0.0))
+end
+
+@testset "Enzyme smoke: mixtures, censored and truncated outcomes (rev)" begin
+    # A mixture ended the process, a censored Gamma had a wrong derivative in its shape, also at
+    # an integer, and a bound at Inf or at the edge of the support gave NaN.
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(1.95)
+            s = RealNumber(0.8, scale = :log)
+            p = RealNumber(0.3, scale = :logit)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            n ~ MixtureModel([Geometric(p), Geometric(0.6)], [0.4, 0.6])
+            w ~ censored(Gamma(k, s), 0.9, 1.6)
+        end
+    end
+    df = DataFrame(_SMOKE_ROWS)
+    df.w = clamp.(df.w, 0.9, 1.6)
+    _smoke_ll_gradients(model, df)
+    truncations = @Model model begin
+        @formulas begin
+            y ~ truncated(Normal(k, s), -2.0, Inf)
+            w ~ truncated(LogNormal(k, s), 0.0, 3.0)
+        end
+    end
+    _smoke_ll_gradients(truncations, DataFrame(_SMOKE_ROWS))
+end

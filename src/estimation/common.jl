@@ -7325,7 +7325,8 @@ end
 @inline function _accum_obs_val(ll::T, y, dist, col::Symbol, i) where {T}
     _obs_is_missing(y) && return ll
     yv = _obs_shape(dist, _narrow_if_observed(y))
-    v = _fast_logpdf(dist, yv)
+    # Enzyme: a number, not `Union{Nothing, T}`, and no `try` (see `_row_obs`).
+    v = _nl_within_enzyme(nothing) ? _component_logpdf(dist, yv) : _fast_logpdf(dist, yv)
     if v === nothing
         v = try
             _logpdf_ad(dist, yv)
@@ -7412,7 +7413,19 @@ end
 # Outcome distributions of row `i` given the rows before, and the state for the next row
 # (`st = nothing` in the first row). Types decide both branches: a model without a state
 # compiles to the plain `obs_f` call.
-@inline function _row_obs(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F}
+#
+# For Enzyme the row is a call of its own, with a start state that has the type of the later ones
+# (`_row_start`). Otherwise it gave wrong derivatives without an error: in reverse mode rows were
+# lost for a parameter that is the same in all rows, and with `CAR1` or a recursion both modes
+# were wrong under `strictAliasing!(false)`.
+@inline _row_start(::Type{T}, ctx, const_cov, obs_series) where {T} = _nl_within_enzyme(nothing) ?
+    (; rec = _has_recursion(ctx.helpers) ? _rec_start(T, ctx, const_cov) : nothing, ar = _car1_state(length(obs_series), T)) :
+    nothing
+@inline _row_obs(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F} =
+    _nl_within_enzyme(nothing) ?
+    (@noinline _row_obs_body(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)) :
+    (@inline _row_obs_body(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i))
+@inline function _row_obs_body(::Type{T}, st, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i) where {T, F}
     if _has_recursion(ctx.helpers)
         rec = _rec_next(T, st === nothing ? nothing : st.rec, ctx, const_cov, obs_series, vrows, i)
         obs = @inline obs_f(ctx, sol_acc, const_cov, _rec_row(vrows[i], rec))
@@ -7420,7 +7433,7 @@ end
         rec = nothing
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
     end
-    _row_has_car1(obs, obs_series) || return obs, (; rec, ar = nothing)
+    _row_has_car1(obs, obs_series) || return obs, (; rec, ar = st === nothing ? nothing : st.ar)
     ar = st === nothing || st.ar === nothing ? _car1_state(length(obs_series), T) : st.ar
     return _car1_row(obs, obs_series, i, ar), (; rec, ar)
 end
@@ -7430,7 +7443,7 @@ end
 function _row_state(
         ::Type{T}, obs_f::F, ctx, sol_acc, const_cov, obs_series, vrows, i_start::Int
     ) where {T, F}
-    st = (; rec = nothing, ar = nothing)
+    st = something(_row_start(T, ctx, const_cov, obs_series), (; rec = nothing, ar = nothing))
     for i in 1:(i_start - 1)
         _, st = _row_obs(T, st, obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i)
     end
@@ -7452,7 +7465,7 @@ function _ll_rows_obs(
         vrows::Vector{V}, obs_cols, ::Type{T}, rb = nothing
     ) where {F, C, SA, CC, OS, V, T}
     ll = zero(T)
-    st = nothing
+    st = _row_start(T, ctx, const_cov, obs_series)
     for i in eachindex(vrows)
         obs, st = _row_obs(T, st, obs_f, _row_ctx(ctx, rb, i), sol_acc, const_cov, obs_series, vrows, i)
         if _row_has_hmm_dist(obs, obs_series)
@@ -8067,7 +8080,8 @@ _type_has_dual(T) = T isa DataType && (T <: ForwardDiff.Dual || any(_type_has_du
 @inline _has_dual(d) = _holds_dual(d)
 @inline _has_dual(d::_OutcomeContainer) = _holds_dual(d) || any(_has_dual, _outcome_parts(d))
 
-@inline _fast_logpdf(d::_OutcomeContainer, y) = _has_dual(d) ? _container_logpdf(d, y) : nothing
+# Enzyme takes the same way: it ended the process in `logpdf` of a mixture under `strictAliasing!(false)`.
+@inline _fast_logpdf(d::_OutcomeContainer, y) = _has_dual(d) || _nl_within_enzyme(nothing) ? _container_logpdf(d, y) : nothing
 
 @inline function _component_logpdf(d, y)
     v = _fast_logpdf(d, y)
@@ -8107,7 +8121,7 @@ end
 function _container_logpdf(d::Distributions.Censored, y::Real)
     inside = (d.lower === nothing || y > d.lower) && (d.upper === nothing || y < d.upper)
     inside || return _censored_mass(d.uncensored, d.lower, d.upper, y)
-    return _has_dual(d.uncensored) ? _component_logpdf(d.uncensored, y) : nothing
+    return _has_dual(d.uncensored) || _nl_within_enzyme(nothing) ? _component_logpdf(d.uncensored, y) : nothing
 end
 _container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
 _container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
