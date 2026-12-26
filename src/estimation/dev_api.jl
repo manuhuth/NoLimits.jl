@@ -1101,7 +1101,8 @@ are ignored here, as in the SAEM/MCEM E-step.
   scale.
 - `method=:mcmc`: draws directly from the exact posterior with a Turing `sampler` (required, e.g.
   `MH()`, `NUTS()`) via the same batch model the MCEM E-step uses; `log_weights`/`ess` are
-  `nothing`. `b_star` is unused for `:mcmc`.
+  `nothing`. `b_star` is unused for `:mcmc`: the chain starts at a draw from the random-effect
+  distribution, and its first `n_adapt` steps are discarded.
 
 The population form finds the modes (for `:importance`) and returns one sample per batch.
 """
@@ -1125,11 +1126,13 @@ function sample_random_effect_draws(
             zeros(eltype(θ_re), 0, 0), nothing, nothing, :mcmc
         )
         re_names = get_re_names(get_random(get_model(dm)))
-        tkw = (n_samples = n_samples, n_adapt = n_adapt, progress = false)
+        # the chain starts at a prior draw; NUTS leaves out its n_adapt adaptation steps itself
+        burn = _mcmc_sampler_kind(sampler) === :nuts ? 0 : n_adapt
+        tkw = (n_samples = burn + n_samples, n_adapt = n_adapt, progress = false)
         samples, _, _ = _mcem_sample_batch(
             _sampling_dm(dm), batch, θ_re, const_cache, c, sampler, tkw, rng, re_names, false, nothing
         )
-        return RandomEffectPosteriorSample(samples, nothing, nothing, :mcmc)
+        return RandomEffectPosteriorSample(samples[:, max(end - n_samples + 1, 1):end], nothing, nothing, :mcmc)
     elseif method === :importance
         n_b == 0 &&
             return RandomEffectPosteriorSample(

@@ -1062,6 +1062,18 @@ end
         @test smc isa NoLimits.RandomEffectPosteriorSample
         @test size(NoLimits.get_draws(smc), 1) == NoLimits.get_batch_re_dim(infos[1])
         @test NoLimits.get_log_weights(smc) === nothing
+        # the start of the chain, a draw from the prior, is not among the draws
+        firsts = map(1:200) do k
+            only(
+                NoLimits.get_draws(
+                    NoLimits.sample_random_effect_draws(
+                        dm, θhat, infos[1], Float64[]; method = :mcmc, sampler = MH(), n_samples = 1,
+                        const_cache = cc, cache = cache, rng = MersenneTwister(k)
+                    )
+                )
+            )
+        end
+        @test std(firsts) ≈ 1 / sqrt(1 / θhat.ω^2 + 3 / θhat.σ^2) rtol = 0.25
         @test_throws ErrorException NoLimits.sample_random_effect_draws(
             dm, θhat, infos[1], Float64[]; method = :mcmc, const_cache = cc, cache = cache
         )
