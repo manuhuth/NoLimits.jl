@@ -2049,7 +2049,7 @@ function get_laplace_random_effects(
     constants_re = _as_namedtuple(constants_re)
     (get_result(res) isa FrequentistREResult || get_result(res) isa GHQuadratureResult) ||
         error("Laplace-style random-effects accessor requires a Laplace, FOCEI, VEM or GHQuadrature fit result.")
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return NamedTuple()
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
@@ -3090,7 +3090,7 @@ end
 function _sample_conditional_bstars(
         dm::DataModel, batch_infos, bstars, θu, const_cache,
         ll_cache, res::FitResult, n_samples::Int, rng::AbstractRNG;
-        constants_re::NamedTuple = _res_constants_re(res, NamedTuple())
+        constants_re::NamedTuple = _res_constants_re(res, NamedTuple(), dm)
     )
     lcl = ll_cache isa Vector ? ll_cache[1] : ll_cache
     if _is_vem_fit(res) && get_likelihood_weights(dm) === nothing
@@ -3223,7 +3223,7 @@ function sample_random_effects(
     constants_re = _as_namedtuple(constants_re)
     turing_kwargs = _as_namedtuple(turing_kwargs)
     n_samples >= 1 || error("n_samples must be >= 1.")
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
 
     bstars, batch_infos, θu, const_cache, ll_cache, constants_re = _resolve_bstars_for_re(
         dm, res, constants_re
@@ -3539,7 +3539,7 @@ function get_loglikelihood(
     constants_re = _as_namedtuple(constants_re)
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     θu = get_params(res; scale = :untransformed)
     _is_bayesvem_fit(res) &&
         error("get_loglikelihood is not defined for BayesVEM fits: they return a variational posterior and its lower bound (get_objective), not a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.")
@@ -3824,7 +3824,7 @@ function _quadrature_parts(
         )
     end
 
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     constants_re_in = constants_re
     θu = get_params(res; scale = :untransformed)
     # Upcast to Float64 if needed (SAEM stores Float32; Hessian computation requires Float64)
@@ -4024,7 +4024,7 @@ const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
 const _QUAD_AUTO_MAX_NODES = 10_000
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
-    cre = _res_constants_re(res, kw.constants_re)
+    cre = _res_constants_re(res, kw.constants_re, dm)
     # the same layout as the evaluation, with the annealed SAEM levels pinned (#578)
     if get_result(res) isa SAEMResult && hasproperty(res.result.notes, :anneal_to_fixed)
         θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
@@ -4096,7 +4096,7 @@ end
         end
     end
     if _base_method(get_method(res)) isa Union{Laplace, FOCEI} &&
-            _stored_eb_modes(dm, res, [s.info for s in c.batches], _res_constants_re(res, kw.constants_re)) !== nothing
+            _stored_eb_modes(dm, res, [s.info for s in c.batches], _res_constants_re(res, kw.constants_re, dm)) !== nothing
         bias = -get_objective(res) - c.offset - v
         abs(bias) > 1 && @warn "get_marginal_likelihood: the objective of this $(nameof(typeof(_base_method(get_method(res))))) fit is a log-likelihood $(round(abs(bias); digits = 1)) $(bias > 0 ? "above" : "below") the marginal log-likelihood; compare models with the marginal log-likelihood, not with the objective."
     end
@@ -4414,7 +4414,7 @@ function complete_data_loglikelihood(
         ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood(
@@ -4439,7 +4439,7 @@ function complete_data_loglikelihood_per_individual(
         ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
-    constants_re = _res_constants_re(res, constants_re)
+    constants_re = _res_constants_re(res, constants_re, dm)
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood_per_individual(

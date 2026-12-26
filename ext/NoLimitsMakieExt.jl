@@ -58,7 +58,7 @@ using NoLimits: _check_re_correlation, COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, CO
     _density_grid_discrete, _density_interval_slice, _ebe_by_level,
     _ebe_by_level_mcmc,
     _ensure_save_path, _eta_vec_from_levels, _bin_centers, _extend_bin_series,
-    _filter_re_without_covariates, _fit_constants_re, _fit_curve_from_cache,
+    _filter_re_without_covariates, _fit_curve_from_cache,
     _flatten_param_with_labels, _float_if_real, _get_dm, _get_observable,
     _get_x_values,
     _histogram_xy, _hmm_filtered_row_dist, _hmm_with_prior, _individual_id, _interp_linear, _is_bernoulli,

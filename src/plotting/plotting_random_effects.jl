@@ -29,14 +29,6 @@ function _resolve_re_names(dm::DataModel, re_names)
     return re_list
 end
 
-function _fit_constants_re(res::FitResult)
-    if hasproperty(res, :fit_kwargs)
-        kw = get_fit_kwargs(res)
-        return haskey(kw, :constants_re) ? getfield(kw, :constants_re) : NamedTuple()
-    end
-    return NamedTuple()
-end
-
 function _filter_re_without_covariates(res::FitResult, re_list)
     usage = get_re_covariate_usage(res)
     out = Symbol[]

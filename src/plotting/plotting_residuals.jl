@@ -468,27 +468,6 @@ function _residual_row(;
     )
 end
 
-function _ensure_obs_cache_nonmcmc(
-        res::FitResult,
-        dm::DataModel,
-        cache::Union{Nothing, PlotCache},
-        params::NamedTuple,
-        constants_re::NamedTuple,
-        ode_args::Tuple,
-        ode_kwargs::NamedTuple,
-        rng::AbstractRNG
-    )
-    if cache !== nothing
-        cache.obs_dists === nothing || return cache
-        # keeps the params and random effects the cache was built with
-        return _fill_plot_cache(dm, cache.params, cache.random_effects, constants_re, true, ode_args, ode_kwargs)
-    end
-    return build_plot_cache(
-        res; dm = dm, params = params, constants_re = constants_re,
-        cache_obs_dists = true, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-    )
-end
-
 """
     get_residuals(res::FitResult; dm, cache, observables, individuals_idx, obs_rows,
                   x_axis_feature, params, constants_re, cache_obs_dists, residuals,
@@ -505,7 +484,9 @@ Compute residuals for each observation and return a `DataFrame`.
 
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
-- `cache::Union{Nothing, PlotCache} = nothing`: pre-computed plot cache.
+- `cache::Union{Nothing, PlotCache} = nothing`: pre-computed plot cache. It fixes the data,
+  the parameters, the random effects and the ODE solutions: pass `dm`, `params`,
+  `constants_re`, `ode_args` and `ode_kwargs` to [`build_plot_cache`](@ref) instead.
 - `observables`: outcome name(s) to include, or `nothing` for all.
 - `individuals_idx`: individuals to include, or `nothing` for all.
 - `obs_rows`: specific observation row indices to include, or `nothing` for all.
@@ -598,7 +579,8 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     _is_posterior_draw_fit(res) || _check_cache_overrides(
-        "get_residuals", cache, params, constants_re, _cache_dm_conflict(dm, cache)
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(dm, cache);
+        ode_args, ode_kwargs
     )
     _warn_unused_cache("get_residuals", res, cache)
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
@@ -765,19 +747,13 @@ function get_residuals(
             end
         end
     else
-        res_use = res
-        cache_use = cache_obs_dists ?
-            _ensure_obs_cache_nonmcmc(
-                res_use, dm, cache, params, constants_re_use, ode_args, ode_kwargs, rng
-            ) :
-            (
-                cache === nothing ?
-                build_plot_cache(
-                    res_use; dm = dm, params = params, constants_re = constants_re_use,
-                    cache_obs_dists = false, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-                ) :
-                cache
+        cache_use = cache
+        if cache_use === nothing
+            cache_use = build_plot_cache(
+                res; dm = dm, params = params, constants_re = constants_re_use,
+                cache_obs_dists = cache_obs_dists, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
             )
+        end
 
         for i in inds
             ind = get_individuals(dm)[i]
@@ -913,16 +889,14 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
-    _check_cache_overrides("get_residuals", cache, params, constants_re)
+    _check_cache_overrides(
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(dm, cache); ode_args, ode_kwargs
+    )
     cache_use = cache
     if cache_use === nothing
         cache_use = build_plot_cache(
             dm; params = params, constants_re = constants_re,
             cache_obs_dists = cache_obs_dists, ode_args = ode_args, ode_kwargs = ode_kwargs, rng = rng
-        )
-    elseif cache_obs_dists && cache_use.obs_dists === nothing
-        cache_use = _fill_plot_cache(
-            dm, cache_use.params, cache_use.random_effects, constants_re, true, ode_args, ode_kwargs
         )
     end
 
@@ -939,7 +913,7 @@ function get_residuals(
         x_axis_feature = x_axis_feature,
         cache_obs_dists = cache_obs_dists, residuals = residuals,
         fitted_stat = fitted_stat, randomize_discrete = randomize_discrete,
-        cdf_fallback_mc = cdf_fallback_mc, ode_args = ode_args, ode_kwargs = ode_kwargs,
+        cdf_fallback_mc = cdf_fallback_mc,
         mcmc_draws = mcmc_draws, mcmc_warmup = mcmc_warmup, mcmc_quantiles = mcmc_quantiles,
         rng = rng, return_draw_level = return_draw_level
     )
@@ -1112,8 +1086,7 @@ function predict(
         ode_args, ode_kwargs
     )
     df = get_residuals(
-        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
-        ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
+        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat, kwargs...
     )
     return _prediction_frame(df.id, df.time, df.observable, df.y, df.fitted)
 end
@@ -1335,8 +1308,7 @@ function _predict_marginal(
                     ode_args, ode_kwargs
                 )
                 get_residuals(
-                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
-                    ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
+                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat, kwargs...
                 )
             end for s in 1:marginal_draws
     )

@@ -114,6 +114,8 @@ The cache contains:
 - ODE solutions for each individual when the model includes a `@DifferentialEquation` block
 - Optional per-observation outcome distributions when `cache_obs_dists=true`
 
+A cache fixes all of these. Next to a `cache`, `get_residuals` and the plots of a fit reject another `dm`, `params`, `constants_re`, `ode_args` or `ode_kwargs`; pass them to `build_plot_cache` instead.
+
 For MCMC fits, cache construction also accepts `mcmc_draws` and `mcmc_warmup`. The plotting functions and `get_residuals` draw from the posterior themselves and do not use a cache (they warn when given one): pass these settings, `params` and `constants_re` to them directly.
 
 ```@example plotting_overview
