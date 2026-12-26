@@ -46,26 +46,39 @@ function Base.showerror(io::IO, e::MethodChainError)
     return nothing
 end
 
-# The estimate of a stage as the start of `method`. It can lie outside the declared bounds
-# (`ignore_model_bounds`, a posterior mean), where `_validate_theta_0` would stop the chain.
+# The estimate of a stage as the start of `method`. `_validate_theta_0` would stop the chain at a value
+# outside the declared bounds (`ignore_model_bounds`, a posterior mean), which moves to the bound, and
+# at one without a finite transformed value (a standard deviation of 0), which starts afresh.
 @once function _stage_start(dm::DataModel, res::FitResult, method, constants)
-    θ = get_params(res; scale = :untransformed)
-    m = _base_method(method)
-    hasproperty(m, :ignore_model_bounds) && m.ignore_model_bounds && return θ
-    fe = get_fixed(get_model(dm))
-    lower, upper = get_bounds_untransformed(fe)
-    moved = Symbol[]
+    θ = copy(get_params(res; scale = :untransformed))
+    m, fe = _base_method(method), get_fixed(get_model(dm))
+    clamped = !(hasproperty(m, :ignore_model_bounds) && m.ignore_model_bounds)
+    declared, (lower, upper) = get_θ0_untransformed(fe), get_bounds_untransformed(fe)
+    moved, reset = Symbol[], Symbol[]
     for n in get_names(fe)
+        haskey(constants, n) && continue
         v, lo, hi = getproperty(θ, n), getproperty(lower, n), getproperty(upper, n)
-        (haskey(constants, n) || length(lo) != length(v)) && continue
-        inside = map((x, l, h) -> _in_bounds(x, l, h) ? x : clamp(x, l, h), v, lo, hi)
-        isequal(inside, v) && continue
-        isempty(moved) && (θ = copy(θ))
-        push!(moved, n)
-        setproperty!(θ, n, inside)
+        if clamped && length(lo) == length(v) && !all(_in_bounds.(v, lo, hi))
+            v = clamp.(v, lo, hi)
+            push!(moved, n)
+        end
+        try
+            alone = copy(declared)
+            setproperty!(alone, n, v)
+            _validate_theta_0(dm, alone; check_bounds = false)
+        catch err
+            err isa InterruptException && rethrow()
+            v = getproperty(declared, n)
+            push!(reset, n)
+        end
+        n in moved || n in reset || continue
+        setproperty!(θ, n, v)
     end
+    setdiff!(moved, reset)
     isempty(moved) ||
         @warn "The estimate of $(join(moved, ", ")) lies outside the declared bounds; $(_stage_name(method)) starts at the bound."
+    isempty(reset) ||
+        @warn "The estimate of $(join(reset, ", ")) is at the edge of its range (e.g. a variance of 0), where $(_stage_name(method)) cannot start; it starts from the value in @fixedEffects."
     return θ
 end
 
@@ -176,11 +189,17 @@ end
     o isa VEM && _vem_check_optimizer(o.optimizer)
     hasproperty(o, :adtype) && _require_enzyme_backend(o.adtype)
     o isa GHQuadrature && o.adtype isa Optimization.AutoEnzyme && fail("does not support adtype = AutoEnzyme().")
-    # the other methods resolve `lb` and `ub` for a part of the free parameters
+    # the EM methods and `Pooled` resolve `lb` and `ub` for a part of the free parameters
     o isa Union{MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM} && !isempty(free) && resolve_optimizer_bounds(
         fe, free, _ca_subset(get_θ0_transformed(fe), free), o.optimizer, o.lb, o.ub, constants;
         ignore_model_bounds = o.ignore_model_bounds, method_label = name, prior_support = o isa MAP
     )
+    if o isa Union{_SAEMLike, _MCEMLike}
+        lb, ub = (_em_named_bounds(b, get_θ0_transformed(fe), free, name) for b in (o.lb, o.ub))
+        _em_fit_bounds(fe, free, Symbol[], lb, ub, name)
+    elseif o isa Union{Pooled, PooledMap}
+        foreach(b -> _pooled_vector_bound(dm, b, constants), (o.lb, o.ub))
+    end
     return nothing
 end
 

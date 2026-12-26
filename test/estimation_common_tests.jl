@@ -1019,6 +1019,11 @@ end
     @test_throws r"MLE" fit_model(dm, (saem, NoLimits.MLE()))
     @test_throws r"takes one method" NoLimits.fit_method(dm, (saem, laplace))
     @test_throws r"MiniBatch takes one method" NoLimits.MiniBatch((saem, laplace))
+    @test_throws r"^ArgumentError: SAEM: lb/ub name" fit_model(dm, (laplace, NoLimits.SAEM(; lb = (; zz = 1.0))))
+    # a stage cannot start from a standard deviation of 0
+    zero_sd = NoLimits.build_fit_result(dm, laplace, NoLimits.ComponentArray(a = 0.3, σ = 0.2, ω = 0.0); objective = 0.0)
+    start = @test_logs (:warn, r"ω is at the edge") NoLimits._stage_start(dm, zero_sd, laplace, NamedTuple())
+    @test collect(start) == [0.3, 0.2, 0.4]
     # a stage that fails while it runs keeps the finished fits
     err = NoLimits.MethodChainError(2, :Laplace, FitResult[r1], ErrorException("boom"))
     @test occursin(r"stage 2 \(Laplace\).*boom.*theta_0_untransformed = \(a = "s, sprint(showerror, err))

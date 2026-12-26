@@ -131,6 +131,13 @@ function _fq_try_loglikelihood(res::FitResult, dm::Union{Nothing, DataModel})
     end
 end
 
+# Names the methods of a chain; the summary itself describes the fit of the last one.
+function _fq_chain_note(res::FitResult)
+    chain = get(something(_chain_notes(res), NamedTuple()), :method_chain, nothing)
+    chain === nothing && return String[]
+    return ["Fit of the last method of the chain $(join((s.method for s in chain.stages), " -> "))."]
+end
+
 function _fq_try_iterations(res::FitResult)
     try
         return get_iterations(res)
@@ -528,7 +535,7 @@ function summarize(
     re_label, re_rows, notes3 = _fq_random_effect_block(res, dm; constants_re = constants_re)
     loglik, notes4 = _fq_try_loglikelihood(res, dm)
 
-    notes = String[]
+    notes = _fq_chain_note(res)
     append!(notes, notes1)
     append!(notes, notes2)
     append!(notes, notes3)
@@ -867,7 +874,7 @@ function summarize(
 
     cov_rows, n_obs_total, n_missing_total, notes_cov = _fq_try_outcome_coverage(dm)
     re_label, re_rows, notes_re = _fq_random_effect_block(res, dm; constants_re = constants_re)
-    notes = String[]
+    notes = _fq_chain_note(res)
     append!(notes, _fq_uq_notes(uq))
     append!(notes, align_notes)
     append!(notes, notes_cov)

@@ -110,6 +110,9 @@ never chained by default.
 - If a later method fails, the error holds the finished fits:
   `try ... catch err; err.results; end`.
 - After `MCMC` or `VI`, the next method starts from the posterior mean.
+- An estimate from which no method can start, such as a standard deviation of exactly 0, goes back to its
+  value in `@fixedEffects`, with a warning. An estimate close to such an edge is used as it is, and like any
+  start there it can make the next method stop early, so check `get_converged`.
 - `Multistart`, `fit_cv` and `store_compiled` also accept a chain. `MiniBatch` wraps single methods inside it.
 
 ## Multistart Wrapper
