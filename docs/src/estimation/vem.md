@@ -301,8 +301,9 @@ marginal log-likelihood at its estimate; accessors called on `res_ms` use that r
   from the fitted variational distribution of each batch, ``b = m_i + L_i \xi`` with
   ``\xi \sim N(0, I)`` (through the prior transport for non-Gaussian random effects). For a
   `PlanarFlowFamily` the draws come from its moment-matched Gaussian; batches of weight zero
-  are drawn from the Laplace approximation at ``\hat\theta``. Fits restored with `load_fit`
-  sample the same way.
+  are drawn from the Laplace approximation at ``\hat\theta``, and so are all batches when
+  `sample_random_effects` gets other data or another `constants_re` than the fit. Fits restored
+  with `load_fit` sample the same way.
 - [`fit_cv`](@ref) passes `constants_re` to the VEM training fits.
 
 ## API

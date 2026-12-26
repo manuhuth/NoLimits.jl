@@ -1139,6 +1139,32 @@ end
     sre = sample_random_effects(rv; n_samples = 3, rng = Xoshiro(1))
     @test nrow(sre.η) == 3 * 60
 
+    # q belongs to the data of the fit, which a copy also holds
+    df = NoLimits.get_df(dm)
+    dm_of(d) = DataModel(NoLimits.get_model(dm), d; primary_id = :ID, time_col = :t)
+    @test isequal(sample_random_effects(dm_of(copy(df)), rv; n_samples = 3, rng = Xoshiro(1)).η, sre.η)
+    # for other outcomes the draws follow the exact posterior of these
+    df2 = copy(df)
+    df2.y = reverse(df.y)
+    dm2 = dm_of(df2)
+    X = [ones(6) 0.0:5.0]
+    P = X' * X / θv.σ^2 + inv(θv.Ω)
+    for s in (
+            sample_random_effects(dm2, rv; n_samples = 400, rng = Xoshiro(1)).η,
+            sample_random_effects(NoLimits.reestimate_ebes(dm2, rv); n_samples = 400, rng = Xoshiro(1)).η,
+        )
+        z = map(1:60) do i
+            m = P \ (X' * (df2.y[df2.ID .== i] .- X * [θv.a, θv.b]) / θv.σ^2)
+            k = s.ID .== i
+            maximum(abs, ([mean(s.η_1[k]), mean(s.η_2[k])] .- m) ./ sqrt.(diag(inv(P))))
+        end
+        @test maximum(z) < 0.3     # Monte Carlo SD 0.05
+    end
+    @test_throws "fitted to other data" get_variational_distributions(dm2, rv)
+    # nor does q hold for other constants
+    s0 = sample_random_effects(rv; constants_re = (; η = Dict(1 => [0.0, 0.0])), n_samples = 2).η
+    @test all(iszero, s0.η_1[s0.ID .== 1]) && !any(iszero, s0.η_1[s0.ID .!= 1])
+
     @test NoLimits._cv_method_accepts_constants_re(NoLimits.VEM())
     cv = cross_validate(dm, 2; kind = :observation, rng = Xoshiro(4))
     cres = fit_cv(

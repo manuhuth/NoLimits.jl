@@ -72,9 +72,10 @@ eliminating interpreter and compilation overhead.
 - `rw_init::Float64 = 0.5`: saemix initial RW scale multiplier.
 - `cold_start_sweeps::Int = 50`: burn-in sweeps run, and discarded, each time an existing
   chain is replaced by a new one started from a prior draw. This happens with
-  `warm_start = false` (SAEM, MCEM, `sample_random_effects`) at every E-step after the
+  `warm_start = false` (SAEM, MCEM) at every E-step after the
   first, so each of these E-steps costs `cold_start_sweeps` sweeps more than with the
   default `warm_start = true`, which keeps the chains and runs no burn-in.
+  `sample_random_effects` runs one chain, whose burn-in is its keyword `n_adapt`.
 
 Backward-compatible aliases:
 

@@ -2342,12 +2342,17 @@ Columns:
   in [`sample_random_effects`](@ref));
 - `coordinates`: one `(re, level, component)` named tuple per entry of `mean`: the random
   effect, its grouping level and the component index (`1` for a scalar random effect).
+
+`dm` must hold the data of the fit.
 """
 function get_variational_distributions(dm::DataModel, res::FitResult)
     notes = get_notes(res)
     (notes isa NamedTuple && haskey(notes, :variational_params)) ||
         error("get_variational_distributions requires a VEM fit result.")
-    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, NamedTuple(), dm))
+    constants_re = _res_constants_re(res, NamedTuple(), dm)
+    _has_fitted_q(dm, res, constants_re) ||
+        error("get_variational_distributions: the variational distributions were fitted to other data or constants_re than those of this DataModel and result (for example of reestimate_ebes); pass the DataModel and the result of the fit.")
+    _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     keep = notes.variational_batches
     qs = notes.variational_params
     (
