@@ -252,8 +252,8 @@ end
     function score(θ, j)     # gradient of the negative log-likelihood of row j
         g = [(θ.a - df.z[j]) / 0.25, 0.0, 0.0]
         ismissing(df.y[j]) && return g
-        r = df.y[j] - (θ.a + θ.c * df.t[j])
-        return g .+ [-sign(r) / θ.b .* x(j); 1 - abs(r) / θ.b]
+        r = df.y[j] - (θ.a + θ.c * df.t[j])     # the fit passes through some rows: at r = 0 AD takes the slope 1 for abs
+        return g .+ [-copysign(1.0, r) / θ.b .* x(j); 1 - abs(r) / θ.b]
     end
     vcov_t(res; kw...) = get_uq_vcov(compute_uq(res; n_draws = 30, kw...); scale = :transformed)
     # the priors have curvature 1 in a, c and log b
