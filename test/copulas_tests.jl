@@ -93,19 +93,33 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test isfinite(NoLimits.get_loglikelihood(dm_cop, res))
     end
 
-    # `SaemixMH` took its first step sizes from `cov`, which a copula does not have.
+    # `SaemixMH` took its first step sizes from `cov`, which a copula does not have, and from the
+    # `var` of the margins, which `LogitNormal` does not have.
     @testset "SaemixMH: posterior of one person, SAEM fit" begin
-        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm_cop)))
-        _, infos, cc = NoLimits.build_re_batch_infos(dm_cop, NamedTuple())
-        s, _, _ = NoLimits._mcem_sample_batch(
-            dm_cop, infos[1], θ0, cc, NoLimits.build_ll_cache(dm_cop), NoLimits.SaemixMH(),
-            (n_samples = 10_000,), Xoshiro(1), [:D], true, nothing
-        )
-        # prior draws, weighted with the likelihood of this person
-        X = rand(Xoshiro(2), Copulas.SklarDist(Copulas.ClaytonCopula(2, 3.0), (Normal(0.2, 0.9), Normal(-0.3, 0.6))), 100_000)
-        y = df_re.y[df_re.ID .== only(NoLimits.get_inds(infos[1]))]
-        w = [exp(sum(logpdf.(Normal(x[1] + 0.5 * x[2], 0.7), y))) for x in eachcol(X)]
-        @test vec(mean(s; dims = 2)) ≈ X * w ./ sum(w) atol = 0.05
+        fx_logit = @Model fx_cop begin
+            @randomEffects begin
+                D = RandomEffect(
+                    Copulas.SklarDist(
+                        Copulas.ClaytonCopula(2, 3.0),
+                        (Normal(mu1, 0.9), LogitNormal(mu2, 0.6))
+                    ); column = :ID
+                )
+            end
+        end
+        dm_logit = DataModel(fx_logit, df_re; primary_id = :ID, time_col = :t)
+        for (dm, margin) in ((dm_cop, Normal(-0.3, 0.6)), (dm_logit, LogitNormal(-0.3, 0.6)))
+            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+            _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+            s, _, _ = NoLimits._mcem_sample_batch(
+                dm, infos[1], θ0, cc, NoLimits.build_ll_cache(dm), NoLimits.SaemixMH(),
+                (n_samples = 10_000,), Xoshiro(1), [:D], true, nothing
+            )
+            # prior draws, weighted with the likelihood of this person
+            X = rand(Xoshiro(2), Copulas.SklarDist(Copulas.ClaytonCopula(2, 3.0), (Normal(0.2, 0.9), margin)), 100_000)
+            y = df_re.y[df_re.ID .== only(NoLimits.get_inds(infos[1]))]
+            w = [exp(sum(logpdf.(Normal(x[1] + 0.5 * x[2], 0.7), y))) for x in eachcol(X)]
+            @test vec(mean(s; dims = 2)) ≈ X * w ./ sum(w) atol = 0.05
+        end
         res = fit_model(dm_cop, NoLimits.SAEM(; maxiters = 3, progress = false, louis = false); rng = Xoshiro(3))
         @test isfinite(NoLimits.get_loglikelihood(dm_cop, res))
     end
