@@ -264,7 +264,7 @@ function _beyond_scale(spec, pr, v)
     return any(enumerate(kinds)) do (i, k)
         a, b = k === :log ? (0.0, Inf) : NoLimits._is_logit_scale(k) ? NoLimits._logit_domain(k) : (-Inf, Inf)
         any((a - 1.0e-8, b + 1.0e-8)) do x
-            isfinite(x) && _mcmc_insupport(pr, v isa Real ? x : [j == i ? x : float(v[j]) for j in eachindex(v)])
+            isfinite(x) && _mcmc_insupport(NoLimits._mcmc_sampling_dist(pr), v isa Real ? x : [j == i ? x : float(v[j]) for j in eachindex(v)])
         end
     end
 end

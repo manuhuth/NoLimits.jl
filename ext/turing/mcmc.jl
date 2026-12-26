@@ -552,7 +552,7 @@ function _mcmc_start(θ::ComponentArray, priors::NamedTuple, sampler)
         v = getproperty(θ, n)
         # Bijectors cannot link a start outside the prior support (#495).
         x = NoLimits._mcmc_sampling_value(pr, v)
-        _mcmc_insupport(NoLimits._mcmc_sampling_dist(pr), x) || throw(
+        _mcmc_insupport(NoLimits._mcmc_sampling_dist(pr), x) && isfinite(NoLimits._mcmc_prior_correction(pr, x)) || throw(
             ArgumentError("MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr).")
         )
         _mcmc_check_start_edge(n, v, pr, sampler)
@@ -657,6 +657,7 @@ function NoLimits._mcmc_fit_impl(
         error("MCMC requires at least one sampled parameter. For fixed-effects-only models, leave at least one fixed effect free.")
     end
     NoLimits._require_all_priors(priors, free_names, "MCMC")
+    method.sampler === :bayesvem || NoLimits._check_transition_matrix_priors(fe, free_names, "MCMC")
     if theta_0_untransformed !== nothing
         for n in fixed_names
             hasproperty(theta_0_untransformed, n) ||

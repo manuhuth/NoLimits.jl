@@ -634,13 +634,13 @@ function _finalize_wald_uqresult(
 
     ext = _extend_natural_stickbreak(
         fe, free_names, active_names, active_kinds,
-        est_n, draws_n, intervals_n
+        est_n, draws_n, intervals_n; active_idx = active_idx
     )
     names_n = ext !== nothing ? ext[1] : nothing
     est_n_use = ext !== nothing ? ext[2] : est_n
     draws_n_use = ext !== nothing ? ext[3] : draws_n
     intervals_n_use = ext === nothing ? intervals_n : df === nothing ? ext[4] :
-        _extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_n, draws_q, intervals_n)[4]
+        _extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_n, draws_q, intervals_n; active_idx = active_idx)[4]
     # Covariance from the finite rows only, of whatever the stickbreak extension produced.
     Vn_src = draws_n_use !== nothing ? draws_n_use : draws_n
     Vn_rows = _wald_usable_rows(Vn_src, n_draws)
@@ -668,7 +668,7 @@ function _finalize_wald_uqresult(
         if ext !== nothing
             # a derived last probability is undefined when one of its summands is
             est_mask = ifelse.(mask_n, NaN, est_n)
-            mask_n = isnan.(_extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_mask, nothing, nothing)[2])
+            mask_n = isnan.(_extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_mask, nothing, nothing; active_idx = active_idx)[2])
         end
         for (m, V, ints, draws) in (
                 (affected, Vt, intervals_t, draws_t),
@@ -761,6 +761,32 @@ function _resolve_wald_re_approx_method(
     re_approx == :focei && return FOCEI()
     re_approx == :laplace && return Laplace()
     error("For MCEM/SAEM Wald UQ, re_approx must be :auto, :focei or :laplace.")
+end
+
+# A `Distributions.Laplace` outcome has a kink at its location μ: the log-likelihood has no Hessian there, and
+# elsewhere its Hessian holds nothing about μ. These rows enter the Hessian with their Fisher information
+# instead, 1/b² for μ and for the scale b. `_wald_kink_rows`: the rows of individual `i` as (distribution,
+# observation); `nothing` when the model fails to evaluate. `_wald_kink_term`: swaps their negative
+# log-likelihood for a quadratic function with that Hessian at the estimate (distributions `rows0`).
+# shortcut: a Laplace inside a truncated, censored or mixture outcome is not seen; add it to `_is_nonsmooth_outcome`
+function _wald_kink_rows(dm::DataModel, i::Int, θu, η, cache::_LLCache)
+    ds, ys = Any[], Any[]
+    _focei_collect_obs_dists!(ds, dm, i, θu, η isa Vector ? η[i] : η, cache) || return nothing
+    n = length(get_obs_rows(get_row_groups(dm))[i])
+    _focei_push_ys_ind!(ys, get_obs(get_series(get_individuals(dm)[i])), n, _focei_cols_val(get_obs_cols(dm)))
+    return [(d, y) for (d, y) in zip(ds, ys) if _is_nonsmooth_outcome(d)]
+end
+function _wald_kink_term(dm::DataModel, inds, θu, η, cache::_LLCache, rows0)
+    out = 0.0
+    for i in inds
+        isempty(rows0[i]) && continue
+        rows = _wald_kink_rows(dm, i, θu, η, cache)
+        rows === nothing && return Inf
+        out += _ind_wv(dm, i) * sum(zip(rows, rows0[i])) do ((d, y), (d0, _))
+            logpdf(d, y) + ((d.μ - d0.μ)^2 + (d.θ - d0.θ)^2) / (2 * d0.θ^2)
+        end
+    end
+    return out
 end
 
 function _compute_uq_wald_no_re(
@@ -881,8 +907,28 @@ function _compute_uq_wald_no_re(
         return obj
     end
 
+    ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
+    θ_eta(x) = (θu = _symmetrize_psd_params(_θu_from_active(x), fe); (θu, eta_for(θu)))
+    kink_rows = let (θu, η) = θ_eta(xhat_active)
+        map(eachindex(get_individuals(dm))) do i
+            r = iszero(_ind_wv(dm, i)) ? nothing : _wald_kink_rows(dm, i, θu, η, ll_cache_local)
+            r === nothing ? Tuple{Any, Any}[] : r
+        end
+    end
+    kinked = any(!isempty, kink_rows)
+    # the objective `obj` of the individuals `inds` for its Hessian
+    function smooth(obj, inds)
+        kinked || return obj
+        return function (x)
+            v = obj(x)
+            return isfinite(v) ? v + _wald_kink_term(dm, inds, θ_eta(x)..., ll_cache_local, kink_rows) : v
+        end
+    end
+    kinked && vcov !== :hessian &&
+        @warn "Wald UQ: with a Distributions.Laplace outcome, vcov = :$(vcov) allows for correlation within individuals, but still assumes that the errors are Laplace distributed: their density at zero enters the Hessian."
+
     H_active, backend_used = _hessian_from_objective(
-        obj_active, xhat_active;
+        smooth(obj_active, eachindex(kink_rows)), xhat_active;
         backend = hessian_backend,
         fd_abs_step = fd_abs_step,
         fd_rel_step = fd_rel_step,
@@ -911,7 +957,6 @@ function _compute_uq_wald_no_re(
         Vdet = _wald_determined_vcov(H_active, nothing, unit_free)
         copy(bread)
     elseif vcov == :sandwich || vcov in _WALD_CR
-        ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         G = zeros(Float64, length(active_idx), length(get_individuals(dm)))
         Hs = Matrix{Float64}[]
         vcov in _WALD_CR && _wald_check_cr(vcov, length(get_individuals(dm)), neg)
@@ -942,7 +987,7 @@ function _compute_uq_wald_no_re(
             vcov in _WALD_CR && push!(
                 Hs, first(
                     _hessian_from_objective(
-                        obj_i, xhat_active; backend = hessian_backend, fd_abs_step = fd_abs_step,
+                        smooth(obj_i, i:i), xhat_active; backend = hessian_backend, fd_abs_step = fd_abs_step,
                         fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries
                     )
                 )

@@ -141,6 +141,30 @@ using Random
     end
 
     # -----------------------------------------------------------------------
+    # 4b. coordinates that Wald UQ holds at a limit of their scale are not active
+    # -----------------------------------------------------------------------
+    @testset "_extend_natural_stickbreak with held coordinates" begin
+        fe = @fixedEffects begin
+            mu = RealNumber(0.3; scale = :log)
+            T = DiscreteTransitionMatrix([0.8 0.2; 0.3 0.7]; calculate_se = true)
+            pi = ProbabilityVector([0.3, 0.4, 0.3]; calculate_se = true)
+        end
+        free = [:mu, :T, :pi]
+        names_t = [:mu, :T_1, :T_2, :pi_1, :pi_2]
+        kinds = [:log, :stickbreakrows, :stickbreakrows, :stickbreak, :stickbreak]
+        est = [0.0, 0.8, 0.3, 0.3, 0.4]
+        derived(idx) = NoLimits._extend_natural_stickbreak(
+            fe, free, names_t[idx], kinds[idx], est[idx], nothing, nothing; active_idx = idx
+        )
+        ext_names, ext_est = derived(collect(2:5))   # mu held
+        @test ext_names == [names_t[2:5]; :T_3; :T_4; :pi_3]
+        @test ext_est ≈ [est[2:5]; 0.2; 0.7; 0.3]
+        @test derived(collect(1:5))[2] ≈ [est; 0.2; 0.7; 0.3]
+        # a block that is held in part has no derived entry
+        @test derived([1, 2, 3, 5])[1] == [:mu, :T_1, :T_2, :pi_2, :T_3, :T_4]
+    end
+
+    # -----------------------------------------------------------------------
     # 5. UQResult now has parameter_names_natural field
     # -----------------------------------------------------------------------
     @testset "UQResult struct has parameter_names_natural field" begin

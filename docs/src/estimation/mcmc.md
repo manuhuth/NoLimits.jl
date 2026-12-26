@@ -27,6 +27,8 @@ Note that `MCMC` samples on the natural (untransformed) parameter scale. The par
 
 Declared bounds are not enforced either: `lower`/`upper` of a scalar or vector parameter, and `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`. Draws and posterior means can lie outside them wherever the prior has mass there, and `MCMC` warns in that case (for eigenvalue bounds always). For scalars, use a prior restricted to the bounds, for example `truncated(prior, lower, upper)`. For eigenvalue bounds, choose a matrix prior with little mass outside them, or use a method that enforces them, such as `MAP`, `Laplace` or `FOCEI`. `fix_eigenvalues` and `blocks` are respected.
 
+A `ProbabilityVector` always sums to 1 and a `RealDiagonalMatrix` stays diagonal: a prior on a larger space, such as a vector of `Beta` priors or a `Wishart`, is restricted to these values. `DiscreteTransitionMatrix` and `ContinuousTransitionMatrix` parameters need `sampler = :bayesvem` (see below): Distributions.jl has no distribution on transition matrices, and Turing's samplers would treat all entries as free. With another sampler `MCMC` throws an `ArgumentError`, unless the matrix is held in `constants` or has a user-defined prior whose draws are transition matrices.
+
 ## Basic Usage (Mixed Effects, Nonlinear in Random Effects)
 
 ```julia

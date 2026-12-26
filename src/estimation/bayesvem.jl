@@ -155,6 +155,10 @@ const _BV_SLOPE_MAX = 200
 const _BV_SCALE_MAX = 2000
 # A run stops once 5 iterations together gain less (nats).
 const _BV_GAIN_TOL = 5.0e-3
+# Distance of the mean of q(z) from the edge of a prior, in sds, below which the fit warns: converged fits that were
+# much too narrow had 2 to 4.2 in simulations.
+const _BV_EDGE_SDS = 4.5
+const _BV_SUPPORT_HINT = "a scale that matches the support of the prior (:log for (0, Inf), Logit(a, b) for (a, b))"
 
 struct _BVProblem{DM, TF, PF, IN, CC, CA, RV}
     dm::DM
@@ -1189,7 +1193,7 @@ function _bv_joint(pb::_BVProblem, s1, S::Int, Smax::Int, optimizer, optim_kwarg
             flast = fy
             y[(p + 1):(2p)] .-= log(2)
         end
-        isfinite(fx) || error("BayesVEM: the objective is not finite at the start of the joint stage, also for a narrow q(θ). Check the start values and that they lie inside the support of the priors.")
+        isfinite(fx) || error("BayesVEM: the objective is not finite at the start of the joint stage, also for a narrow q(θ). Check the start values and that they lie inside the support of the priors. If a prior is zero on a part of its parameter's scale, use $(_BV_SUPPORT_HINT).")
         s = _bv_solve(pb, ref, nd, x, optimizer, optim_kwargs, adtype, bounds, mb, rng)
         x̂ = Vector{Float64}(s.sol.u)
         it += _sol_iterations(s.sol)
@@ -1280,6 +1284,15 @@ function _bv_density(dm::DataModel, θt0::ComponentArray, free_names, batch_info
         end
     end
     return (; θu_of, glob, keep)
+end
+
+# Free coordinates whose prior ends within _BV_EDGE_SDS sds of q(z) = N(zm, Lz Lz') from its mean, inside the range of
+# their scale. The bound is finite only while no draw falls beyond the edge, so q shrinks until the fixed draws miss
+# it, and the fresh draws often miss it, too.
+function _bv_at_support_edge(fe, free_names::Vector{Symbol}, zm, Lz)
+    lo, hi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds = true)
+    sd = sqrt.(vec(sum(abs2, Lz; dims = 2)))
+    return _flat_names_for_free(fe, free_names)[min.(zm .- lo, hi .- zm) .< _BV_EDGE_SDS .* sd]
 end
 
 function _fit_model(
@@ -1374,7 +1387,7 @@ function _fit_model(
     every = p <= _BV_DENSE_MAX ? 0 : any(net) || p > _BV_MAX_NODES ? typemax(Int) : p ÷ 2
     function fit(bnd)
         s1 = _bv_point_fit(pb, z0, b̂, _bv_point_nodes(rng, p, pb.nb), opt1, okw1, vem.adtype, bnd, bnd === nothing ? corr : falses(p), every)
-        s1 === nothing && error("BayesVEM: the objective is not finite at the start. Check the start values and that they lie inside the support of the priors.")
+        s1 === nothing && error("BayesVEM: the objective is not finite at the start. Check the start values and that they lie inside the support of the priors. If a prior is zero on a part of its parameter's scale, use $(_BV_SUPPORT_HINT).")
         s2 = _bv_joint(pb, s1, S1, Smax, opt2, okw2, vem.adtype, bnd, mb, rng)
         return s1, s2, s2.ref.z0 .+ s2.ref.L0 * s2.x[1:p]
     end
@@ -1393,7 +1406,9 @@ function _fit_model(
     s2.err <= 2 * _BV_GRAD_TOL ||
         push!(reasons, "the gradient of the bound on fresh draws is $(round(s2.err; sigdigits = 2)) posterior standard deviations with $(size(s2.nd.ε, 2)) draws; $(rule || adam ? "more iterations (maxiters)" : "a larger n_theta_draws") reduces it")
     converged = isempty(reasons) && isfinite(objective)
-    isfinite(objective) || _warn_nonfinite_fit(dm, θ_hat_u, "BayesVEM")
+    edge = _bv_at_support_edge(fe, free_names, zm, Lz)
+    isempty(edge) || @warn "BayesVEM: the prior of $(join(edge, ", ")) ends less than $(_BV_EDGE_SDS) standard deviations of q(θ) away from its mean. A Gaussian q(θ) cannot follow such an edge: the standard deviations of all parameters can be far too small, also in a converged fit. Use $(_BV_SUPPORT_HINT), or correct this fit with compute_uq(res; method = :importance) or MCMC(; sampler = :bayesvem)." parameters = edge
+    isfinite(objective) || !isempty(edge) || _warn_nonfinite_fit(dm, θ_hat_u, "BayesVEM")
     # q(b) of every batch: the mixture over the nodes of z, matched by mean and covariance.
     # Zero-weight batches: Laplace approximation at the estimate.
     re_q = _bv_conditional(pb, s2.ref, s2.x)
