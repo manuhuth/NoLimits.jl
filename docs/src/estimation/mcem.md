@@ -289,7 +289,7 @@ Mini-batch MCEM (the E-step on a random subset of batches per iteration) is a wr
 | Diagnostics storage | `store_diagnostics`, `diagnostics_every` | Per-iteration parameter history stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). |
 | Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`MCEM`](@ref) docstring). |
 | Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ. |
-| Optional parts | `refinements` | Parts of the algorithm that can be switched on or off one by one; `:small_units`, `:curvature_guard`, `:curvature` and `:step_limit` are off by default (see the [`MCEM`](@ref) docstring). |
+| Optional parts | `refinements` | Parts of the algorithm that can be switched on or off one by one; `:mixture_start` (start values of a `MixtureModel` random effect from a `Laplace` fit, see [SAEM](saem-advanced.md)), `:small_units`, `:curvature_guard`, `:curvature` and `:step_limit` are off by default (see the [`MCEM`](@ref) docstring). |
 | Laplace finish | `laplace_finish` | Optional final Laplace fit from the MCEM estimate, kept if its sampled likelihood is not lower (see [SAEM](saem.md#Laplace-Finish)). |
 
 ## Behavioral Notes

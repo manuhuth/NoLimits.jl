@@ -238,7 +238,7 @@ The constructor arguments are organized into the following functional groups.
 | E-step retry | `max_estep_retries`, `retry_mcmc_steps` | Re-sample batches that yield a non-finite objective when `mstep_sa_on_params=true`. |
 | Laplace finish | `laplace_finish` | Optional final Laplace fit from the SAEM estimate, kept if its sampled likelihood is not lower (see [Laplace Finish](#Laplace-Finish)). |
 | Location step | `location_step` | `:optimize` or `:newton` (see [Location Step of the Random Effects](#Location-Step-of-the-Random-Effects)). |
-| Optional parts | `refinements` | Parts of the algorithm that can be switched off one by one (see the [`SAEM`](@ref) docstring). |
+| Optional parts | `refinements` | Parts of the algorithm that can be switched on or off one by one (see the [`SAEM`](@ref) docstring). Only `:mixture_start` is off by default: with it, the start values of a `MixtureModel` random effect come from a `Laplace` fit (see [Closed-form updates](saem-advanced.md)). |
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
 | RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd`, `anneal_iters` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd` over iterations `1:anneal_iters`. `:exponential` and `:linear` reach it, collapsing those effects to fixed; `:gamma` ends at about 4% of the initial SD with the defaults. The stopping test uses only later iterations. |
