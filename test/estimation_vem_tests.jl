@@ -1641,11 +1641,17 @@ end
         v = RealVector([0.5, 0.5], prior = [Normal(), truncated(Normal(), 0.0, Inf)])
         σ = RealNumber(0.5, scale = :log, prior = LogNormal())
         p = RealNumber(0.5, scale = :logit, prior = Beta(2.0, 2.0))
+        w = RealVector([0.5, 0.5], prior = product_distribution(Exponential(1.0), Normal()))
+        m = RealVector([0.5, 0.5], prior = MvLogNormal([0.0, 0.0], [1.0 0.0; 0.0 1.0]))
+        Ω = RealDiagonalMatrix([0.5, 0.5], prior = [Uniform(0.0, 1.0), LogNormal()])
+        Ψ = RealPSDMatrix([0.5 0.0; 0.0 0.5], prior = InverseWishart(4.0, [1.0 0.0; 0.0 1.0]))
+        q = ProbabilityVector([0.5, 0.5], prior = [Uniform(0.0, 0.8), Uniform(0.0, 1.0)])
     end
-    z = [0.5, 0.5, log(0.5), 0.5, 0.5, log(0.5), 0.0]
-    near(sd) = NoLimits._bv_at_support_edge(fe, [:a, :u, :ω, :v, :σ, :p], z, Diagonal(fill(sd, 7)))
-    @test near(0.5) == [:a, :u, :ω, :v_2]
-    @test near(0.2) == [:a, :u, :v_2]
+    θt = NoLimits.get_θ0_transformed(fe)
+    θu_of(z) = NoLimits.get_inverse_transform(fe)(ComponentArray(z, getaxes(θt)))
+    near(sd) = NoLimits._bv_at_support_edge(fe, NoLimits.get_names(fe), θu_of, collect(θt), Diagonal(fill(sd, length(θt))))
+    @test near(0.5) == [:a, :u, :ω, :v_2, :w_1, :m_1, :m_2, :Ω_1, :q_1]
+    @test near(0.2) == [:a, :u, :v_2, :w_1, :m_1, :m_2, :Ω_1]
     @test isempty(near(0.1))
 
     model = @Model begin

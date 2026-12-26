@@ -252,8 +252,8 @@ end
     function score(θ, j)     # gradient of the negative log-likelihood of row j
         g = [(θ.a - df.z[j]) / 0.25, 0.0, 0.0]
         ismissing(df.y[j]) && return g
-        r = df.y[j] - (θ.a + θ.c * df.t[j])
-        return g .+ [-sign(r) / θ.b .* x(j); 1 - abs(r) / θ.b]
+        r = df.y[j] - (θ.a + θ.c * df.t[j])     # the fit passes through some rows: at r = 0 AD takes the slope 1 for abs
+        return g .+ [-copysign(1.0, r) / θ.b .* x(j); 1 - abs(r) / θ.b]
     end
     vcov_t(res; kw...) = get_uq_vcov(compute_uq(res; n_draws = 30, kw...); scale = :transformed)
     # the priors have curvature 1 in a, c and log b
@@ -276,6 +276,23 @@ end
     Gw = reduce(hcat, [w(i) .* sum(score(θ, j) for j in rows(i)) for i in 1:12])
     Hw = inv(sum(w(i) .* info(θ, rows(i)) for i in 1:12))
     @test vcov_t(resw) ≈ Hw * Gw * Gw' * Hw rtol = 1.0e-6
+    # the same outcomes as one vector, whose first component is missing in two rows
+    model_v = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            c = RealNumber(-0.2)
+            b = RealNumber(0.4, scale = :log)
+        end
+        @formulas begin
+            u ~ product_distribution([Distributions.Laplace(a + c * t, b), Normal(a, 0.5)])
+        end
+    end
+    df.u = [Union{Missing, Float64}[y, z] for (y, z) in zip(df.y, df.z)]
+    resv = fit_model(DataModel(model_v, df; primary_id = :ID, time_col = :t), NoLimits.MLE())
+    @test vcov_t(resv) ≈ inv(info(get_params(resv; scale = :untransformed), 1:48)) rtol = 1.0e-6
 end
 
 @testset "UQ chain for MCMC" begin
