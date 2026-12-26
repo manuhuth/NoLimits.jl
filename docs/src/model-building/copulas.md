@@ -49,6 +49,8 @@ Estimation works with `Laplace`, `GHQuadrature`, `Pooled`, `MCMC` and the other 
 - `Pooled` plugs the random effect in at its mean. A copula never shifts its marginals, so the marginal means are the exact plug-in value; `get_notes(res).plugin.D` reports `:mean` rather than a Monte Carlo fallback.
 - `get_random_effects` returns one column per dimension, here `D_1` and `D_2`.
 
+The copula density takes the marginal cdfs, so estimation needs marginals whose cdf has derivatives. `Normal`, `LogNormal`, `LogitNormal`, `Gamma`, `Beta`, `TDist`, `Weibull`, `Logistic`, `Cauchy`, `Gumbel` and shifted or scaled versions of them work, for random effects and for outcomes. `Chisq`, `Erlang`, `InverseGamma`, `FDist` and `SkewNormal` do not; write `Chisq(ν)` as `Gamma(ν / 2, 2)` and `Erlang(k, θ)` as `Gamma(k, θ)`. `Exponential`, `Uniform` and `truncated` marginals of a random effect can have modes on the edge of their support, for which `Laplace` and `FOCEI` have [no correction in multivariate distributions](../estimation/laplace.md#Modes-on-the-Support-Edge).
+
 ### Simulating from the Model and Fitting It
 
 A quick check that a copula random effect is wired up correctly is to simulate from the model at known values and fit the result back. Declare the model at the values you want to treat as truth, build a `DataModel` over a template frame with the intended design, and let `simulate_data_model` return a new `DataModel` carrying simulated outcomes:

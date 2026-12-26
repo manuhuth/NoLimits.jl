@@ -310,7 +310,7 @@ function _mcmc_const_re_prior(
             )
             dist === nothing && return convert(T, -Inf)
             v = val isa AbstractVector ? T.(val) : T(val)
-            isfinite(logpdf(dist, v)) || return T(-Inf)
+            isfinite(_logpdf_ad(dist, v)) || return T(-Inf)
         end
     end
     return zero(T)
@@ -445,7 +445,7 @@ function _define_turing_model_re(
                         base = product_distribution(marg...)
                         $vals_sym[j] ~ base
                         Turing.@addlogprob! (
-                            logpdf(dist, $vals_sym[j]) -
+                            _logpdf_ad(dist, $vals_sym[j]) -
                                 logpdf(base, $vals_sym[j])
                         )
                     end

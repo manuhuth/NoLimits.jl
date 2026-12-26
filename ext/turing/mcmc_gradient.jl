@@ -215,7 +215,8 @@ function __mcmc_density_gradient(P::_MCMCDensity, x)
                 v, Jl = _jacobian(vcat(θv[P.q], x[ix])) do z
                     D = _level_dist(P, θv, view(z, 1:nq), re, m.reps[j])
                     y, lj = Bijectors.with_logabsdet_jacobian(_from_linked(_mcmc_base_dist(D)), z[(nq + 1):end])
-                    vcat(logpdf(D, y) + lj, y)
+                    lpy = _re_marginals(D) === nothing ? logpdf(D, y) : _logpdf_ad(D, y)
+                    vcat(lpy + lj, y)
                 end
                 lp += v[1]
                 b[ib] .= view(v, 2:(d + 1))

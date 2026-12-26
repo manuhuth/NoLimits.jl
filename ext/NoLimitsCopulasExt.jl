@@ -12,7 +12,22 @@ using NoLimits.ForwardDiff: Dual
 using Distributions: Distributions, ContinuousUnivariateDistribution,
     DiscreteUnivariateDistribution
 
-NoLimits._re_marginals(d::SklarDist) = d.m
+# without truncation bounds at ±Inf, which make partials NaN
+NoLimits._re_marginals(d::SklarDist) = map(NoLimits._trunc_finite, d.m)
+
+# `logpdf` of Copulas for Duals: with these marginals, and with the cdf of NoLimits for the
+# families that have none.
+function NoLimits._logpdf_ad(d::SklarDist, x::AbstractVector{<:Real})
+    own = any(m -> m isa Union{NoLimits._OwnCdf, Distributions.Truncated}, d.m) &&
+        (NoLimits._has_dual(d) || any(v -> v isa Dual, x))
+    own && length(x) == length(d) || return Distributions.logpdf(d, x)
+    ms, xs = NoLimits._re_marginals(d), ntuple(i -> x[i], Val(length(d.m)))
+    lp = sum(map(Distributions.logpdf, ms, xs))
+    isfinite(lp) || return lp
+    return lp + Distributions.logpdf(d.C, collect(promote(map(_margin_cdf, ms, xs)...)))
+end
+_margin_cdf(m, x) = clamp(Distributions.cdf(m, x), 0, 1)
+_margin_cdf(m::NoLimits._OwnCdf, x) = exp(NoLimits._cdf_log(m, x, Val(1)))
 
 # Copulas' logpdf adds marginal logpdfs to the copula log-density, which is a density
 # only for continuous margins. With discrete margins the likelihood is the copula mass

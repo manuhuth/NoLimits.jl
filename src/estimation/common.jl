@@ -5334,7 +5334,8 @@ function _not_forwarddiff_error(method, err)
         "$(name): the model's likelihood is not ForwardDiff-differentiable. Common " *
             "causes are an Rmath-backed distribution (NoncentralT, NoncentralF, " *
             "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an estimated " *
-            "parameter, or a `Float64(...)` conversion of an estimated parameter " *
+            "parameter, a copula with a marginal such as Chisq, InverseGamma or FDist, whose " *
+            "cdf has no derivatives, or a `Float64(...)` conversion of an estimated parameter " *
             "in the model. $(advice) The original error was: $(_brief_error_message(err))"
     )
 end

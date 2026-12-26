@@ -90,7 +90,7 @@ Consider [`Laplace`](laplace.md) or [`MCEM`](mcem.md) / [`SAEM`](saem.md) if the
 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
-- Supports every continuous univariate RE distribution with an interval support, plus `MvNormal`, `MvLogNormal`, `MvLogitNormal`, `NormalizingPlanarFlow` and multivariate distributions with known marginals (copulas).
+- Supports every continuous univariate RE distribution with an interval support, plus `MvNormal`, `MvLogNormal`, `MvLogitNormal`, `NormalizingPlanarFlow` and multivariate distributions with known marginals (copulas, with the marginals named in [Copula Distributions](../model-building/copulas.md)).
 - Does not support discrete RE distributions, nor the Rmath-backed noncentral families (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`), whose `logpdf` is not ForwardDiff-compatible.
 - Supports nonlinear models, including ODE-based models.
 
