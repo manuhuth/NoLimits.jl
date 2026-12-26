@@ -375,6 +375,36 @@ end
     @test isapprox(ll, expected; atol = 1.0e-12)
 end
 
+@testset "DT observed MC: transition probabilities that read a differential equation" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            k = RealNumber(0.5)
+        end
+        @DifferentialEquation begin
+            D(c) ~ -k * c
+        end
+        @initialDE begin
+            c = 1.0
+        end
+        @formulas begin
+            p = 0.5 * c(t)
+            y ~ DiscreteTimeObservedStatesMarkovModel([1 - p p; p 1 - p], Categorical([0.6, 0.4]))
+        end
+    end
+    df = DataFrame(ID = fill(1, 4), t = 0.0:3.0, y = [1, 2, 2, 1])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    dists = map(df.t) do t
+        p = 0.5 * exp(-0.5t)
+        DiscreteTimeObservedStatesMarkovModel([1 - p p; p 1 - p], Categorical([0.6, 0.4]))
+    end
+    @test NoLimits.loglikelihood(dm, θ, ComponentArray()) ≈
+        _recursive_markov_loglikelihood(dists, df.y) atol = 1.0e-4
+end
+
 @testset "DT observed MC: set-valued labels through DataModel" begin
     model = @Model begin
         @covariates begin
