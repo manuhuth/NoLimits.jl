@@ -1262,7 +1262,7 @@ end
     dm = fx_pois_dm()
     n, from, to = Ref(0), Ref(typemax(Int)), Ref(typemax(Int))
     extra(θ) = (n[] += 1; from[] <= n[] <= to[] ? 0.0 : Inf)
-    fit(m) = (n[] = 0; fit_model(dm, m; extra_objective = extra))
+    fit(m; kw...) = (n[] = 0; fit_model(dm, m; extra_objective = extra, kw...))
     m = NoLimits.Laplace()
     from[] = 0
     ref = fit(m)
@@ -1276,6 +1276,28 @@ end
     logs, r = Test.collect_test_logs(() -> fit(m); min_level = Base.CoreLogging.Warn)
     @test NoLimits.get_converged(r) === false
     @test any(l -> occursin("never became finite", string(l.message)), logs)
+
+    # The second start after a fit that did not converge: here only the first fit is infeasible.
+    to[] = from[] = typemax(Int)
+    @test !haskey(NoLimits.get_notes(fit(m)), :second_start)     # an option, off by default
+    from[] = n[] + 1
+    m2 = NoLimits.Laplace(second_start = true)
+    r1, r2 = fit(m2), fit(m2)
+    note = NoLimits.get_notes(r1).second_start
+    @test NoLimits.get_converged(r1) && note.used && note.converged == (false, true)
+    @test note.objectives == (Inf, NoLimits.get_objective(r1))
+    @test NoLimits.get_objective(r1) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+    t0, t1 = NoLimits.get_θ0_transformed(NoLimits.get_fixed(NoLimits.get_model(dm))), NoLimits.get_transform(NoLimits.get_fixed(NoLimits.get_model(dm)))(note.theta_0)
+    @test all(0 .< abs.(t1 .- t0) .<= log(5))
+    @test NoLimits.get_fit_kwargs(r1).theta_0_untransformed === nothing     # the start of the user
+    # reproducible, also with an own rng
+    @test NoLimits.get_params(r1).untransformed == NoLimits.get_params(r2).untransformed
+    ra, rb = fit(m2; rng = Xoshiro(3)), fit(m2; rng = Xoshiro(3))
+    @test NoLimits.get_notes(ra).second_start.theta_0 == NoLimits.get_notes(rb).second_start.theta_0 != note.theta_0
+    # not after a fit that converged, at the iteration limit, or in a start of `Multistart`
+    @test !haskey(NoLimits.get_notes(fit_model(dm, m2)), :second_start)
+    @test !haskey(NoLimits.get_notes(fit_model(dm, NoLimits.Laplace(second_start = true, optim_kwargs = (; maxiters = 1)))), :second_start)
+    @test !haskey(NoLimits.get_notes(fit(m2; _ad_hint = false)), :second_start)
 end
 
 # Optimization.jl builds a fused AD `fg!` from the objective whenever the

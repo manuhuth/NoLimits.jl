@@ -3851,7 +3851,7 @@ end
               multistart_grad_tol, multistart_max_rounds, multistart_sampling,
               multistart_progress, jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale,
               use_trace_logdet_grad, use_hutchinson, hutchinson_n, theta_tol,
-              lb, ub, precondition, batch_threading) <: FittingMethod
+              lb, ub, precondition, batch_threading, second_start) <: FittingMethod
 
 Laplace approximation with Empirical Bayes Estimates (EBE) for random-effects models.
 The outer optimizer maximizes the Laplace-approximated marginal likelihood over the
@@ -4016,13 +4016,22 @@ Hessian that is not positive definite.
   `θ_transformed = θ0 + s .* z`, where `s` is 1 for every coordinate that already lives in
   log/logit space (`:log`, `:logit`, `:cholesky`, `:expm`, `:lie`, the diagonal-log,
   stick-breaking and log-rate coordinates, and any `:identity` parameter the model itself
-  exponentiates) and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity`
+  exponentiates, directly or as the mean of a random effect, as `tcl` in `cl = exp(η)` with
+  `η ~ Normal(tcl, ω)`) and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity`
   coordinate, so every coordinate gets a first step of at least 1. Without it the derivative-free
   optimizers size each coordinate's first step by that coordinate's own value, which
   freezes a coordinate that starts near zero (a `:log` parameter at 1, a Cholesky
   diagonal at 1 with a small off-diagonal). Set `false` to restore the raw behaviour.
   Note that with preconditioning on, the optimizer object behind [`get_raw`](@ref) works
   in `z`; the fitted parameters from [`get_params`](@ref) are on the usual scales.
+- `second_start::Bool = false`: with `true`, a fit that ends with `converged = false` is repeated once from its
+  start, moved at random by up to `log(5)` in every coordinate of the transformed scale (a factor
+  of at most 5 for a `:log` parameter), and the fit with the lower objective is returned. The move is
+  drawn from `rng`, so the result is reproducible. `get_notes(res).second_start` holds the
+  start, objectives, convergence and iterations of both fits; it is absent where no second fit
+  ran. Fits that converge are not changed. There is no second fit after `maxiters` or a time limit,
+  for models with a network, soft tree, spline or normalizing flow, and inside
+  [`Multistart`](@ref) and [`MiniBatch`](@ref).
 """
 struct Laplace{O, K, A, IO, HO, CO, MS, L, U, US, WS} <: FittingMethod
     optimizer::O
@@ -4040,6 +4049,7 @@ struct Laplace{O, K, A, IO, HO, CO, MS, L, U, US, WS} <: FittingMethod
     update_schedule::US
     warm_starts::WS
     batch_threading::Bool
+    second_start::Bool
 end
 
 # Invalid retry counts and jitter used to be accepted and deferred to the Hessian
@@ -4152,7 +4162,8 @@ function Laplace(;
         precondition = true,
         nan_recovery = :backtrack,
         warm_starts::Union{Nothing, AcceptedWarmStarts} = nothing,
-        batch_threading::Bool = false
+        batch_threading::Bool = false,
+        second_start::Bool = false
     )
     optimizer = _resolve_outer_optimizer(optimizer)
     inner = inner_options === nothing ?
@@ -4181,7 +4192,7 @@ function Laplace(;
     return Laplace(
         optimizer, _optim_kwargs_nt("Laplace", optim_kwargs), _normalize_adtype(adtype), inner, hess, cache,
         ms, lb, ub, ignore_model_bounds, precondition, _as_symbol(nan_recovery),
-        :all, warm_starts, batch_threading
+        :all, warm_starts, batch_threading, second_start
     )
 end
 
@@ -5919,6 +5930,50 @@ end
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
+    )
+end
+
+# The second start of `Laplace` (`second_start`): one more fit from the start of `first`, moved.
+@once function _laplace_second_start(dm::DataModel, method::Laplace, args, kw::NamedTuple, first::FitResult)
+    fe = get_fixed(get_model(dm))
+    θ0 = get(kw, :theta_0_untransformed, nothing)
+    layout = free_parameter_layout(fe; constants = get(kw, :constants, NamedTuple()), theta0_untransformed = θ0)
+    # Not where an iteration or time limit ended the fit (Optim.jl's return code does not say so), and
+    # not for learned functions: their weights have no such neighbourhood of good starts, and a
+    # second fit is long.
+    raw = get_raw(first)
+    limited = get_diagnostics(first).convergence.retcode in (SciMLBase.ReturnCode.MaxIters, SciMLBase.ReturnCode.MaxTime) ||
+        coalesce(get_iterations(first), 0) >= get(method.optim_kwargs, :maxiters, Inf) ||
+        (hasproperty(raw, :stopped_by) && get(raw.stopped_by, :time_limit, false) === true)
+    skip = isempty(layout.free_names) || limited ||
+        any(p -> p isa Union{NNParameters, SoftTreeParameters, SplineParameters, NPFParameter}, values(get_params(fe)))
+    skip && return first
+    # after the first fit, so that a fit that converges draws as without this option
+    u = rand(get(kw, :rng, _default_rng()), length(layout.θ0_free_t))
+    θt = layout.θ0_free_t .+ log(5) .* (2 .* u .- 1)
+    θ1 = layout.inv_transform(_merge_free_into_full(layout.θ_const_t_vec, layout.free_idx, θt, layout.axs_full))
+    second, logs = try
+        _ghq_held(() -> Base.invokelatest(_fit_model, dm, method, args...; kw..., theta_0_untransformed = θ1))
+    catch err
+        err isa InterruptException && rethrow()
+        @info "Laplace: the fit did not converge, and a second fit from a moved start failed. The first fit is returned." exception = err
+        return first
+    end
+    o1, o2, conv = get_objective(first), get_objective(second), get_converged(second)
+    # an equal end that is converged is the better one
+    used = isfinite(o2) && (!isfinite(o1) || o2 < o1 || (conv && o2 - o1 <= _warm_cold_tol(o1, dm, 0.0)))
+    @info "Laplace: the fit did not converge (objective $(o1)), so it was repeated once from a moved start (objective $(o2), $(conv ? "converged" : "not converged")). The fit with the lower objective, the $(used ? "second" : "first") one, is returned; see `get_notes(res).second_start`."
+    used && _ghq_replay(logs)
+    res = used ? second : first
+    second_start = (;
+        used, theta_0 = θ1, objectives = (o1, o2), converged = (false, conv),
+        iterations = (get_iterations(first), get_iterations(second)),
+    )
+    return _with_fields(
+        res, (;
+            result = _with_result(get_result(res); notes = merge(get_notes(res), (; second_start))),
+            fit_kwargs = merge(get_fit_kwargs(res), (; theta_0_untransformed = θ0)),
+        )
     )
 end
 
