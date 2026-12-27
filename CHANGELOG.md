@@ -79,6 +79,9 @@
 - `SAEM` and `MCEM` move the coefficient of a covariate effect in `@formulas`, as in `exp(μ + β * x.w + η)`,
   together with the draws of the random effect. Before, such a coefficient could stay near its start
   value when the data were precise, with `converged = true`. Results of such models change.
+  This includes a covariate declared as `Covariate()` that is constant or changes only a little within the
+  individuals (or the levels of the random effect), such as a body weight measured at every visit. Not used if
+  more than a fifth of its variance is within them, where the usual updates are fast enough.
 - `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
   maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
   `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and

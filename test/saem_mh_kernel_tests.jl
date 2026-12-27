@@ -713,7 +713,7 @@ end
     terms(dm; kw...) = NoLimits._saem_slope_terms(dm, free, NoLimits._saem_detect_centering_pairs(dm, free; lognormal = true); kw...)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     ts = @test_logs (:info, r"covariate coefficients") match_mode = :any terms(dm)
-    # coefficients used twice or with a covariate that changes over time are left out
+    # coefficients used twice or with a covariate that changes mostly over time are left out
     @test [(t.re, [(q.fe, q.k, q.mode) for q in t.cols]) for t in ts] == [
         (:η, [(:b, 0, :slope), (:a, 0, :mean)]), (:l, [(:p, 0, :slope), (:m, 0, :mean)]), (:e, [(:d, 1, :slope), (:f, 2, :slope)]),
     ]
@@ -769,6 +769,30 @@ end
     )
     @test only(st2.re.l.mean) ≈ mean(x -> log(x[2]) - θs.m, reduce(vcat, ch)) atol = 1.0e-10
 
+    # A covariate that changes less within the persons than between them moves with its mean per person.
+    dfz = copy(df)
+    dfz.z .= u[id] .+ 0.2 .* randn(Xoshiro(6), 3n)
+    dmz = DataModel(model, dfz; primary_id = :ID, time_col = :t)
+    tz = only(filter(t -> t.re === :e, terms(dmz)))
+    @test [(q.fe, q.k, q.mode) for q in tz.cols] == [(:d, 1, :slope), (:vary, 1, :vary), (:f, 2, :slope)]
+    @test tz.cols[2].x ≈ [mean(dfz.z[id .== i]) for i in 1:n]
+    ctx = (; const_cache = cc, ll_cache = NoLimits.build_ll_cache(dmz), serialization = EnsembleSerial())
+    θz, b = copy(θ), draws()
+    fresh(t) = [merge(t, (; nw = NoLimits._SAEMNewton()))]
+    for σ in (0.05, 5.0)        # the outcomes or the prior decide
+        θz.σ, θz.vary, bn = σ, 0.1, deepcopy(b)
+        joint(θ, b) = sum(NoLimits._laplace_logf_batch(dmz, info, θ, x, cc, ctx.ll_cache) for (bi, info) in enumerate(infos) for x in eachcol(b[bi]))
+        θn = NoLimits._mcem_center_slopes!(fresh(tz), θz, dmz, infos, bn, nothing, nothing, none, ctx.ll_cache, names; ctx)
+        @test θn.vary != θz.vary && joint(θn, bn) > joint(θz, b)
+        # the objective is quadratic here, so one step reaches its maximum
+        @test NoLimits._mcem_center_slopes!(fresh(tz), θn, dmz, infos, bn, nothing, nothing, none, ctx.ll_cache, names; ctx) ≈ θn rtol = 1.0e-5
+    end
+    # Without a derivative the coefficient stays, the others move.
+    δ = @test_logs (:warn, r"cannot be differentiated") NoLimits._cs_vary_shift(
+        tz, [2], Matrix(1.0I, 3, 3), ones(3), (A, v) -> pinv(A) * v, (u, grad) -> error("no derivative"), 0.5
+    )
+    @test δ ≈ [0.5, 0.0, 0.5]
+
     # Two covariates that are equal up to rounding: no huge coefficients.
     dfe = copy(df)
     dfe.v .= dfe.u .* (1 .+ 1.0e-9 .* randn(Xoshiro(5), n)[id])
@@ -787,7 +811,7 @@ end
         end
         @covariates begin
             t = Covariate()
-            x = ConstantCovariate(constant_on = :ID)
+            x = Covariate()
         end
         @randomEffects begin
             η = RandomEffect(Normal(a, ω); column = :ID)
@@ -802,9 +826,15 @@ end
     df = DataFrame(ID = id, t = repeat(1.0:5.0, 12), x = x[id], y = η[id] .+ 0.8 .* x[id] .+ 0.02 .* randn(r, 60))
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     b_ls = ([ones(12) x] \ [mean(df.y[id .== i]) for i in 1:12])[2]     # the estimate for balanced data
-    for method in (NoLimits.SAEM(; progress = false), NoLimits.MCEM(; maxiters = 30, progress = false))
-        θ = NoLimits.get_params(fit_model(dm, method; rng = Xoshiro(2)); scale = :untransformed)
-        @test abs(θ.b - b_ls) < 0.02
+    # The same with a covariate that changes a little within the persons. Laplace is exact here.
+    xv = x[id] .+ 0.05 .* randn(r, 60)
+    dfv = copy(df)
+    dfv.x, dfv.y = xv, df.y .+ 0.8 .* (xv .- x[id])
+    dmv = DataModel(model, dfv; primary_id = :ID, time_col = :t)
+    b_ml = NoLimits.get_params(fit_model(dmv, NoLimits.Laplace()); scale = :untransformed).b
+    for method in (NoLimits.SAEM(; progress = false), NoLimits.MCEM(; maxiters = 30, progress = false)), (d, b) in ((dm, b_ls), (dmv, b_ml))
+        θ = NoLimits.get_params(fit_model(d, method; rng = Xoshiro(2)); scale = :untransformed)
+        @test abs(θ.b - b) < 0.02
     end
 end
 

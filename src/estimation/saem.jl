@@ -3484,6 +3484,11 @@ end
 # a + δ0, b + δ1, eta - δ0 - δ1 * x leaves the likelihood unchanged. The best (δ0, δ1) for the prior of eta is the
 # generalized least squares fit of eta - E[eta] on (1, x), over levels and draws. It is zero at the EM fixed points.
 # If a is the mean in the distribution of eta, a + δ0 alone takes the place of the shift of eta by δ0.
+#
+# A covariate that changes within a level (`:vary`) moves with its mean on the level: eta - δ1 * mean(x). The likelihood
+# then still depends on δ1, through x - mean(x), so δ maximizes both terms, log p(y | b + δ1, eta - δ1 * mean(x)) and the
+# log prior density of eta, over the draws (one damped Newton step). The slope of this sum at δ = 0 has the expectation
+# of the score in b, because E[d/d eta log p(y, eta)] = 0, so the expected step is zero at the EM fixed points as well.
 # ---------------------------------------------------------------------------
 const _CS_COVARIATE_FUNS = (:+, :-, :*, :/, :^, :log, :log2, :log10, :log1p, :exp, :sqrt, :abs, :min, :max, :(==), :(!=), :<, :>, :<=, :>=)
 
@@ -3534,14 +3539,36 @@ function _cs_slope_factors!(out, ex, b::Symbol, re::Symbol, k::Int)
     return out
 end
 
-# Per random effect the columns of the regression: coefficients (`:slope`), centered fixed effects (modes of
-# `center_pairs`) and means in its distribution (`:mean`, entry `i` of a vector). `x`: the values per individual.
+# Value of the covariate expression g on every level of a random effect, for a `:vary` one its mean over the rows of the
+# level. `nothing` if g has no value, or if more than a fifth of its variance is within the levels: with precise data an EM step
+# removes about this share of the error in the coefficient, which is fast enough.
+function _cs_level_values(g, dm::DataModel, re::Symbol, ids, n_levels::Int, rows)
+    pos = getfield(get_re_group_info(dm).index_by_individual, re).unique_pos_obs
+    on = [Float64[] for _ in 1:n_levels]
+    for (i, ind) in enumerate(get_individuals(dm))
+        cov = get_const_cov(ind)
+        v = _cs_covariate_value(g, cov)
+        if isnan(v)
+            foreach((l, r) -> push!(on[l], _cs_covariate_value(g, merge(cov, r))), ids[i][pos[i]], rows()[i])
+        else
+            foreach(l -> push!(on[l], v), ids[i])
+        end
+    end
+    all(v -> all(isfinite, v), on) || return nothing
+    all(allequal, on) && return (; x = [isempty(v) ? 0.0 : first(v) for v in on], mode = :slope)
+    x, x̄ = [isempty(v) ? 0.0 : mean(v) for v in on], mean(Iterators.flatten(on))
+    within, between = sum(sum(abs2, v .- m; init = 0.0) for (v, m) in zip(on, x)), sum(length(v) * abs2(m - x̄) for (v, m) in zip(on, x))
+    return 4 * within < between ? (; x, mode = :vary) : nothing
+end
+
+# Per random effect the columns of the regression: coefficients (`:slope`, `:vary`), centered fixed effects (modes of
+# `center_pairs`) and means in its distribution (`:mean`, entry `i` of a vector). `x`: the values per level.
 function _saem_slope_terms(
         dm::DataModel, free_names, center_pairs; penalty = NamedTuple(), extra_objective = nothing,
         lb = nothing, ub = nothing, constants_re = NamedTuple(), skip_res = (), on::Bool = true, label = "SAEM"
     )
     Col = @NamedTuple{fe::Symbol, i::Int, k::Int, mode::Symbol, x::Vector{Float64}}
-    terms = @NamedTuple{re::Symbol, lnm::Bool, cols::Vector{Col}}[]
+    terms = @NamedTuple{re::Symbol, lnm::Bool, cols::Vector{Col}, nw::_SAEMNewton}[]
     rc = get_laplace_cache(get_re_group_info(dm))
     (on && extra_objective === nothing && rc !== nothing) || return terms
     model = get_model(dm)
@@ -3570,9 +3597,10 @@ function _saem_slope_terms(
     own = Set{Symbol}((keys(get_helper_funs(model))..., keys(get_model_funs(model))...))     # a helper can be called `max`
     lines = [_cs_normal_form(_cs_slope_form(_rename_helper_calls(l, own), coefs, lognormals)) for l in lines]
     count_all(f) = sum(f, lines; init = 0)
-    inds, ids = get_individuals(dm), get_ind_level_ids(rc)
+    ids, rows = get_ind_level_ids(rc), nothing
+    vary_rows() = rows === nothing ? (rows = _build_vary_cache(dm)) : rows
     # the mean of component k in the distribution, if it is a parameter of its own
-    function mean_column(re, k, dim)
+    function mean_column(re, k, dim, n_levels)
         args = getproperty(exprs, re).args
         m = length(args) > 1 ? args[2] : nothing
         i = k > 0 && m isa Symbol ? k : 0
@@ -3582,7 +3610,7 @@ function _saem_slope_terms(
         p = getproperty(θ0, m)
         (i > 0 ? length(p) == dim && p isa AbstractVector : p isa Real) || return nothing
         sum(r -> _cs_count_sym(getproperty(exprs, r), m), names) == 1 || return nothing
-        return (; fe = m, i, k, mode = :mean, x = ones(length(inds)))
+        return (; fe = m, i, k, mode = :mean, x = ones(n_levels))
     end
     for (ri, re) in enumerate(names)
         (fam(re) in (:normal, :mvnormal) || re in lognormals) && !(re in excluded) || continue
@@ -3591,32 +3619,131 @@ function _saem_slope_terms(
         uses = [count_all(l -> _cs_count_term(l, re, k)) for k in ks]
         # a vector effect only if every use names a component
         first(ks) == 0 || count_all(l -> _cs_count_sym(l, re)) == sum(uses) || continue
-        cols = Col[]
+        cols, n_levels = Col[], length(get_re_index(rc)[ri].levels)
         for (n, k) in zip(uses, ks), b in coefs
             any(c -> c.fe === b, cols) && continue
             gs = foldl((o, l) -> _cs_slope_factors!(o, l, b, re, k), lines; init = Any[])
             (n >= 1 && n == length(gs) == count_all(l -> _cs_count_sym(l, b))) || continue
-            xs = [[_cs_covariate_value(g, get_const_cov(ind)) for ind in inds] for g in gs]
-            all(isfinite, first(xs)) && allequal(xs) || continue
-            x, level = first(xs), Dict{Int, Float64}()
-            all(get!(level, id, x[i]) == x[i] for i in eachindex(inds) for id in ids[i][ri]) || continue
-            push!(cols, (; fe = b, i = 0, k, mode = :slope, x))
+            xs = [_cs_level_values(g, dm, re, getindex.(ids, ri), n_levels, vary_rows) for g in gs]
+            first(xs) !== nothing && allequal(xs) || continue
+            push!(cols, (; fe = b, i = 0, k, first(xs).mode, first(xs).x))
         end
         isempty(cols) && continue
-        @info "$label: centering covariate coefficients on the random effect $re: $(join([c.fe for c in cols], ", "))"
         for k in ks
             j = findfirst(p -> p.re === re && p.k == k, center_pairs)
-            c = j === nothing ? mean_column(re, k, length(ks)) :
-                (; center_pairs[j].fe, i = 0, k, center_pairs[j].mode, x = ones(length(inds)))
+            c = j === nothing ? mean_column(re, k, length(ks), n_levels) :
+                (; center_pairs[j].fe, i = 0, k, center_pairs[j].mode, x = ones(n_levels))
             c === nothing || push!(cols, c)
         end
-        push!(terms, (; re, lnm = re in lognormals, cols))
+        push!(terms, (; re, lnm = re in lognormals, cols, nw = _SAEMNewton()))
+    end
+    # one exact step per coefficient is enough
+    exact = Set(c.fe for t in terms for c in t.cols if c.mode === :slope)
+    foreach(t -> filter!(c -> !(c.mode === :vary && c.fe in exact), t.cols), terms)
+    filter!(t -> any(c -> c.mode in (:slope, :vary), t.cols), terms)
+    for t in terms
+        @info "$label: centering covariate coefficients on the random effect $(t.re): $(join([c.fe for c in t.cols if c.mode in (:slope, :vary)], ", "))"
     end
     return terms
 end
 
-# The generalized least squares fit δ, one value per column (see the section comment).
-function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, draws::F, ws::G) where {F, G}
+# Weighted sum of log p(y | η) over the draws bs of a batch as a function of the shifts u of the coefficients `fe`, with
+# the draws moved along: entry ix[j] loses loss[j, :]' * u.
+struct _CSVaryLogf{D, I, T, C, L, B}
+    dm::D
+    info::I
+    θ::T
+    const_cache::C
+    cache::L
+    bs::B
+    w::Vector{Float64}
+    fe::Vector{Symbol}
+    ix::Vector{Int}
+    loss::Matrix{Float64}
+    lnm::Bool
+end
+function (f::_CSVaryLogf)(u)
+    θ = ComponentArray(Vector{promote_type(eltype(f.θ), eltype(u))}(collect(f.θ)), getaxes(f.θ))
+    foreach((s, d) -> setproperty!(θ, s, getproperty(θ, s) + d), f.fe, u)
+    s, ll = f.loss * u, zero(eltype(θ))
+    for (w, b0) in zip(f.w, f.bs)
+        iszero(w) && continue
+        b = Vector{eltype(u)}(b0)
+        foreach((i, d) -> b[i] = f.lnm ? b[i] * exp(-d) : b[i] - d, f.ix, s)
+        ll += w * _mcem_obs_logf_batch(f.dm, f.info, θ, b, f.const_cache, f.cache)
+    end
+    return ll
+end
+
+# Value, and with `grad` the gradient, of the outcome log-likelihood over all draws in the shifts u of the `:vary` columns `cols`.
+function _cs_vary_outcome(u, grad::Bool, cols, t, dm::DataModel, batch_infos, θu, re_names, draws::F, ws::G, ctx) where {F, G}
+    ri, q = findfirst(==(t.re), re_names), length(cols)
+    fe, ks = [c.fe for c in cols], unique(max(c.k, 1) for c in cols)
+    vals, grads = zeros(length(batch_infos)), zeros(q, length(batch_infos))
+    _saem_foreach_batch(dm, ctx.ll_cache, length(batch_infos), ctx.serialization) do bi, cache
+        info = batch_infos[bi]
+        w = iszero(_batch_weight(dm, get_inds(info))) ? nothing : ws(bi)
+        w === nothing && return nothing
+        meta = get_re_info(info)[ri]
+        ix = Int[r[k] for r in get_ranges(meta) for k in ks]
+        at = [(l, k) for l in get_levels(get_re_map(meta)) for k in ks]
+        loss = Float64[max(c.k, 1) == k ? c.x[l] : 0.0 for (l, k) in at, c in cols]
+        f = _CSVaryLogf(dm, info, θu, ctx.const_cache, cache, draws(bi), convert(Vector{Float64}, w), fe, ix, loss, t.lnm)
+        grad || (vals[bi] = f(u); return nothing)
+        cfg = ForwardDiff.GradientConfig(_SAEMScaleTag(), u, ForwardDiff.Chunk(q))
+        r = _fd(ForwardDiff.gradient!, ForwardDiff.DiffResults.GradientResult(u), f, u, cfg, Val(false))
+        vals[bi] = ForwardDiff.DiffResults.value(r)
+        grads[:, bi] = ForwardDiff.DiffResults.gradient(r)
+        return nothing
+    end
+    return sum(vals), vec(sum(grads; dims = 2))
+end
+
+# γ times the Newton step on outcome(δ of the `:vary` columns vs) + v'δ - δ'Aδ/2, the prior part in the quantities of
+# the least squares fit, halved until it does not lower this sum. The Hessian of the outcome part is kept as in
+# `_saem_newton_step!`.
+function _cs_vary_shift(t, vs, A, v, solve, outcome, γ)
+    q = length(vs)
+    f0, g = try
+        outcome(zeros(q), true)
+    catch err
+        err isa InterruptException && rethrow()
+        @warn "The outcome log-likelihood cannot be differentiated in the random effects; the coefficients $([c.fe for c in t.cols[vs]]) are not centered." exception = err maxlog = 1
+        NaN, zeros(q)
+    end
+    ok, nw = isfinite(f0) && all(isfinite, g), t.nw
+    if ok && nw.age == 0
+        nw.H = zeros(q, q)
+        for j in 1:q
+            h = 1.0e-4 / maximum(abs, t.cols[vs[j]].x)
+            nw.H[:, j] .= (last(outcome([i == j ? h : 0.0 for i in 1:q], true)) .- g) ./ h
+        end
+        ok = all(isfinite, nw.H)
+    end
+    A1, v1 = copy(A), copy(v)
+    if !ok
+        # no usable derivative: these coefficients stay
+        A1[vs, :] .= 0.0
+        A1[:, vs] .= 0.0
+        v1[vs] .= 0.0
+        return γ .* solve(A1, v1)
+    end
+    nw.age = mod(nw.age + 1, _SAEM_NEWTON_KEEP + 1)
+    E = eigen(Symmetric((nw.H .+ nw.H') ./ 2))
+    A1[vs, vs] .+= E.vectors * Diagonal(abs.(E.values)) * E.vectors'     # uphill also where it is not concave
+    v1[vs] .+= g
+    δ = γ .* solve(A1, v1)
+    for _ in 1:10
+        first(outcome(δ[vs], false)) + dot(v, δ) - dot(δ, A, δ) / 2 >= f0 && return δ
+        δ ./= 2
+        nw.age = 0
+    end
+    return zero(δ)
+end
+
+# γ times the generalized least squares fit δ, one value per column (see the section comment). `ctx`: what the outcome
+# log-likelihood needs, for `:vary` columns only.
+function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, draws::F, ws::G; γ = 1.0, ctx = nothing) where {F, G}
     ri, q = findfirst(==(t.re), re_names), length(t.cols)
     dists = _re_dists_by_batch(dm, θu, cache, t.re)
     A, v = zeros(q, q), zeros(q)
@@ -3629,7 +3756,7 @@ function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, dr
             μ, Σ = _saem_re_moments(ds[li])
             X = zeros(length(μ), q)
             for (j, col) in enumerate(t.cols)
-                X[max(col.k, 1), j] = col.x[get_reps(meta)[li]]
+                X[max(col.k, 1), j] = col.x[get_levels(get_re_map(meta))[li]]
             end
             C = cholesky(Symmetric(Σ); check = false)
             issuccess(C) || continue
@@ -3642,9 +3769,14 @@ function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, dr
         end
     end
     (all(isfinite, A) && all(isfinite, v)) || return zeros(q)
-    s = [a > 0 ? sqrt(a) : 1.0 for a in diag(A)]
     # collinear covariates: no step along directions that change nothing
-    return (pinv(A ./ s ./ s'; rtol = 1.0e-10) * (v ./ s)) ./ s
+    function solve(A, v)
+        s = [a > 0 ? sqrt(a) : 1.0 for a in diag(A)]
+        return (pinv(A ./ s ./ s'; rtol = 1.0e-10) * (v ./ s)) ./ s
+    end
+    vs = findall(c -> c.mode === :vary, t.cols)
+    isempty(vs) && return γ .* solve(A, v)
+    return _cs_vary_shift(t, vs, A, v, solve, (u, grad) -> _cs_vary_outcome(u, grad, t.cols[vs], t, dm, batch_infos, θu, re_names, draws, ws, ctx), γ)
 end
 
 function _cs_slope_step!(θn, t, δ)
@@ -3661,18 +3793,18 @@ end
 
 # What component k of the effect (its log for a log-normal) loses on each level of a batch.
 function _cs_slope_loss(t, δ, meta, k::Int)
-    return [sum(d * c.x[i] for (c, d) in zip(t.cols, δ) if c.k == k && c.mode !== :mean; init = 0.0) for i in get_reps(meta)]
+    return [sum(d * c.x[l] for (c, d) in zip(t.cols, δ) if c.k == k && c.mode !== :mean; init = 0.0) for l in get_levels(get_re_map(meta))]
 end
 
 function _saem_center_slopes!(
         terms, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
-        sample_store, cache, re_names, n_chains::Int, γ::Real, stats
+        sample_store, cache, re_names, n_chains::Int, γ::Real, stats; ctx = nothing
     )
     θn = copy(θu)
     ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])), n_chains)
     draws(bi) = view(b_chains[bi], 1:n_chains)
     for t in terms
-        δ = γ .* _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws; γ, ctx)
         all(iszero, δ) && continue
         _cs_slope_step!(θn, t, δ)
         ri, ks = findfirst(==(t.re), re_names), unique(c.k for c in t.cols)
@@ -3705,7 +3837,8 @@ end
 
 # MCEM counterpart.
 function _mcem_center_slopes!(
-        terms, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names
+        terms, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names;
+        ctx = nothing
     )
     θn = copy(θu)
     function ws(bi)
@@ -3716,7 +3849,7 @@ function _mcem_center_slopes!(
     end
     draws(bi) = eachcol(samples_by_batch[bi])
     for t in terms
-        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws; ctx)
         all(iszero, δ) && continue
         _cs_slope_step!(θn, t, δ)
         ri = findfirst(==(t.re), re_names)
@@ -8728,7 +8861,8 @@ end
             )
             θu_new, builtin_stats_state = _saem_center_slopes!(
                 slope_terms, θu_new, dm, batch_infos, b_current, b_chains, last_chain_params, sample_store,
-                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state;
+                ctx = (; const_cache, ll_cache, serialization)
             )
             θt_full = transform(θu_new)
             for name in base_free_names

@@ -2399,7 +2399,8 @@ function _fit_model(
             )
             θu_new = _mcem_center_slopes!(
                 slope_terms, θu_new, dm, batch_infos, samples_by_batch,
-                use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names
+                use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names;
+                ctx = (; const_cache, ll_cache, serialization)
             )
         end
 
