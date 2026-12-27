@@ -1011,7 +1011,7 @@ end
     X = randn(r, n, 3)
     id = repeat(1:n; inner = 4)
     s = X[id, 1] .+ 0.1 .* randn(r, 4n)      # changes a little within the individuals
-    df = DataFrame(ID = id, t = repeat(ts, n), s, v = X[id, 2], w = X[id, 3], y = randn(r, 4n), wt = Float64.(id))
+    df = DataFrame(; ID = id, t = repeat(ts, n), s, v = X[id, 2], w = X[id, 3], y = randn(r, 4n), wt = Float64.(id))
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     names = [:b, :c, :d, :k, :p, :σ]
     slopes = NoLimits._louis_shift_slopes(dm, names)
