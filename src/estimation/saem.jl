@@ -932,13 +932,14 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `location_step = :optimize`: how the location step (see the documentation page) finds the shift of the means in a model
   whose other updates all have a closed form. `:newton` takes one damped Newton step per iteration instead of a numeric
   optimization, which needs fewer passes over the data. Other models, and those with more than 12 shifted means, always optimize.
-- `refinements`: symbols of the parts below. All are on by default and change seeded results; leave one out to switch it
+- `refinements`: symbols of the parts below. All but `:mixture_start` are on by default and change seeded results; leave one out to switch it
   off, `refinements = ()` for all of them. The learned proposals and the shift between grouping levels belong to the
   sampler: `sampler = SaemixMH(level_shift = false)` has neither.
   - `:nested_sums`: the automatic centering also finds a fixed effect in nested sums and products, as in
     `a * exp(η + κ)` or `(a + η) + κ`.
-  - `:mixtures`: start values by a few EM steps, and closed-form updates, for `MixtureModel` random effects with
-    `Normal` or `LogNormal` components.
+  - `:mixtures`: closed-form updates for `MixtureModel` random effects with `Normal` or `LogNormal` components.
+  - `:mixture_start` (off by default, needs `:mixtures`): start values for these mixtures from a [`Laplace`](@ref) fit
+    with equal components and a few EM steps on draws from it.
   - `:small_units`: the default lower bound of the SDs follows small start values, and the default tolerances do not depend
     on the unit of the outcome (without it `rtol_theta = 1e-3`, `atol_theta = 1e-4`, `f_reltol = 1e-6` and `f_abstol = 0`).
   - `:curvature_guard`: rejected trial points stay out of the curvature that the numeric M-step carries to the next
@@ -958,8 +959,8 @@ struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     precondition::Bool
 end
 
-const _EM_REFINEMENTS = (:nested_sums, :mixtures, :small_units, :curvature_guard, :curvature, :step_limit)
-const _EM_REFINEMENTS_ON = _EM_REFINEMENTS    # the default of SAEM
+const _EM_REFINEMENTS = (:nested_sums, :mixtures, :mixture_start, :small_units, :curvature_guard, :curvature, :step_limit)
+const _EM_REFINEMENTS_ON = filter(!=(:mixture_start), _EM_REFINEMENTS)    # the default of SAEM; no estimator runs another one by default
 const _MCEM_REFINEMENTS_ON = (:nested_sums, :mixtures)    # the others gained no good fits with MCEM (#753)
 _em_names(x) = x isa Union{Symbol, AbstractString} ? [Symbol(x)] : Symbol[Symbol(s) for s in x]
 _em_has(x, name::Symbol) = name in _em_names(x)
@@ -7407,9 +7408,11 @@ end
     mix_st = _saem_mixture_init(
         dm, θ0_u, _saem_mixture_names(dm, base_free_names, prior_names, penalty, extra_objective, method, refinements)
     )
-    θ0_u = _saem_mixture_start(
-        dm, θ0_u, mix_st, re_0, constants_re, rng;
-        constants, penalty, ode_args, ode_kwargs, serialization, schedule = method.saem.update_schedule
+    :mixture_start in refinements && (
+        θ0_u = _saem_mixture_start(
+            dm, θ0_u, mix_st, re_0, constants_re, rng;
+            constants, penalty, ode_args, ode_kwargs, serialization, schedule = method.saem.update_schedule
+        )
     )
     transform = get_transform(fe)
     inv_transform = get_inverse_transform(fe)

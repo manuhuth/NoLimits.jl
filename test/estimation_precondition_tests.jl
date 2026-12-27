@@ -95,6 +95,51 @@ const _PC_DM_NORE = DataModel(_pc_model_nore(), _PC_DF; primary_id = :ID, time_c
     @test z_off(θ0_t) ≈ collect(θ0_t)
 end
 
+# A mean on the log scale, reached through the random effect, gets scale 1; one on the natural
+# scale does not, also inside a quotient in an `exp`.
+@testset "scale of the means of exponentiated random effects" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+            wt = ConstantCovariate(; constant_on = :ID)
+        end
+        @fixedEffects begin
+            tcl = RealNumber(3.0)
+            β = RealNumber(2.0)
+            tv = RealNumber(4.0)
+            tmid = RealNumber(5.0)
+            tka = RealNumber(6.0)
+            tk = RealNumber(7.0)
+            μ = RealVector([8.0, 9.0])
+            σ = RealNumber(0.4, scale = :log)
+        end
+        @randomEffects begin
+            ηcl = RandomEffect(Normal(tcl + β * wt, 1.0); column = :ID)
+            η = RandomEffect(MvNormal([tv, tmid], [1.0 0.0; 0.0 1.0]); column = :ID)
+            ζ = RandomEffect(MvNormal(μ, [1.0 0.0; 0.0 1.0]); column = :ID)
+            ka = RandomEffect(LogNormal(tka, 1.0); column = :ID)
+            k = RandomEffect(Normal(tk, 1.0); column = :ID)
+        end
+        @formulas begin
+            lcl = ηcl
+            cl = exp(lcl)
+            v = exp(η[1] - 1.0)
+            z = exp.(ζ)
+            xmid = η[2]
+            y ~ Normal(cl / v * ka * sum(z) * exp(-k * t) / (1 + exp((xmid - t) / 2.0)), σ)
+        end
+    end
+    fe = NoLimits.get_fixed(model)
+    θ0_t = get_θ0_transformed(fe)
+    s = ComponentArray(NoLimits._precondition_scale(model, propertynames(θ0_t), θ0_t, true), getaxes(θ0_t))
+    @test s.tcl == s.tv == s.tka == s.σ == 1
+    @test s.μ == [1, 1]
+    @test (s.β, s.tmid, s.tk) == (2, 5, 7)
+
+    # All methods but GHQuadrature leave the means alone.
+    @test NoLimits._precondition_scale(model, propertynames(θ0_t), θ0_t) == [3, 2, 4, 5, 6, 7, 8, 9, 1]
+end
+
 # Both settings parameterize the same problem, so a converged fit must land at the same
 # objective. A mapping bug (wrong anchor, wrong scale, bounds not mapped into z) sends one of
 # them somewhere else entirely, which this catches without pinning any number.

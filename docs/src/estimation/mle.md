@@ -75,7 +75,7 @@ method = NoLimits.MLE(;
 | --- | --- | --- |
 | Optimization | `optimizer`, `optim_kwargs`, `adtype` | Controls fixed-effect objective optimization via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
-| Preconditioning | `precondition` | With `true` (default) the optimizer works on the scaled offset `z` with `θ_transformed = θ0 + s .* z`, where `s` is 1 for log/logit coordinates and `max(abs(θ0), 1)` for `:identity` coordinates; `false` optimizes the transformed vector directly. |
+| Preconditioning | `precondition` | With `true` (default) the optimizer works on the scaled offset `z` with `θ_transformed = θ0 + s .* z`, where `s` is 1 for log/logit coordinates and for `:identity` parameters that the model exponentiates, and `max(abs(θ0), 1)` for other `:identity` coordinates; `false` optimizes the transformed vector directly. |
 
 With finite bounds (declared in the model or passed as `lb`/`ub`), Optimization.jl wraps an Optim.jl optimizer such as `LBFGS` in `Optim.Fminbox`. The `maxiters` entry of `optim_kwargs` then limits the outer barrier rounds of Fminbox, not the inner iterations: `maxiters = 2` allows two barrier rounds of many inner iterations (`local_maxiters` limits the iterations of a round). `reltol` and `abstol` act on the inner run of each round, not on the rounds. The same holds for `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`.
 

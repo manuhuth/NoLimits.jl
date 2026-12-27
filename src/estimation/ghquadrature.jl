@@ -117,7 +117,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
-  space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
+  space and for an `:identity` parameter that the model exponentiates (also as the mean of a random
+  effect), and `max(abs(θ0), 1)` for any other `:identity` coordinate. Set
   `false` to optimize the transformed vector directly. Note that with preconditioning on, the
   optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
   the usual scales.
@@ -1275,9 +1276,11 @@ function _fit_model_scalar(
     θ_const_t_vec = layout.θ_const_t_vec
 
     # The optimizer works on the preconditioned offset z; everything below stays on θt.
+    # `true`: step 1 for the means of exponentiated random effects. Only here: with it, Laplace and
+    # FOCEI lost good fits from starts near the optimum, and the other methods were not tested enough.
     scale_kw = _ghq_scale_kwargs(method)
     θ0_pc, s_pc, _θt_from_z, _z_from_θt = _precondition_maps(
-        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method)
+        get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method), true
     )
 
     bstars_at!(θu_re, active = nothing) = _laplace_get_bstar!(

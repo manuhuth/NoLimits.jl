@@ -63,6 +63,9 @@ fully optimized.
 - `ebe_maxiters::Int = 30`: maximum iterations of each inner optimization (one per
   individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
+With a chain of methods (see [`fit_model`](@ref)), each start runs the whole chain, and the runs are ranked
+as fits of the last method.
+
 With `penalty = (; ζ = :auto)` the penalty differs between the runs, and they are ranked by the
 approximate evidence (see [`fit_model`](@ref)). Runs of a network without a penalty give a warning:
 the lowest objective is often the run that overfits most.
@@ -899,7 +902,10 @@ Return the `FitResult` of the best successful multistart run (see
 """
 get_multistart_best(res::MultistartFitResult) = res.results_ok[res.best_idx]
 
-function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...; kwargs...)
+function fit_model(ms::Multistart, dm::DataModel, methods::Union{FittingMethod, _MethodChain}, args...; kwargs...)
+    chain = _method_or_chain(methods)      # one chain per start
+    stages = _stages(chain)
+    method = last(stages)                  # ranks the runs
     kw_nt = _normalize_fit_options(NamedTuple(kwargs))
     # An explicit start is kept as candidate 1 (it bypasses screening) rather than
     # discarded, so a deterministic start can be compared against sampled ones (#226).
@@ -925,13 +931,14 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     _warn_unpenalized_ranking(dm, method, kw_nt)
     _check_serialization(serialization)
     # Checked before any start runs, not as "All N multistart runs failed" (#465).
-    _check_fit_kwargs(
-        dm, method, args,
-        Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init, :precision, :float32_polish)})
-    )
-    _check_enzyme_param_times(dm, _base_method(method))
+    if chain isa Tuple
+        _check_stages(dm, stages, args, kw_nt)
+    else
+        _check_fit_kwargs(dm, method, args, Base.structdiff(kw_nt, NamedTuple{_FIT_MODEL_KWARGS}))
+        _check_enzyme_param_times(dm, _base_method(method))
+    end
     constants = get(kw_nt, :constants, NamedTuple())
-    _hint_reverse_mode(dm, method, constants)
+    foreach(m -> _hint_reverse_mode(dm, m, constants), stages)
     ms_rng = something(ms.rng, _default_rng())
     all_starts = _multistart_initials(dm, ms, ms_rng; constants = constants)
     n_req = length(all_starts)
@@ -967,7 +974,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     if theta_0_user !== nothing
         # Sampled starts are bounds- and finiteness-checked in `_multistart_initials`;
         # the explicit one goes through the gate of a single fit (#229).
-        bm = _base_method(method)
+        bm = _base_method(first(stages))
         _validate_theta_0(
             dm, theta_0_user;
             check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
@@ -995,7 +1002,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         try
             local_kwargs = merge(kw_nt, (rng = rngs[i],))
             results[i] = fit_model(
-                dm, method, args...; theta_0_untransformed = starts[i], _ad_hint = false, local_kwargs...
+                dm, chain, args...; theta_0_untransformed = starts[i], _ad_hint = false, local_kwargs...
             )
             by_laplace && (laplace_lls[i] = _multistart_laplace_score(dm, results[i]))
             # The solution's `cache` holds the objective with the likelihood and EB caches.
@@ -1049,7 +1056,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         end
     end
     if isempty(results_ok)
-        msgs = unique(first(sprint(showerror, e), 300) for e in errors_err)
+        msgs = unique(first(sprint(showerror, e isa MethodChainError ? e.cause : e), 300) for e in errors_err)
         error("All $(n_starts) multistart runs failed. Distinct errors:\n" * join(msgs, "\n"))
     end
     isempty(errors_err) ||

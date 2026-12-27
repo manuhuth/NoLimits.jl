@@ -1816,38 +1816,74 @@ end
 # idiom): log-scale by convention even though the declared block is `:identity`, so their
 # natural step is 1 — this is nlmixr2 assigning `scaleC = 1` to "parameters in an
 # exponential", read off our stored model source instead of their parsed model.
+# With `re_means` (only GHQuadrature) also the mean of a random effect that is a term of the exponent
+# (`cl = exp(η)`, `η ~ Normal(tcl + β * wt, ω)`), and the location of a log-normal one. Only terms of a sum
+# are followed: `xmid` in `exp((xmid - t) / scal)` with `xmid = η` is not on the log scale.
 # ponytail: `exp` only. nlmixr2 also special-cases powers, boxCox/yeoJohnson, factorials
 # and natural-scale residual-error parameters; add those if a model turns out to need them.
-function _exponentiated_symbols(ex, out::Set{Symbol} = Set{Symbol}())
+function _exponentiated_symbols(ex, out::Set{Symbol} = Set{Symbol}(), defs = Dict{Symbol, Any}())
     ex isa Expr || return out
-    if ex.head === :call && !isempty(ex.args) && ex.args[1] === :exp
-        for a in ex.args[2:end]
+    if !isempty(ex.args) && ex.args[1] === :exp && (ex.head === :call || _macro_is_broadcast(ex))
+        for a in (ex.head === :call ? ex.args[2:end] : ex.args[2].args)
             _macro_collect_var_symbols(a, out)
+            union!(out, _sum_terms!(Set{Symbol}(), a, defs))
         end
     end
     for a in ex.args
-        _exponentiated_symbols(a, out)
+        _exponentiated_symbols(a, out, defs)
     end
     return out
 end
 
-function _model_exponentiated_symbols(model)
+# The terms of the sum `ex`, followed through `defs` (assignments, means of random effects).
+# shortcut: the elements of a vector parameter share one mark; mark them one by one when a
+# vector mean mixes exponentiated and natural-scale elements.
+function _sum_terms!(out::Set{Symbol}, ex, defs)
+    if ex isa Symbol
+        ex in out && return out
+        push!(out, ex)
+        haskey(defs, ex) && _sum_terms!(out, defs[ex], defs)
+    elseif ex isa Expr && ex.head === :ref
+        d, i = get(defs, ex.args[1], nothing), ex.args[end]
+        literal = d isa Expr && d.head === :vect && length(ex.args) == 2 && i isa Int && i in eachindex(d.args)
+        _sum_terms!(out, literal ? d.args[i] : ex.args[1], defs)
+    elseif ex isa Expr && (ex.head === :vect || (ex.head === :call && ex.args[1] in (:+, :-, :.+, :.-)))
+        foreach(a -> _sum_terms!(out, a, defs), ex.args[(ex.head === :vect ? 1 : 2):end])
+    end
+    return out
+end
+
+function _model_exponentiated_symbols(model, re_means = false)
     out = Set{Symbol}()
     src = get_source(model)
     src === nothing && return out
+    defs = Dict{Symbol, Any}()     # stays empty without `re_means`: only what stands in the `exp` itself
+    for k in (re_means ? (:prede, :formulas) : ())
+        block = get(src, k, nothing)
+        block isa Expr && block.head === :macrocall && (block = block.args[end])     # `@formulas begin ... end`
+        for st in (block isa Expr ? block.args : ())
+            st isa Expr && st.head === :(=) && st.args[1] isa Symbol && (defs[st.args[1]] = st.args[2])
+        end
+    end
+    for (re, dist) in Base.pairs(get_re_dist_exprs(get_random(model)))
+        re_means && length(dist.args) == 3 || continue     # location and spread
+        f = _dist_type_symbol(dist)
+        f in (:Normal, :MvNormal) && (defs[re] = dist.args[2])
+        f in (:LogNormal, :MvLogNormal) && union!(out, _sum_terms!(Set{Symbol}(), dist.args[2], defs))
+    end
     # `:fixed` is skipped on purpose: it holds the declarations, where an `exp` would be
     # part of an initial value rather than of the model.
     for k in (:prede, :de, :initial, :formulas, :random)
-        hasproperty(src, k) && _exponentiated_symbols(getproperty(src, k), out)
+        hasproperty(src, k) && _exponentiated_symbols(getproperty(src, k), out, defs)
     end
     return out
 end
 
-@once function _precondition_scale(model, free_names, θ0_free_t)
+@once function _precondition_scale(model, free_names, θ0_free_t, re_means = false)
     T = eltype(θ0_free_t)
     ft = get_transform(get_fixed(model))
     spec_of = Dict(ft.names[i] => ft.specs[i] for i in eachindex(ft.names))
-    log_by_use = _model_exponentiated_symbols(model)
+    log_by_use = _model_exponentiated_symbols(model, re_means)
     s = T[]
     for n in free_names
         v = getproperty(θ0_free_t, n)
@@ -1895,10 +1931,10 @@ end
 # is the same affine operation, so no driver hand-writes the formula a second time.
 # One return path on purpose — a two-branch return would make the closure types a Union at every
 # call site and put a dynamic dispatch inside the objective.
-function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool)
+function _precondition_maps(model, free_names, θ0_free_t, axs, on::Bool, re_means::Bool = false)
     T = eltype(θ0_free_t)
     θ0_pc = on ? collect(θ0_free_t) : zeros(T, length(θ0_free_t))
-    s_pc = on ? _precondition_scale(model, free_names, θ0_free_t) :
+    s_pc = on ? _precondition_scale(model, free_names, θ0_free_t, re_means) :
         ones(T, length(θ0_free_t))
     θt_from_z = z -> ComponentArray(
         θ0_pc .+ s_pc .* (z isa ComponentArray ? ComponentArrays.getdata(z) : z), axs
@@ -4509,7 +4545,14 @@ Fit a model to data using the specified estimation method.
 
 # Arguments
 - `dm::DataModel`: the data model.
-- `method::FittingMethod`: estimation method (e.g. `MLE()`, `Laplace()`, `MCMC(...)`).
+- `method::FittingMethod`: estimation method (e.g. `MLE()`, `Laplace()`, `MCMC(...)`). A tuple or vector
+  of methods, e.g. `(SAEM(), Laplace())`, is a chain: each method starts from the estimate of the one
+  before, and the result is the fit of the last one. All keywords go to every method, except
+  `theta_0_untransformed`, `pooled_init` and `re_0`, which go to the first only. All methods share one
+  `rng`, and their settings are checked before the first one runs. `get_notes(res).method_chain` has the
+  estimate, objective, convergence, iterations and time of each method; objectives of different methods
+  are not comparable. If a later method fails, the error (`NoLimits.MethodChainError`) holds the finished
+  fits in `results`.
 
 # Keyword Arguments
 - `constants::NamedTuple = NamedTuple()`: fix named parameters at given values on the
@@ -4628,7 +4671,7 @@ Fit a model to data using the specified estimation method.
         store_data_model::Bool = true,
         pooled_init = false,
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
+        _ad_hint::Bool = true,   # false for the per-start fits of `Multistart` and later penalty rounds: no hints, no second start
         precision::Type = Float64,
         float32_polish::Bool = true,
         kwargs...
@@ -4649,8 +4692,35 @@ Fit a model to data using the specified estimation method.
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
     _has_observations(dm) ||
         error("Cannot fit: every observation of $(join(string.(get_obs_cols(dm)), ", ")) is missing (or excluded by the EVID column). At least one observed value is required.")
-    kwargs = _normalize_fit_options(NamedTuple(kwargs))
     fit_options_pooled_init = _as_namedtuple(fit_options_pooled_init)
+    kwargs = _check_fit(dm, method, args, NamedTuple(kwargs); ad_hint = _ad_hint)
+    try
+        kw = merge(kwargs, (; store_data_model))
+        if pooled_init === false
+            isempty(fit_options_pooled_init) ||
+                @warn "fit_options_pooled_init is ignored because pooled_init is false."
+        else
+            θ_init = Base.invokelatest(
+                _pooled_init_theta, dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
+            )
+            kw = merge(kw, (theta_0_untransformed = θ_init,))
+        end
+        # `invokelatest`: a direct call compiles the driver a second time at the inexact type
+        # of `kwargs`, and with it the Pooled driver of the branch above.
+        res = Base.invokelatest(_fit_model, dm, method, args...; kw...)
+        _ad_hint && method isa Laplace && method.second_start && !get_converged(res) || return res
+        return _rare(_laplace_second_start)(dm, method, args, kw, res)::FitResult
+    catch e
+        unwrapped = _nl_unwrap_exception(e)
+        _is_forwarddiff_dual_methoderror(unwrapped) &&
+            throw(_not_forwarddiff_error(method, unwrapped))
+        unwrapped === e ? rethrow() : throw(unwrapped)
+    end
+end
+
+# What `fit_model` checks before a fit. Returns the normalized keywords.
+@once function _check_fit(dm::DataModel, method, args, kwargs::NamedTuple; ad_hint::Bool = true)
+    kwargs = _normalize_fit_options(kwargs)
     _validate_fit_overrides(dm, kwargs)
     if haskey(kwargs, :theta_0_untransformed)
         kwargs = merge(
@@ -4672,33 +4742,13 @@ Fit a model to data using the specified estimation method.
     _check_fit_kwargs(dm, method, args, kwargs)
     _check_enzyme_param_times(dm, _base_method(method))
     _check_enzyme_simplechains(dm, _base_method(method))
-    _ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
+    ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
-    _ad_hint && !(_base_method(method) isa MCMC) &&
+    ad_hint && !(_base_method(method) isa MCMC) &&
         _warn_equal_hidden_states(dm, get(kwargs, :theta_0_untransformed, nothing), get(kwargs, :constants, NamedTuple()))
-    try
-        if pooled_init === false
-            isempty(fit_options_pooled_init) ||
-                @warn "fit_options_pooled_init is ignored because pooled_init is false."
-            # `invokelatest`: a direct call compiles the driver a second time at the inexact type
-            # of `kwargs`, and with it the Pooled driver of the branch below.
-            return Base.invokelatest(
-                _fit_model, dm, method, args...; store_data_model = store_data_model, kwargs...
-            )
-        end
-        θ_init = Base.invokelatest(
-            _pooled_init_theta, dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
-        )
-        kw = merge(kwargs, (theta_0_untransformed = θ_init,))
-        return Base.invokelatest(_fit_model, dm, method, args...; store_data_model = store_data_model, kw...)
-    catch e
-        unwrapped = _nl_unwrap_exception(e)
-        _is_forwarddiff_dual_methoderror(unwrapped) &&
-            throw(_not_forwarddiff_error(method, unwrapped))
-        unwrapped === e ? rethrow() : throw(unwrapped)
-    end
+    return kwargs
 end
 
 # SimpleChains' `@turbo` kernels are not Enzyme-differentiable (#710); fail here instead of
@@ -4813,6 +4863,8 @@ end
 # "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
 # `kwargs...`, so their keywords are checked against the extension implementations.
 @once function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+    any(a -> a isa FittingMethod, args) &&
+        throw(ArgumentError("Several methods that run one after the other are passed as a tuple, e.g. fit_model(dm, (SAEM(), Laplace()))."))
     method isa Union{Laplace, FOCEI, Pooled, PooledMap} || _check_re_correlation(dm, nameof(typeof(method)))
     m = _base_method(method)
     f = m isa GHQuadrature ? _fit_model_scalar :

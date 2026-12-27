@@ -989,3 +989,61 @@ end
     sleep(0.3)
     @test 0 < k && n[] <= k + 2
 end
+
+@testset "a chain of methods equals the fits by hand" begin
+    dm = fx_re_dm()
+    saem = NoLimits.SAEM(; louis_draws = 50, maxiters = 2, q_store_max = 2, progress = false)
+    laplace = NoLimits.Laplace(; optim_kwargs = (; maxiters = 3))
+    natural(r) = collect(NoLimits.get_params(r; scale = :untransformed))
+    rng = Random.Xoshiro(1)
+    r1 = fit_model(dm, saem; rng, theta_0_untransformed = (; a = 0.3))
+    r2 = fit_model(dm, laplace; rng, theta_0_untransformed = NoLimits.get_params(r1; scale = :untransformed))
+    for methods in ((saem, laplace), [saem, laplace])
+        rng_c = Random.Xoshiro(1)
+        res = fit_model(dm, methods; rng = rng_c, theta_0_untransformed = (; a = 0.3))
+        @test rng_c == rng
+        @test natural(res) == natural(r2)
+        @test NoLimits.get_objective(res) == NoLimits.get_objective(r2)
+        @test NoLimits.get_method(res) isa NoLimits.Laplace
+        stages = NoLimits.get_notes(res).method_chain.stages
+        @test [s.method for s in stages] == [:SAEM, :Laplace]
+        @test collect(stages[1].params) == natural(r1)
+        @test stages[1].objective == NoLimits.get_objective(r1)
+    end
+    one = fit_model(dm, (laplace,))
+    @test natural(one) == natural(fit_model(dm, laplace))
+    @test !haskey(NoLimits.get_notes(one), :method_chain)
+    # errors come before the first stage runs
+    @test_throws r"non-empty tuple or vector" fit_model(dm, ())
+    @test_throws r"around the whole chain" fit_model(dm, (saem, NoLimits.Multistart()))
+    @test_throws r"MLE" fit_model(dm, (saem, NoLimits.MLE()))
+    @test_throws r"takes one method" NoLimits.fit_method(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.fit_fixed_effects(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.fit_laplace_family(dm, (saem, laplace))
+    @test_throws r"takes one method" NoLimits.objective_and_gradient((saem, laplace), dm, NoLimits.get_params(r1; scale = :untransformed))
+    @test_throws r"takes one method" NoLimits.uq_family((saem, laplace))
+    @test_throws r"MiniBatch takes one method" NoLimits.MiniBatch((saem, laplace))
+    @test_throws r"^ArgumentError: SAEM: lb/ub name" fit_model(dm, (laplace, NoLimits.SAEM(; lb = (; zz = 1.0))))
+    # the bounds are checked for the parameters that the method optimizes: `Pooled` freezes ω
+    upside_down(n) = (; lb = NamedTuple{(n,)}((2.0,)), ub = NamedTuple{(n,)}((1.0,)))
+    for M in (NoLimits.Pooled, NoLimits.SAEM, NoLimits.MCEM)
+        @test_throws r"exceeds its upper bound" NoLimits._check_stages(dm, (laplace, M(; upside_down(:a)...)), (), NamedTuple())
+        @test_throws r"IPNewton requires finite" NoLimits._check_stages(dm, (laplace, M(; optimizer = NoLimits.OptimizationOptimJL.IPNewton())), (), NamedTuple())
+        @test NoLimits._check_stages(dm, (laplace, M(; upside_down(:ω)...)), (), NamedTuple()) === nothing
+    end
+    # a stage cannot start from a standard deviation of 0
+    zero_sd = NoLimits.build_fit_result(dm, laplace, NoLimits.ComponentArray(a = 0.3, σ = 0.2, ω = 0.0); objective = 0.0)
+    start = @test_logs (:warn, r"ω is at the edge") NoLimits._stage_start(dm, zero_sd, laplace, NamedTuple())
+    @test collect(start) == [0.3, 0.2, 0.4]
+    # nor from a value that a prior of the next method excludes (the density of 1e200 underflows to 0)
+    dm_p = fx_nore_prior_dm()
+    excluded = NoLimits.build_fit_result(dm_p, NoLimits.MLE(), NoLimits.ComponentArray(a = 1.0e200, b = 0.3, σ = 0.5); objective = 0.0)
+    start = @test_logs (:warn, r"a is at the edge .* or outside its prior") NoLimits._stage_start(dm_p, excluded, NoLimits.MAP(), NamedTuple())
+    @test collect(start) == [0.2, 0.3, 0.5]
+    @test NoLimits._stage_start(dm_p, excluded, NoLimits.MLE(), NamedTuple()).a == 1.0e200
+    # methods without the parentheses of a tuple
+    @test_throws r"passed as a tuple" fit_model(dm, saem, laplace)
+    # a stage that fails while it runs keeps the finished fits
+    err = NoLimits.MethodChainError(2, :Laplace, FitResult[r1], ErrorException("boom"))
+    @test occursin(r"stage 2 \(Laplace\).*boom.*theta_0_untransformed = \(a = "s, sprint(showerror, err))
+end

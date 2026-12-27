@@ -1217,3 +1217,16 @@ end
     @test maximum(abs, res.scores_ok .+ lls) < 0.6
     @test NoLimits.get_multistart_best_index(res) == argmin(res.scores_ok)
 end
+
+@testset "Multistart runs a chain of methods per start" begin
+    dm = fx_re_dm()
+    chain = (NoLimits.Pooled(; optim_kwargs = (; maxiters = 2)), NoLimits.Laplace(; optim_kwargs = (; maxiters = 2)))
+    fit(ser) = fit_model(
+        NoLimits.Multistart(; dists = (; a = Normal(0.3, 0.3)), n_draws_requested = 2, n_draws_used = 2, serialization = ser, progress = false),
+        dm, chain
+    )
+    res, res_s = fit(NoLimits.EnsembleThreads()), fit(NoLimits.EnsembleSerial())
+    @test res.scores_ok == res_s.scores_ok
+    @test NoLimits.get_method(res) isa NoLimits.Laplace
+    @test all(r -> length(NoLimits.get_notes(r).method_chain.stages) == 2, NoLimits.get_multistart_results(res))
+end

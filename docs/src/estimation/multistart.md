@@ -10,7 +10,7 @@ The call pattern is:
 res_ms = fit_model(ms, dm, method; kwargs...)
 ```
 
-where `ms` is a `NoLimits.Multistart(...)` object and `method` is any fitting method.
+where `ms` is a `NoLimits.Multistart(...)` object and `method` is any fitting method, or a [chain of methods](index.md#Chains-of-Methods), which then runs from every start.
 
 ## Supported Methods
 

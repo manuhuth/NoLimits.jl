@@ -22,6 +22,9 @@
 
 ### Changes
 
+- `fit_model` accepts a tuple or vector of methods, e.g. `fit_model(dm, (SAEM(), Laplace()))`. Each method
+  starts from the estimate of the one before, and the result is the fit of the last one, with a record
+  of all of them in `get_notes(res).method_chain`. Also in `Multistart`, `fit_cv` and `store_compiled`.
 - New in `DataModel`: steady-state and additional doses with `ss_col`, `ii_col` and `addl_col`
   (#753). `ADDL = n` repeats the dose `n` times every `II`. `SS = 1` can stand on any dose row; the
   states are set to the steady state of the dose, and earlier doses, running infusions and pending
@@ -51,14 +54,16 @@
   - `censored` and `truncated` `Gamma`, `Beta`, `TDist`, `Poisson`, `NegativeBinomial` and `Binomial`
     outcomes have derivatives, so that the methods with automatic differentiation fit them
     (`FOCEI` rejects them). Before, they needed `AutoFiniteDiff()` or could not be fitted.
-- `SAEM` finds the best solution more often, `MCEM` for nested and mixture random effects; seeded
+- `SAEM` finds the best solution more often, `MCEM` for nested random effects; seeded
   results change (#753, #754):
   - `SAEM` uses `SaemixMH(n_learned = 4)`, which also proposes all random effects of an individual
     from a normal distribution learned from the chain, and draws the shift between two grouping
     levels that enter as a sum;
-  - centering of nested sums, updates and starts for mixtures, limits and tolerances that follow the
+  - centering of nested sums, updates for mixtures, limits and tolerances that follow the
     units of the outcome, and guards of the curvature of the numeric M-step. In `MCEM` only the
-    parts for nested sums and mixtures are on by default. The default `rtol_theta`, `atol_theta` and M-step `optim_kwargs` of `SAEM` changed;
+    part for nested sums has an effect by default. The default `rtol_theta`, `atol_theta` and M-step `optim_kwargs` of `SAEM` changed;
+  - changed default: `SAEM` and `MCEM` no longer run a `Laplace` fit for the start values of a `MixtureModel` random
+    effect. `:mixture_start` in `refinements` switches it on; without it, compare several starts;
   - `refinements = ()` and `SaemixMH(level_shift = false)` switch these parts off; `n_learned` is 0
     in a sampler that you construct yourself;
   - `SAEM(; location_step = :newton)`: one damped Newton step per iteration for the location of the
@@ -71,8 +76,19 @@
   - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
     prevents convergence, unless the likelihood rises away from the limit;
     `get_notes(res).at_limit` names it.
+- `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
+  maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
+  `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and
+  `get_notes(res).not_converged` gives the reason. The estimates are unchanged. Where the check gives no
+  result, a right estimate can also be marked as not converged.
 - The first `compute_uq` after a `Laplace` or `FOCEI` fit compiles less code, in particular for models
   with occasions, where it uses the same split of the random effects as the fit (#753).
+- `GHQuadrature` gives the mean of a random effect that the model exponentiates (`cl = exp(η)`,
+  `η ~ Normal(tcl, ω)`) the step size of a parameter on the log scale, so that one step no longer moves
+  it by its own value. Fits can end at other points.
+- New option `Laplace(second_start = true)`, off by default: a fit that did not converge is repeated
+  once from a moved start, and the fit with the lower objective is returned.
+  `get_notes(res).second_start` describes both fits.
 - `Laplace` and `FOCEI` name the individuals whose log-density is nearly flat at the mode of the random
   effects, where the approximation can be poor, and suggest `GHQuadrature`. Messages for models with
   occasions name the levels of all grouping columns (#753).
