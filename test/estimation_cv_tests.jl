@@ -5,6 +5,7 @@ using NoLimits
 using Distributions
 using Random
 using LinearAlgebra: I, Symmetric
+using SciMLBase: EnsembleThreads
 
 # ── Shared fixtures ────────────────────────────────────────────────────────────
 
@@ -529,6 +530,35 @@ end
     res = fit_cv(cross_validate(dmh, 2; rng = MersenneTwister(3)), m; store_results = true, kw...)
     trained = [fr.fit_result for fr in res.fold_results if haskey(NoLimits.get_fit_kwargs(fr.fit_result).constants_re.η, 1)]
     @test length(trained) == 1 && only(trained) |> NoLimits.get_fit_kwargs |> k -> k.constants_re.η[1] == 0.5
+end
+
+@testset "fit_cv with Multistart: each fold scores the best start of its training data" begin
+    dm = DataModel(_make_re_model(), _make_df(); primary_id = :ID, time_col = :t)
+    cv = cross_validate(dm, 2; rng = MersenneTwister(3))
+    ms = NoLimits.Multistart(;
+        dists = (; a = Normal(1.0, 2.0)), n_draws_used = 3, rng = MersenneTwister(5), progress = false
+    )
+    m = NoLimits.Laplace()
+    kw = (; constants_re = (; η = Dict(1 => 0.5)))
+    res = fit_cv(ms, cv, m; store_results = true, kw...)
+    fr = res.fold_results[1]
+    @test fr.fit_result isa NoLimits.MultistartFitResult
+
+    train = DataModel(_make_re_model(), _make_df()[cv.train_rows[1], :]; primary_id = :ID, time_col = :t)
+    fold_kw = 1 in _make_df().ID[cv.train_rows[1]] ? kw : (;)
+    starts = NoLimits.get_multistart_starts(fr.fit_result)
+    @test length(starts) == 3
+    objs = [NoLimits.get_objective(fit_model(train, m; theta_0_untransformed = s, fold_kw...)) for s in starts]
+    @test NoLimits.get_objective(fr.fit_result) ≈ minimum(objs) rtol = 1.0e-6
+    pins = [NoLimits.get_fit_kwargs(r.fit_result).constants_re.η for r in res.fold_results]
+    @test count(p -> get(p, 1, nothing) == 0.5, pins) == 1   # level 1 trains in one of the two folds
+
+    # the user's rng object is not advanced, threaded folds give the same scores
+    again = fit_cv(ms, cv, m; fold_serialization = EnsembleThreads(), kw...)
+    @test get_obs_scores(again).loglikelihood ≈ get_obs_scores(res).loglikelihood
+
+    @test_throws ArgumentError fit_cv(ms, cv, NoLimits.MCMC())
+    @test_throws ArgumentError fit_cv(ms, cv, m; penalty = (; a = :cv))
 end
 
 @testset "constants_re validation: unknown RE names and non-finite values" begin

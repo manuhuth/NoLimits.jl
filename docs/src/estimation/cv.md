@@ -249,6 +249,19 @@ res_cv = fit_cv(cv, NoLimits.SAEM();
 )
 ```
 
+## Multistart in Every Fold
+
+A [`Multistart`](multistart.md) goes first, as in `fit_model`. Every fold then runs its own multistart on its training data only and is scored with the best run, so the cost is folds times starts.
+
+```julia
+ms = NoLimits.Multistart(; dists = (; a = Normal(0.0, 2.0)), n_draws_used = 5)
+res_cv = fit_cv(ms, cv, NoLimits.Laplace(); store_results = true)
+
+get_multistart_results(get_fold_results(res_cv)[1].fit_result)  # all runs of fold 1
+```
+
+The starts come from the `rng` of the `Multistart` and are the same in every fold and call. `MCMC` and `penalty = :cv` are not available with a `Multistart`.
+
 ## Batch and Likelihood Weights
 
 With `weights` or `likelihood_weights` the fold totals multiply each held-out individual's scores by `w_b v_i` (`weighted = false` gives unweighted totals). The per-row scores and the `:conditional` draws of seen individuals ignore `likelihood_weights`.

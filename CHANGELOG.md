@@ -22,6 +22,8 @@
 
 ### Changes
 
+- `fit_cv` takes a `Multistart` as first argument, as `fit_model` does. Every fold runs its own multistart on
+  its training data and is scored with the best run. The cost is folds times starts.
 - `fit_model` accepts a tuple or vector of methods, e.g. `fit_model(dm, (SAEM(), Laplace()))`. Each method
   starts from the estimate of the one before, and the result is the fit of the last one, with a record
   of all of them in `get_notes(res).method_chain`. Also in `Multistart`, `fit_cv` and `store_compiled`.
