@@ -3403,13 +3403,15 @@ function _cs_range(p, fe, θu, bounds)
     return (min(lo, 0.0), max(hi, 0.0))
 end
 
-# argmax_δ N'δ - δ'Dδ/2 + log p(θ(δ)) in the box lo <= δ <= hi, θ(δ) the parameters with the fixed effects of
-# `ps` shifted (`prior` returns -log p); Newton from the prior-free shift D \ N, with backtracking. A
+# argmax_δ N'δ - δ'Dδ/(2γ) + log p(θ(δ)) in the box lo <= δ <= hi, θ(δ) the parameters with the fixed effects of
+# `ps` shifted (`prior` returns -log p); Newton from the prior-free shift γ (D \ N), with backtracking. The step size γ
+# stands inside, so that a fixed effect that belongs at its bound gets there with γ < 1 as well. A
 # coordinate at its bound stays there while its step points outward, and the others still move. The gradient at
 # δ = 0 is that of the log-likelihood plus log p, so the step is zero where the usual updates under the bounds are stationary.
 function _cs_prior_shift(ps, θu, prior, D, N, γ; lo = fill(-Inf, length(N)), hi = fill(Inf, length(N)), solve::S = \) where {S}
     θ_of(δ) = _cs_slope_step!(ComponentArray(eltype(δ).(collect(θu)), getaxes(θu)), (; cols = ps), δ)
-    F(δ) = dot(N, δ) - dot(δ, D * δ) / 2 - prior(θ_of(δ))
+    P = D ./ γ
+    F(δ) = dot(N, δ) - dot(δ, P * δ) / 2 - prior(θ_of(δ))
     outward(δ, s) = ((δ .<= lo) .& (s .< 0)) .| ((δ .>= hi) .& (s .> 0))
     function climb(δ)
         for _ in 1:50
@@ -3420,7 +3422,7 @@ function _cs_prior_shift(ps, θu, prior, D, N, γ; lo = fill(-Inf, length(N)), h
             while any(free)
                 # Newton where F is concave, else a D-preconditioned gradient step
                 Hf, gf = H[free, free], g[free]
-                step[free] = isposdef(Symmetric(-Hf)) ? -solve(Symmetric(Hf), gf) : solve(D[free, free], gf)
+                step[free] = isposdef(Symmetric(-Hf)) ? -solve(Symmetric(Hf), gf) : solve(P[free, free], gf)
                 out = free .& outward(δ, step)
                 any(out) || break
                 free .&= .!out
@@ -3442,7 +3444,7 @@ function _cs_prior_shift(ps, θu, prior, D, N, γ; lo = fill(-Inf, length(N)), h
     end
     # A prior that is not log-concave can give several maxima, and lower values on the way to the best one.
     none = zeros(length(N))
-    steps = [γ .* climb(δ) for δ in (clamp.(solve(D, N), lo, hi), none) if isfinite(F(δ))]
+    steps = [climb(δ) for δ in (clamp.(solve(P, N), lo, hi), none) if isfinite(F(δ))]
     return argmax(δ -> (f = F(δ); isnan(f) ? oftype(f, -Inf) : f), push!(steps, none))
 end
 
@@ -3930,7 +3932,7 @@ function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, dr
     end
     (all(isfinite, A) && all(isfinite, v)) || return zeros(q)
     lim, vs = _cs_limits(t.cols, dm, θu; kw...), findall(c -> c.mode === :vary, t.cols)
-    # the maximum of v'δ - δ'Aδ/2 within the limits, times γ; the columns in `hold` stay
+    # the maximum of v'δ - δ'Aδ/(2γ) within the limits; the columns in `hold` stay
     function shift(A, v, hold = Int[])
         lim === nothing && return γ .* _cs_least_squares(A, v)
         lo, hi = copy(lim.lo), copy(lim.hi)

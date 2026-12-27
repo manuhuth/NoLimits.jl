@@ -974,9 +974,11 @@ end
     @test end_of(0.2) ≈ -0.18 && end_of(5.0e-8) ≈ -4.0e-8 && end_of(1.0e-8) == end_of(1.0e-12) == 0
 
     # Maximum in a box: the first coordinate stops at its bound, the second takes the best value given that.
-    box(N, hi) = NoLimits._cs_prior_shift([(; fe = :a, mode = :add), (; fe = :b, mode = :add)], ComponentArray(a = 0.0, b = 0.0), _ -> 0.0, [2.0 1.0; 1.0 2.0], N, 1; hi)
+    box(N, hi, γ = 1) = NoLimits._cs_prior_shift([(; fe = :a, mode = :add), (; fe = :b, mode = :add)], ComponentArray(a = 0.0, b = 0.0), _ -> 0.0, [2.0 1.0; 1.0 2.0], N, γ; hi)
     @test box([3.0, 0.0], [Inf, Inf]) ≈ [2.0, -1.0]
     @test box([3.0, 0.0], [0.5, Inf]) ≈ [0.5, -0.25]
+    # with a step size as well: the bound is reached if the damped step without it goes beyond
+    @test box([3.0, 0.0], [0.5, Inf], 0.5) ≈ [0.5, -0.25] && box([3.0, 0.0], [Inf, Inf], 0.5) ≈ [1.0, -0.5]
     @test box([3.0, 2.0], [0.0, Inf]) ≈ [0.0, 1.0]
     @test box([3.0, 0.0], [0.0, Inf]) == [0.0, 0.0]
 end
