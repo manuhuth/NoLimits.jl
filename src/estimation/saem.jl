@@ -235,7 +235,7 @@ end
 # last trial points of a long backtracking: over such short steps the gradients differ by rounding
 # and ODE solver noise, which made B so large that the next M-steps hardly moved.
 function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
-    n = length(s_pc)
+    n, before = length(s_pc), c.n_updates
     longest = maximum(k -> norm(c.zs[k + 1] .- c.zs[k]), 1:(length(c.zs) - 1); init = 0.0)
     for k in 1:(length(c.zs) - 1)
         sz = c.zs[k + 1] .- c.zs[k]
@@ -256,8 +256,10 @@ function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
         c.B .+= (yθ * yθ') ./ sy .- (Bs * Bs') ./ sBs
         c.n_updates += 1
     end
-    # Without positive definiteness (rounding) no later M-step could use it: start again.
-    if c.guard && !(all(isfinite, c.B) && isposdef(Symmetric(c.B)))
+    # Without positive definiteness (rounding) no later M-step could use it: start again. A solve whose
+    # trial points give no usable pair is locked in by the approximation (up to 1e88 after a far first
+    # trial point) and could never correct it.
+    if (c.guard && !(all(isfinite, c.B) && isposdef(Symmetric(c.B)))) || (length(c.zs) > 1 && c.n_updates == before)
         c.B, c.n_updates = zeros(0, 0), 0
     end
     empty!(c.zs)

@@ -178,6 +178,10 @@ end
     @test curv.zs == [[0.0, 0.0], [0.1, 0.1]]
     curv.B = [1.0 2.0; 2.0 1.0]
     @test isempty(NoLimits._saem_mstep_curv_update!(curv, [1.0, 1.0]).B)
+    # and one so large that the optimizer could not move, also without the guard
+    lock = NoLimits._SAEMMStepCurvature([:a, :b], [1.0e80 0.0; 0.0 1.0e80], 1, [[0.0, 0.0], [1.0e-70, 0.0]], [[5.0, 1.0], [5.0, 1.0]])
+    NoLimits._saem_mstep_curv_update!(lock, [1.0, 1.0])
+    @test isempty(lock.B) && lock.n_updates == 0
     # above 12 coordinates the gradients are recorded for the optimizer, and carried from M-step 2 on
     A, c13, m13 = Diagonal(1.0:13.0) + fill(0.5, 13, 13), NoLimits._SAEMMStepCurvature(; from = 2, guard = true), NoLimits.SAEM()
     updates = map(1:3) do _

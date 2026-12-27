@@ -566,6 +566,10 @@
 
 ### Bug fixes
 
+- The numeric M-step of MCEM could stay at its first result without a message. A far trial point in the first M-step
+  spoiled the curvature that is carried to the next M-steps, so that the optimizer did not move any more. For example,
+  the residual SD stayed near its start value. The curvature is now dropped when an M-step gains nothing from it.
+
 - `fit_cv` ignored `constants_re` without a message for `HMMEM`, `Pooled` and other methods that were not
   on an internal list. Now `HMMEM` uses it, and a method that cannot use it stops with an error.
 
