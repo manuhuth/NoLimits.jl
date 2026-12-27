@@ -2363,8 +2363,8 @@ end
 """
     em_centering_pairs(dm; method=SAEM(), constants=NamedTuple(), constants_re=NamedTuple(), penalty=NamedTuple(), extra_objective=nothing) -> Vector{NamedTuple}
 
-The `(fe, re, k, mode)` pairs that `fit_model(dm, method)` centers after each M-step, detected
-with the arguments of the SAEM and MCEM fits (the two detect identically): `fe` is a free fixed
+The `(fe, re, k, mode)` pairs that `fit_model(dm, method)` centers after each M-step, except those
+with a `penalty` or finite bounds on `fe`, whose shift is not a sum over sites (SAEM and MCEM detect identically): `fe` is a free fixed
 effect, `re` the random effect it is paired with (`k = 0` for a scalar one, else the component),
 and `mode` is `:add` (`fe + η`), `:mul` (`fe * exp(η)`, log-scale `fe`) or `:lnmul` (`fe * η`
 with a log-normal `η`). Pass the fit's `constants`, `constants_re`, `penalty`, `extra_objective`

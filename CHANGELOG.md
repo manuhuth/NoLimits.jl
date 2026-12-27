@@ -81,6 +81,10 @@
 - `SAEM` and `MCEM` move the coefficient of a covariate effect in `@formulas`, as in `exp(μ + β * x.w + η)`,
   together with the draws of the random effect. Before, such a coefficient could stay near its start
   value when the data were precise, with `converged = true`. Results of such models change.
+- This step, and the one for a typical value (`μ + η`), of `SAEM` and `MCEM` now also apply when a part of the
+  sum has a name of its own (`tv = μ + β * x.w`, then `v = exp(tv + η)`, also in `let` and `begin` blocks), and
+  to parameters with a `penalty`, finite bounds or a prior (`SAEMMAP`, `MCEMMAP`). The coefficients can be on
+  the log or logit scale. Results of such models change.
 - `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
   maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
   `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and
