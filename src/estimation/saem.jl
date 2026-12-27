@@ -3477,6 +3477,274 @@ function _mcem_center_levels!(
 end
 
 # ---------------------------------------------------------------------------
+# Centering of covariate coefficients
+#
+# In `a + b * x + eta` with a covariate x that is constant on every level of eta, the draws of eta already contain
+# the present b * x, and with precise data an EM step moves b by a tiny part of the distance only.
+# a + δ0, b + δ1, eta - δ0 - δ1 * x leaves the likelihood unchanged. The best (δ0, δ1) for the prior of eta is the
+# generalized least squares fit of eta - E[eta] on (1, x), over levels and draws. It is zero at the EM fixed points.
+# If a is the mean in the distribution of eta, a + δ0 alone takes the place of the shift of eta by δ0.
+# ---------------------------------------------------------------------------
+const _CS_COVARIATE_FUNS = (:+, :-, :*, :/, :^, :log, :log2, :log10, :log1p, :exp, :sqrt, :abs, :min, :max, :(==), :(!=), :<, :>, :<=, :>=)
+
+# Value of an expression of constant covariates and numbers for one individual, NaN for every other expression.
+function _cs_covariate_value(ex, cov::NamedTuple)
+    v = if ex isa Symbol
+        get(cov, ex, NaN)
+    elseif Meta.isexpr(ex, :., 2) && ex.args[1] isa Symbol && ex.args[2] isa QuoteNode && haskey(cov, ex.args[1])
+        x = cov[ex.args[1]]
+        hasproperty(x, ex.args[2].value) ? getproperty(x, ex.args[2].value) : NaN
+    elseif Meta.isexpr(ex, :call) && ex.args[1] in _CS_COVARIATE_FUNS
+        as = [_cs_covariate_value(a, cov) for a in ex.args[2:end]]
+        any(isnan, as) && return NaN     # NaN != 1 would be true
+        try
+            getfield(Base, ex.args[1])(as...)
+        catch err
+            err isa DomainError || rethrow()
+            NaN
+        end
+    else
+        ex
+    end
+    return v isa Real ? Float64(v) : NaN
+end
+
+# Differences as sums, `g^b` as `exp(b * log(g))` and a log-normal effect as `exp` of its log, before `_cs_normal_form`.
+function _cs_slope_form(ex, coefs, lognormals)
+    ex isa Symbol && ex in lognormals && return Expr(:call, :exp, ex)
+    ex isa Expr || return ex
+    ex.head === :call || return Expr(ex.head, [_cs_slope_form(a, coefs, lognormals) for a in ex.args]...)
+    f, as = ex.args[1], [_cs_slope_form(a, coefs, lognormals) for a in ex.args[2:end]]
+    f === :- && length(as) == 1 && return Expr(:call, :*, -1, as[1])
+    f === :- && length(as) == 2 && return Expr(:call, :+, as[1], Expr(:call, :*, -1, as[2]))
+    f === :^ && length(as) == 2 && as[2] in coefs && return Expr(:call, :exp, Expr(:call, :*, as[2], Expr(:call, :log, as[1])))
+    return Expr(:call, f, as...)
+end
+
+# The factors g of all products `b * g` that stand in one sum with the random effect.
+function _cs_slope_factors!(out, ex, b::Symbol, re::Symbol, k::Int)
+    # a local name can hide a covariate; the coefficient is then counted without a factor and left out
+    (ex isa Expr && !(ex.head in (:let, :block, :->, :function, :generator))) || return out
+    args = ex.head === :call ? ex.args[2:end] : ex.args
+    if Meta.isexpr(ex, :call) && ex.args[1] === :+ && count(a -> _cs_is_term(a, re, k), args) == 1
+        hits = filter(a -> Meta.isexpr(a, :call) && a.args[1] === :* && count(==(b), a.args) == 1, args)
+        length(hits) == 1 && push!(out, Expr(:call, :*, filter(!=(b), only(hits).args[2:end])...))
+    end
+    foreach(a -> _cs_slope_factors!(out, a, b, re, k), args)
+    return out
+end
+
+# Per random effect the columns of the regression: coefficients (`:slope`), centered fixed effects (modes of
+# `center_pairs`) and means in its distribution (`:mean`, entry `i` of a vector). `x`: the values per individual.
+function _saem_slope_terms(
+        dm::DataModel, free_names, center_pairs; penalty = NamedTuple(), extra_objective = nothing,
+        lb = nothing, ub = nothing, constants_re = NamedTuple(), skip_res = (), on::Bool = true, label = "SAEM"
+    )
+    Col = @NamedTuple{fe::Symbol, i::Int, k::Int, mode::Symbol, x::Vector{Float64}}
+    terms = @NamedTuple{re::Symbol, lnm::Bool, cols::Vector{Col}}[]
+    rc = get_laplace_cache(get_re_group_info(dm))
+    (on && extra_objective === nothing && rc !== nothing) || return terms
+    model = get_model(dm)
+    fe = get_fixed(model)
+    lines = Any[get_formulas_ir(get_formulas(model)).lines...]
+    excluded = Set{Symbol}(skip_res)
+    de = model.de
+    if de !== nothing
+        de.prede !== nothing && append!(lines, de.prede.meta.lines)
+        de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
+        de.initial !== nothing && union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
+    end
+    θ0, (lower, upper) = get_θ0_untransformed(fe), get_bounds_untransformed(fe)
+    unscaled = Set(s.name for s in get_transform(fe).specs if s.kind === :identity && s.mask === nothing)
+    unbounded(a) = a in free_names && a in unscaled && !haskey(penalty, a) &&
+        !any(isfinite, getproperty(lower, a)) && !any(isfinite, getproperty(upper, a)) &&
+        !_em_user_bound_finite(lb, a) && !_em_user_bound_finite(ub, a)
+    in_dists = Set{Symbol}(s for (_, syms) in Base.pairs(get_re_syms(get_random(model))) for s in syms)
+    coefs = [b for b in free_names if !(b in excluded) && !(b in in_dists) && getproperty(θ0, b) isa Real && unbounded(b)]
+    isempty(coefs) && return terms
+    q2 = _partition_q1_q2_names(model, collect(Symbol, free_names)).q2
+    family, exprs = _saem_re_family_map(dm), get_re_dist_exprs(get_random(model))
+    names = collect(Symbol, get_re_names(rc))
+    fam(re) = hasproperty(family, re) ? getproperty(family, re) : :unsupported
+    lognormals = [re for (ri, re) in enumerate(names) if fam(re) === :lognormal && rc.is_scalar[ri]]
+    own = Set{Symbol}((keys(get_helper_funs(model))..., keys(get_model_funs(model))...))     # a helper can be called `max`
+    lines = [_cs_normal_form(_cs_slope_form(_rename_helper_calls(l, own), coefs, lognormals)) for l in lines]
+    count_all(f) = sum(f, lines; init = 0)
+    inds, ids = get_individuals(dm), get_ind_level_ids(rc)
+    # the mean of component k in the distribution, if it is a parameter of its own
+    function mean_column(re, k, dim)
+        args = getproperty(exprs, re).args
+        m = length(args) > 1 ? args[2] : nothing
+        i = k > 0 && m isa Symbol ? k : 0
+        Meta.isexpr(m, :vect) && k > 0 && (m = k <= length(m.args) ? m.args[k] : nothing)
+        # likelihood weights do not enter the update of a mean
+        (m isa Symbol && m in q2 && unbounded(m) && get_likelihood_weights(dm) === nothing) || return nothing
+        p = getproperty(θ0, m)
+        (i > 0 ? length(p) == dim && p isa AbstractVector : p isa Real) || return nothing
+        sum(r -> _cs_count_sym(getproperty(exprs, r), m), names) == 1 || return nothing
+        return (; fe = m, i, k, mode = :mean, x = ones(length(inds)))
+    end
+    for (ri, re) in enumerate(names)
+        (fam(re) in (:normal, :mvnormal) || re in lognormals) && !(re in excluded) || continue
+        haskey(constants_re, re) && !isempty(getfield(constants_re, re)) && continue
+        ks = rc.is_scalar[ri] ? (0:0) : (1:rc.dims[ri])
+        uses = [count_all(l -> _cs_count_term(l, re, k)) for k in ks]
+        # a vector effect only if every use names a component
+        first(ks) == 0 || count_all(l -> _cs_count_sym(l, re)) == sum(uses) || continue
+        cols = Col[]
+        for (n, k) in zip(uses, ks), b in coefs
+            any(c -> c.fe === b, cols) && continue
+            gs = foldl((o, l) -> _cs_slope_factors!(o, l, b, re, k), lines; init = Any[])
+            (n >= 1 && n == length(gs) == count_all(l -> _cs_count_sym(l, b))) || continue
+            xs = [[_cs_covariate_value(g, get_const_cov(ind)) for ind in inds] for g in gs]
+            all(isfinite, first(xs)) && allequal(xs) || continue
+            x, level = first(xs), Dict{Int, Float64}()
+            all(get!(level, id, x[i]) == x[i] for i in eachindex(inds) for id in ids[i][ri]) || continue
+            push!(cols, (; fe = b, i = 0, k, mode = :slope, x))
+        end
+        isempty(cols) && continue
+        @info "$label: centering covariate coefficients on the random effect $re: $(join([c.fe for c in cols], ", "))"
+        for k in ks
+            j = findfirst(p -> p.re === re && p.k == k, center_pairs)
+            c = j === nothing ? mean_column(re, k, length(ks)) :
+                (; center_pairs[j].fe, i = 0, k, center_pairs[j].mode, x = ones(length(inds)))
+            c === nothing || push!(cols, c)
+        end
+        push!(terms, (; re, lnm = re in lognormals, cols))
+    end
+    return terms
+end
+
+# The generalized least squares fit δ, one value per column (see the section comment).
+function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, draws::F, ws::G) where {F, G}
+    ri, q = findfirst(==(t.re), re_names), length(t.cols)
+    dists = _re_dists_by_batch(dm, θu, cache, t.re)
+    A, v = zeros(q, q), zeros(q)
+    for (bi, info) in enumerate(batch_infos)
+        (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        w = ws(bi)
+        w === nothing && continue
+        meta, ds, c = get_re_info(info)[ri], dists(info), _cs_level_weights(dm, info, re_names, t.re)
+        for (li, r) in enumerate(get_ranges(meta))
+            μ, Σ = _saem_re_moments(ds[li])
+            X = zeros(length(μ), q)
+            for (j, col) in enumerate(t.cols)
+                X[max(col.k, 1), j] = col.x[get_reps(meta)[li]]
+            end
+            C = cholesky(Symmetric(Σ); check = false)
+            issuccess(C) || continue
+            PX = C \ X
+            A .+= (sum(w) * c[li]) .* (X' * PX)
+            for (wm, b) in zip(w, draws(bi))
+                e = view(b, r)
+                v .+= (wm * c[li]) .* (PX' * ((t.lnm ? log.(e) : e) .- μ))
+            end
+        end
+    end
+    (all(isfinite, A) && all(isfinite, v)) || return zeros(q)
+    s = [a > 0 ? sqrt(a) : 1.0 for a in diag(A)]
+    # collinear covariates: no step along directions that change nothing
+    return (pinv(A ./ s ./ s'; rtol = 1.0e-10) * (v ./ s)) ./ s
+end
+
+function _cs_slope_step!(θn, t, δ)
+    for (c, d) in zip(t.cols, δ)
+        p = getproperty(θn, c.fe)
+        if c.i > 0
+            p[c.i] += d
+        else
+            setproperty!(θn, c.fe, c.mode in (:mul, :lnmul) ? p * exp(d) : p + d)
+        end
+    end
+    return θn
+end
+
+# What component k of the effect (its log for a log-normal) loses on each level of a batch.
+function _cs_slope_loss(t, δ, meta, k::Int)
+    return [sum(d * c.x[i] for (c, d) in zip(t.cols, δ) if c.k == k && c.mode !== :mean; init = 0.0) for i in get_reps(meta)]
+end
+
+function _saem_center_slopes!(
+        terms, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
+        sample_store, cache, re_names, n_chains::Int, γ::Real, stats
+    )
+    θn = copy(θu)
+    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])), n_chains)
+    draws(bi) = view(b_chains[bi], 1:n_chains)
+    for t in terms
+        δ = γ .* _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        all(iszero, δ) && continue
+        _cs_slope_step!(θn, t, δ)
+        ri, ks = findfirst(==(t.re), re_names), unique(c.k for c in t.cols)
+        loss, n = zeros(max(1, maximum(ks))), 0.0
+        for (bi, info) in enumerate(batch_infos)
+            get_n_b(info) == 0 && continue
+            wb, meta = _batch_weight(dm, get_inds(info)), get_re_info(info)[ri]
+            n += wb * length(get_reps(meta))
+            for k in ks
+                s = _cs_slope_loss(t, δ, meta, k)
+                loss[max(k, 1)] += wb * sum(s; init = 0.0)
+                _saem_map_b!(
+                    (x, j) -> t.lnm ? x * exp(-s[j]) : x - s[j], _cs_batch_indices(info, re_names, t.re, k), bi, info,
+                    b_current, b_chains, last_chain_params, sample_store, re_names
+                )
+            end
+        end
+        (stats === nothing || !haskey(stats.re, t.re) || n == 0) && continue
+        # The averaged moments move by the mean shift; what is left is of second order in δ.
+        st = getfield(stats.re, t.re)
+        u = zeros(length(st.mean))
+        u[eachindex(loss)] .= .-loss ./ n
+        # moments about the prior mean also change with that mean
+        st.known_mean && foreach((c, d) -> c.mode === :mean && (u[max(c.k, 1)] -= d), t.cols, δ)
+        st = merge(st, (; mean = st.mean .+ u, second = st.second .+ u * st.mean' .+ st.mean * u' .+ u * u'))
+        stats = merge(stats, (; re = merge(stats.re, NamedTuple{(t.re,)}((st,)))))
+    end
+    return θn, stats
+end
+
+# MCEM counterpart.
+function _mcem_center_slopes!(
+        terms, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names
+    )
+    θn = copy(θu)
+    function ws(bi)
+        isassigned(samples_by_batch, bi) || return nothing
+        wb, nS = _batch_weight(dm, get_inds(batch_infos[bi])), size(samples_by_batch[bi], 2)
+        return weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
+            fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
+    end
+    draws(bi) = eachcol(samples_by_batch[bi])
+    for t in terms
+        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        all(iszero, δ) && continue
+        _cs_slope_step!(θn, t, δ)
+        ri = findfirst(==(t.re), re_names)
+        for (bi, info) in enumerate(batch_infos), k in unique(c.k for c in t.cols)
+            get_n_b(info) == 0 && continue
+            s = _cs_slope_loss(t, δ, get_re_info(info)[ri], k)
+            if proposal_blocks !== nothing
+                # one running mean for the levels of a batch
+                μ_run = proposal_blocks[bi][ri].μ_run
+                length(μ_run) >= max(k, 1) && (μ_run[max(k, 1)] -= mean(s))
+            end
+            for (j, i) in enumerate(_cs_batch_indices(info, re_names, t.re, k))
+                move(x) = t.lnm ? x * exp(-s[j]) : x - s[j]
+                isassigned(samples_by_batch, bi) && (samples_by_batch[bi][i, :] .= move.(samples_by_batch[bi][i, :]))
+                st = last_params[bi]     # the start of the next chain
+                x = st isa _SaemixMHState ? st.b : st isa _AdaptiveMHState ? st.b_current : st
+                x isa AbstractVector{<:Real} && (x[i] = move(x[i]))
+            end
+        end
+        for (bi, info) in enumerate(batch_infos)
+            last_params[bi] isa NamedTuple && isassigned(samples_by_batch, bi) &&
+                (last_params[bi] = _b_to_last_params(samples_by_batch[bi][:, end], info, re_names))
+        end
+    end
+    return θn
+end
+
+# ---------------------------------------------------------------------------
 # Scale step of the random effects (#613)
 #
 # EM moves a small ω only slowly: its step in log ω is (E[δ²] / ω² - 1) / 2 for δ = η - E[η],
@@ -7500,6 +7768,11 @@ end
         lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
         map_fit = _is_em_map(method), on = _level_shift(method.saem.sampler)
     )
+    slope_terms = _saem_slope_terms(
+        dm, base_free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
+        lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
+        on = method.saem.suffstats === nothing && !_is_em_map(method) && isempty(method.saem.anneal_to_fixed)
+    )
     cf_targets = _em_closed_form_targets(_cf_cfg)
     _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
     fit_bounds = _em_fit_bounds(fe, base_free_names, cf_targets, user_lb, user_ub, "SAEM")
@@ -8442,7 +8715,7 @@ end
         end
 
         # Centering step (post M-step): jump to the best point of the a + η ridge.
-        if !(isempty(center_pairs) && isempty(level_pairs)) && γ > 0 && !mstep_skipped && !do_anneal
+        if !(isempty(center_pairs) && isempty(level_pairs) && isempty(slope_terms)) && γ > 0 && !mstep_skipped && !do_anneal
             θu_new, builtin_stats_state = _saem_center!(
                 center_pairs, θu_new, dm, batch_infos, b_current, b_chains,
                 last_chain_params, sample_store, const_cache,
@@ -8453,6 +8726,10 @@ end
                 level_pairs, θu_new, dm, batch_infos, b_current, b_chains, last_chain_params, sample_store,
                 ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state
             )
+            θu_new, builtin_stats_state = _saem_center_slopes!(
+                slope_terms, θu_new, dm, batch_infos, b_current, b_chains, last_chain_params, sample_store,
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state
+            )
             θt_full = transform(θu_new)
             for name in base_free_names
                 setproperty!(θt_free, name, getproperty(θt_full, name))
@@ -8461,7 +8738,7 @@ end
         end
 
         # closed-form targets are carried to the next iteration in θ_const_t
-        (scale_now || !isempty(level_pairs)) && (θ_const_t = copy(θt_full))
+        (scale_now || !isempty(level_pairs) || !isempty(slope_terms)) && (θ_const_t = copy(θt_full))
 
         θ_full_vec = θt_full
         dθ_abs = _maxabsdiff(θ_full_vec, θ_prev_full)

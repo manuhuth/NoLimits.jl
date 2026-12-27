@@ -296,7 +296,16 @@ A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, 
 
 If the sum also contains a normal random effect of another grouping column, as in `a + η_id + η_site` or `a * exp(η_id + η_occasion)`, SAEM and MCEM center this second effect in the same way. This includes a mean that stands in the distribution of the first effect, `η_id = RandomEffect(Normal(a, ω); column = :ID)`.
 
-Covariate effects in the formulas, as in `exp(μ + β * x.w + η)`, are not centered, and SAEM can need far more iterations for them. If the covariate is constant within the individual, write its effect into the distribution of the random effect instead, `η = RandomEffect(Normal(μ + β * x.w, ω); column = :ID)` with `exp(η)` in the formulas. The model is the same. The effect of a covariate that changes within the individual has to stay in the formulas.
+Covariate effects in the formulas, as in `exp(μ + β * x.w + η)`, are centered as well (SAEM and MCEM). Without this step the draws of `η` already contain the present effect, so with precise data `β` stays near its start value and `ω` absorbs the effect. After the M-step `β → β + γ·δ` and `η → η - γ·δ * x.w`, together with the typical value (`μ` in the sum, or the mean in the distribution of `η`). `δ` is the generalized least squares fit of `η` minus its prior mean on the covariates over levels and chains. The likelihood of the outcomes does not change, and the expected step is zero at a stationary point of the usual updates. An `@info` message names the coefficients.
+
+This applies to a free, unbounded scalar coefficient on the identity scale that occurs only in products with constant covariates, each in one sum with the same `Normal` or `MvNormal` effect. A number counts as a constant covariate, as in `2β + η`. The covariate can be part of an expression, as in `β * log(x.WT / 70)` or `β * (x.SEX == 1)`. `(x.WT / 70)^β * exp(η)`, `- β * x.w` and a scalar `LogNormal` effect as in `η * (x.WT / 70)^β` are recognized too. Its value must be the same for all individuals on a level of `η`. Not covered are
+
+- covariates that change within the individual,
+- a coefficient that is used in several places, inside `let` or `begin ... end`, or in a sum that is first assigned to a name and added to `η` in another line,
+- coefficients with a `penalty`, finite bounds or a log scale, and random effects with levels pinned by `constants_re`,
+- fits with an `extra_objective`, custom `suffstats` or `anneal_to_fixed`, `SAEMMAP` and `MCEMMAP`.
+
+In these cases SAEM can need far more iterations. If the covariate is constant within the individual, write its effect into the distribution of the random effect instead, `η = RandomEffect(Normal(μ + β * x.w, ω); column = :ID)` with `exp(η)` in the formulas. The model is the same.
 
 ### Scale Step of the Random Effects
 

@@ -216,20 +216,6 @@ function _cv_has_re_support(res::FitResult)
         r isa MCEMResult || r isa SAEMResult
 end
 
-# Only RE-aware fitting methods accept the constants_re kwarg.
-_cv_method_accepts_constants_re(::FittingMethod) = false
-_cv_method_accepts_constants_re(::Laplace) = true
-_cv_method_accepts_constants_re(::FOCEI) = true
-_cv_method_accepts_constants_re(::GHQuadrature) = true
-_cv_method_accepts_constants_re(::_MCEMLike) = true
-_cv_method_accepts_constants_re(::_SAEMLike) = true
-_cv_method_accepts_constants_re(::VEM) = true
-_cv_method_accepts_constants_re(::BayesVEM) = true
-_cv_method_accepts_constants_re(::MCMC) = true
-_cv_method_accepts_constants_re(::VI) = true
-_cv_method_accepts_constants_re(m::MiniBatch) = _cv_method_accepts_constants_re(m.method)
-_cv_method_accepts_constants_re(chain::Tuple) = all(_cv_method_accepts_constants_re, chain)
-
 # ── cross_validate ────────────────────────────────────────────────────────────
 
 """
@@ -1058,9 +1044,8 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::Union{FittingMethod, Tupl
         store_data_model = false, ode_args = opts.ode_args, ode_kwargs = opts.ode_kwargs,
         rng = opts.train_rngs[f],
     )
-    # a chain with a stage that cannot pin levels stops in `fit_model` instead of ignoring them
-    fit_kw = _cv_method_accepts_constants_re(method) || (method isa Tuple && !isempty(constants_re_f)) ?
-        merge(base_kw, (constants_re = constants_re_f,)) : base_kw
+    # `fit_model` stops with an error for a method that cannot pin levels
+    fit_kw = isempty(constants_re_f) ? base_kw : merge(base_kw, (constants_re = constants_re_f,))
     res_train = Base.invokelatest(fit_model, dm_train, method, args...; fit_kw..., kwargs...)
     obs_df = Base.invokelatest(
         _cv_score_fold, dm_train, dm_test, res_train, f, score_rows, held, constants_re_f, opts

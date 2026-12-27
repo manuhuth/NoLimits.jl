@@ -76,6 +76,9 @@
   - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
     prevents convergence, unless the likelihood rises away from the limit;
     `get_notes(res).at_limit` names it.
+- `SAEM` and `MCEM` move the coefficient of a covariate effect in `@formulas`, as in `exp(μ + β * x.w + η)`,
+  together with the draws of the random effect. Before, such a coefficient could stay near its start
+  value when the data were precise, with `converged = true`. Results of such models change.
 - `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
   maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
   `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and
@@ -562,6 +565,9 @@
   a fit with bounds; and the Monte Carlo score of `fit_cv`, which is too low with few draws.
 
 ### Bug fixes
+
+- `fit_cv` ignored `constants_re` without a message for `HMMEM`, `Pooled` and other methods that were not
+  on an internal list. Now `HMMEM` uses it, and a method that cannot use it stops with an error.
 
 - `adtype = AutoEnzyme()` gave wrong gradients without a message, so fits with it stopped at worse
   parameters. Earlier results of the affected models should be recomputed; ForwardDiff (the default)

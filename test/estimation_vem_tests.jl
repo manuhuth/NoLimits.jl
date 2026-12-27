@@ -1165,7 +1165,6 @@ end
     s0 = sample_random_effects(rv; constants_re = (; η = Dict(1 => [0.0, 0.0])), n_samples = 2).η
     @test all(iszero, s0.η_1[s0.ID .== 1]) && !any(iszero, s0.η_1[s0.ID .!= 1])
 
-    @test NoLimits._cv_method_accepts_constants_re(NoLimits.VEM())
     cv = cross_validate(dm, 2; kind = :observation, rng = Xoshiro(4))
     cres = fit_cv(
         cv, NoLimits.VEM(; n_is = 0, refine = false, optim_kwargs = (; maxiters = 20));

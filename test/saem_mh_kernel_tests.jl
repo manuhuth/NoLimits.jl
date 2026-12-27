@@ -676,6 +676,138 @@ end
     @test NoLimits._saem_auto_sweeps(crossed, ci, names, false) == 5
 end
 
+@testset "SAEM/MCEM centering of covariate coefficients" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            m = RealNumber(0.1)
+            c = RealNumber(0.2)
+            b = RealNumber(0.0)
+            p = RealNumber(0.0)
+            d = RealNumber(0.0)
+            f = RealNumber(0.0)
+            twice = RealNumber(0.1)
+            vary = RealNumber(0.1)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            w = ConstantCovariate(constant_on = :ID)
+            x = ConstantCovariateVector([:u, :v]; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, 0.5); column = :ID)
+            l = RandomEffect(LogNormal(m, 0.4); column = :ID)
+            e = RandomEffect(MvNormal(zeros(2), [1.0 0.3; 0.3 1.0]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η + b * log(w / 70)) + l * (w / 70)^p + (c - d * x.u + vary * z + twice * x.u + e[1]) + twice * t + (f * x.v + e[2]) * t, σ)
+        end
+    end
+    n = 8
+    w, u = 70 .+ 10 .* randn(Xoshiro(1), n), randn(Xoshiro(2), n) .+ 3
+    id = repeat(1:n; inner = 3)
+    df = DataFrame(ID = id, t = repeat([0.0, 1.0, 2.0], n), z = randn(Xoshiro(3), 3n), w = w[id], u = u[id], v = u[id] .^ 2, y = randn(Xoshiro(4), 3n))
+    free = [:a, :m, :c, :b, :p, :d, :f, :twice, :vary, :σ]
+    terms(dm; kw...) = NoLimits._saem_slope_terms(dm, free, NoLimits._saem_detect_centering_pairs(dm, free; lognormal = true); kw...)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    ts = @test_logs (:info, r"covariate coefficients") match_mode = :any terms(dm)
+    # coefficients used twice or with a covariate that changes over time are left out
+    @test [(t.re, [(q.fe, q.k, q.mode) for q in t.cols]) for t in ts] == [
+        (:η, [(:b, 0, :slope), (:a, 0, :mean)]), (:l, [(:p, 0, :slope), (:m, 0, :mean)]), (:e, [(:d, 1, :slope), (:f, 2, :slope)]),
+    ]
+    @test ts[1].cols[1].x ≈ log.(w ./ 70) && ts[3].cols[1].x ≈ -u
+    @test [t.re for t in terms(dm; penalty = (; b = 1.0), constants_re = (; e = Dict(1 => zeros(2))))] == [:l]
+    @test isempty(terms(dm; extra_objective = θ -> 0.0))
+
+    factors(ex, b = :b) = NoLimits._cs_slope_factors!(Any[], NoLimits._cs_normal_form(NoLimits._cs_slope_form(ex, [b], Symbol[])), b, :η, 0)
+    @test factors(:(exp(η - b * w))) == [:(*(-1, w))]
+    @test isempty(factors(:(exp(η + b * w + b * w)))) && isempty(
+        factors(
+            :(
+                let w = log(w)
+                    η + b * w
+                end
+            )
+        )
+    )
+    @test isnan(NoLimits._cs_covariate_value(:(z != 1), (; w = 1.0))) && NoLimits._cs_covariate_value(:(w == 1), (; w = 1.0)) == 1
+
+    # The outcome likelihood stays, and a second step from the new point is zero.
+    θ, cache = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model)), NoLimits.build_ll_cache(dm)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    names = collect(Symbol, NoLimits.get_re_names(NoLimits.get_random(model)))
+    draws() = [exp.(randn(Xoshiro(bi), NoLimits.get_n_b(info), 5) ./ 3) for (bi, info) in enumerate(infos)]
+    ll(θ, b) = [
+        NoLimits._loglikelihood_individual(dm, i, θ, NoLimits._build_eta_ind(dm, i, info, x, cc, θ), cache)
+            for (bi, info) in enumerate(infos) for i in NoLimits.get_inds(info) for x in eachcol(b[bi])
+    ]
+    none = Any[nothing for _ in infos]
+    b = draws()
+    before = ll(θ, b)
+    θn = NoLimits._mcem_center_slopes!(ts, θ, dm, infos, b, nothing, nothing, none, cache, names)
+    @test ll(θn, b) ≈ before
+    @test all(k -> getproperty(θn, k) != getproperty(θ, k), (:a, :m, :b, :p, :d, :f)) && θn.twice == θ.twice && θn.vary == θ.vary
+    @test NoLimits._mcem_center_slopes!(ts, θn, dm, infos, b, nothing, nothing, none, cache, names) ≈ θn
+    # SAEM takes the same step from the same draws, and the averaged moments move by the mean shift.
+    ch = [[collect(x) for x in eachcol(b0)] for b0 in draws()]
+    lm = [[log(x[2]) for x in c] for c in ch]
+    st = (; re = (; l = (; mean = [mean(reduce(vcat, lm))], second = [mean(abs2, reduce(vcat, lm));;], known_mean = false)))
+    θs, st2 = NoLimits._saem_center_slopes!(
+        ts, θ, dm, infos, first.(ch), ch, [Any[nothing for _ in 1:5] for _ in infos],
+        NoLimits._init_saem_sample_store(1, 0.0, length(infos), infos), cache, names, 5, 1.0, st
+    )
+    @test θs ≈ θn && ch[2][3] ≈ b[2][:, 3]
+    @test only(st2.re.l.mean) ≈ mean(log.(x[2]) for c in ch for x in c)
+    # Moments about the prior mean also follow that mean.
+    ch = [[collect(x) for x in eachcol(b0)] for b0 in draws()]
+    st = (; re = (; l = (; mean = [mean(x -> log(x[2]) - θ.m, reduce(vcat, ch))], second = [1.0;;], known_mean = true)))
+    θs, st2 = NoLimits._saem_center_slopes!(
+        ts, θ, dm, infos, first.(ch), ch, [Any[nothing for _ in 1:5] for _ in infos],
+        NoLimits._init_saem_sample_store(1, 0.0, length(infos), infos), cache, names, 5, 1.0, st
+    )
+    @test only(st2.re.l.mean) ≈ mean(x -> log(x[2]) - θs.m, reduce(vcat, ch)) atol = 1.0e-10
+
+    # Two covariates that are equal up to rounding: no huge coefficients.
+    dfe = copy(df)
+    dfe.v .= dfe.u .* (1 .+ 1.0e-9 .* randn(Xoshiro(5), n)[id])
+    dme = DataModel(model, dfe; primary_id = :ID, time_col = :t)
+    te = map(t -> merge(t, (; cols = [merge(q, (; k = max(q.k, 1) == 2 ? 1 : q.k)) for q in t.cols])), filter(t -> t.re === :e, terms(dme)))
+    δ = NoLimits._cs_slope_shift(only(te), dme, infos, θ, cache, names, bi -> eachcol(b[bi]), bi -> ones(5))
+    @test all(isfinite, δ) && maximum(abs, δ) < 10
+
+    # Precise data: a plain EM step hardly moves the coefficient, and the SD of the effect absorbs it.
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.0)
+            ω = RealNumber(1.0, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariate(constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + b * x, σ)
+        end
+    end
+    r = Xoshiro(1)
+    x, η = 5 .+ randn(r, 12), 2 .+ 0.5 .* randn(r, 12)
+    id = repeat(1:12; inner = 5)
+    df = DataFrame(ID = id, t = repeat(1.0:5.0, 12), x = x[id], y = η[id] .+ 0.8 .* x[id] .+ 0.02 .* randn(r, 60))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    b_ls = ([ones(12) x] \ [mean(df.y[id .== i]) for i in 1:12])[2]     # the estimate for balanced data
+    for method in (NoLimits.SAEM(; progress = false), NoLimits.MCEM(; maxiters = 30, progress = false))
+        θ = NoLimits.get_params(fit_model(dm, method; rng = Xoshiro(2)); scale = :untransformed)
+        @test abs(θ.b - b_ls) < 0.02
+    end
+end
+
 @testset "SAEM/MCEM Laplace finish" begin
     # A linear normal model: Laplace is exact, so every fit ends at the maximum.
     dm = _mh_scalar_dm(MersenneTwister(5); n_id = 30)

@@ -1937,6 +1937,11 @@ function _fit_model(
         lb = user_lb, ub = user_ub, constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm),
         map_fit = _is_em_map(method), on = _level_shift(_mcem_sampler(method.e_step))
     )
+    slope_terms = _saem_slope_terms(
+        dm, free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
+        lb = user_lb, ub = user_ub, constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm),
+        on = !_is_em_map(method), label = "MCEM"
+    )
     # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
     cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]
     _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "MCEM")
@@ -2382,7 +2387,7 @@ function _fit_model(
         end
 
         # Centering step (post M-step): jump to the best point of the a + η ridge.
-        if !(isempty(center_pairs) && isempty(level_pairs)) && !mstep_skipped
+        if !(isempty(center_pairs) && isempty(level_pairs) && isempty(slope_terms)) && !mstep_skipped
             θu_new = _mcem_center!(
                 center_pairs, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params,
@@ -2390,6 +2395,10 @@ function _fit_model(
             )
             θu_new = _mcem_center_levels!(
                 level_pairs, θu_new, dm, batch_infos, samples_by_batch,
+                use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names
+            )
+            θu_new = _mcem_center_slopes!(
+                slope_terms, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names
             )
         end
