@@ -494,12 +494,41 @@ end
     @test res.obs_scores.loglikelihood ≈ [logpdf(Normal(3.0, 1.0), 3.0)] atol = 1.0e-6
 end
 
-@testset "constants_re method gate covers all RE-aware optimizers" begin
-    @test NoLimits._cv_method_accepts_constants_re(NoLimits.Laplace())
-    @test NoLimits._cv_method_accepts_constants_re(NoLimits.FOCEI())
-    @test NoLimits._cv_method_accepts_constants_re(NoLimits.GHQuadrature())
-    @test NoLimits._cv_method_accepts_constants_re(NoLimits.SAEM(; louis_draws = 50))
-    @test !NoLimits._cv_method_accepts_constants_re(NoLimits.MLE())
+@testset "fit_cv constants_re: every method uses it or stops with an error" begin
+    dm = DataModel(_make_re_model(), _make_df(); primary_id = :ID, time_col = :t)
+    kw = (; constants_re = (; η = Dict(1 => 0.5)))
+    check(m) = NoLimits._check_fit_kwargs(dm, m, (), kw)
+    for m in (
+            NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(), NoLimits.SAEM(), NoLimits.SAEMMAP(), NoLimits.MCEM(),
+            NoLimits.MCEMMAP(), NoLimits.VEM(), NoLimits.BayesVEM(), NoLimits.MCMC(), NoLimits.HMMEM(), NoLimits.MiniBatch(NoLimits.SAEM(); schedule = 2),
+        )
+        @test check(m) === nothing
+    end
+    cv = cross_validate(dm, 2; rng = MersenneTwister(3))
+    for m in (NoLimits.Pooled(), NoLimits.PooledMap(), NoLimits.MLE(), NoLimits.MAP(), NoLimits.VI(), (NoLimits.Pooled(), NoLimits.Laplace()))
+        @test_throws r"does not support `constants_re`" fit_cv(cv, m; kw...)
+    end
+
+    hmm = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ DiscreteTimeDiscreteStatesHMM([0.9 0.1; 0.1 0.9], (Normal(μ + η, σ), Normal(3.0 + η, σ)), Categorical([0.5, 0.5]))
+        end
+    end
+    dmh = DataModel(hmm, _make_df(); primary_id = :ID, time_col = :t)
+    m = NoLimits.HMMEM(; saem = NoLimits.SAEM(; maxiters = 3, progress = false), mcem = NoLimits.MCEM(; maxiters = 2, progress = false))
+    res = fit_cv(cross_validate(dmh, 2; rng = MersenneTwister(3)), m; store_results = true, kw...)
+    trained = [fr.fit_result for fr in res.fold_results if haskey(NoLimits.get_fit_kwargs(fr.fit_result).constants_re.η, 1)]
+    @test length(trained) == 1 && only(trained) |> NoLimits.get_fit_kwargs |> k -> k.constants_re.η[1] == 0.5
 end
 
 @testset "constants_re validation: unknown RE names and non-finite values" begin
