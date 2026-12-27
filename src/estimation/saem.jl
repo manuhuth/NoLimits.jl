@@ -2922,6 +2922,8 @@ function _cs_unfold(model, lines, excluded)
             add(ex.args[1], 2)
         elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :~
             add(ex.args[2], 2)
+        elseif ex.head === :call && ex.args[1] isa Symbol
+            add(ex.args[1], 2)      # the counts do not look at the name of a called function
         end
         return foreach(scan, ex.args)
     end
@@ -3071,7 +3073,7 @@ end
     fe = get_fixed(model)
     lines = Any[]
     append!(lines, get_formulas_ir(get_formulas(model)).lines)
-    excluded = Set{Symbol}(skip_res)
+    excluded = union!(Set{Symbol}(skip_res), _cs_read_elsewhere(model))
     # random effects in `last_res` are paired only with what the others leave
     re_order = let n = get_re_names(get_random(model))
         vcat(filter(!in(last_res), n), filter(in(last_res), n))
@@ -3362,6 +3364,14 @@ function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, dra
     return all(iszero, D) ? Float64[] : D \ (γ .* N)
 end
 
+# Names that something outside the lines of the formulas reads: a crossing, or the helpers of a recursion.
+function _cs_read_elsewhere(model)
+    out = Set{Symbol}(c.threshold for c in get_formulas_crossings(get_formulas(model)))
+    prede = model.de === nothing ? nothing : model.de.prede
+    prede !== nothing && _has_recursion(get_helper_funs(model)) && union!(out, get_prede_names(prede))
+    return out
+end
+
 # What a shift of the fixed effects in `ps` has to respect: `prior`, -log prior (SAEMMAP, MCEMMAP) plus penalty, which
 # changes along the ridge, and the range lo <= δ <= hi in which the fixed effects stay inside `bounds`
 # (lb and ub on the transformed scale). `nothing` if there is nothing to respect.
@@ -3386,6 +3396,8 @@ function _cs_range(p, fe, θu, bounds)
         # at most 90 % of the way to the end of a log or logit scale, which is at infinity there
         a, b = _scale_domain(fe, p.fe, j)
         lo = isfinite(l) ? _scalar_inverse(scale, l) - x : 0.9 * (a - x)
+        # not on to 0, where the fit has no end if the best value is 0
+        scale === :log && !isfinite(l) && (lo = max(lo, 1.0e-8 - x))
         hi = isfinite(h) ? _scalar_inverse(scale, h) - x : 0.9 * (b - x)
     end
     return (min(lo, 0.0), max(hi, 0.0))
@@ -3696,7 +3708,7 @@ function _saem_slope_terms(
     model = get_model(dm)
     fe = get_fixed(model)
     lines = Any[get_formulas_ir(get_formulas(model)).lines...]
-    excluded = Set{Symbol}(skip_res)
+    excluded = union!(Set{Symbol}(skip_res), _cs_read_elsewhere(model))
     de = model.de
     if de !== nothing
         de.prede !== nothing && prepend!(lines, de.prede.meta.lines)
@@ -3729,7 +3741,9 @@ function _saem_slope_terms(
     covs = [with_names(get_const_cov(ind)) for ind in get_individuals(dm)]
     function vary_rows()
         rows === nothing || return rows
-        raw = [[merge(get_const_cov(ind), r) for r in rs] for (ind, rs) in zip(get_individuals(dm), _build_vary_cache(dm))]
+        # the states of a recursion take the place of the covariates of the same names
+        rec = _has_recursion(get_helper_funs(model))
+        raw = [[rec ? get_const_cov(ind) : merge(get_const_cov(ind), r) for r in rs] for (ind, rs) in zip(get_individuals(dm), _build_vary_cache(dm))]
         one = with_names(first(Iterators.flatten(raw)))
         ls = filter(l -> !(one[l.args[1]] isa Real && isnan(one[l.args[1]])), named)
         return rows = isempty(ls) ? raw : [with_names.(rs, Ref(ls)) for rs in raw]

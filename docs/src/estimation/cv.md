@@ -260,7 +260,7 @@ res_cv = fit_cv(ms, cv, NoLimits.Laplace(); store_results = true)
 get_multistart_results(get_fold_results(res_cv)[1].fit_result)  # all runs of fold 1
 ```
 
-The starts come from the `rng` of the `Multistart` and are the same in every fold and call. `MCMC` and `penalty = :cv` are not available with a `Multistart`.
+The starts are sampled with the `rng` of the `Multistart` and are the same in every fold and call. With `n_draws_requested > n_draws_used` every fold ranks them on its own training data, so the ones that are fitted can differ. `MCMC` and `penalty = :cv` are not available with a `Multistart`.
 
 ## Batch and Likelihood Weights
 

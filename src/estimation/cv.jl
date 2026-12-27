@@ -1142,8 +1142,9 @@ performance on the held-out test set. All `kwargs` are forwarded to
 
 With a [`Multistart`](@ref), in the argument order of [`fit_model`](@ref), every fold runs its own multistart on
 its training data and is scored with the best run, so the cost is folds times starts; with `store_results = true`
-the fold holds the [`MultistartFitResult`](@ref). The starts come from the `rng` of the `Multistart`, the same
-in every fold and call; `rng` of `fit_cv` seeds the fits. Folds and starts both run threaded if
+the fold holds the [`MultistartFitResult`](@ref). The starts are sampled with the `rng` of the `Multistart`,
+the same in every fold and call (each fold ranks them on its own training data if `n_draws_requested > n_draws_used`);
+`rng` of `fit_cv` seeds the fits. Folds and starts both run threaded if
 `fold_serialization` and the `serialization` of the `Multistart` say so. `MCMC` and `penalty = :cv` throw an
 `ArgumentError`.
 

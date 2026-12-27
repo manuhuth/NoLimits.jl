@@ -718,7 +718,7 @@ end
         (:η, [(:b, 0, :slope), (:a, 0, :mean)]), (:l, [(:p, 0, :slope), (:m, 0, :mean)]), (:e, [(:d, 1, :slope), (:f, 2, :slope)]),
     ]
     @test ts[1].cols[1].x ≈ log.(w ./ 70) && ts[3].cols[1].x ≈ -u
-    @test [t.re for t in terms(dm; penalty = (; b = 1.0), constants_re = (; e = Dict(1 => zeros(2))))] == [:l]
+    @test [t.re for t in terms(dm; constants_re = (; e = Dict(1 => zeros(2))))] == [:η, :l]
     @test isempty(terms(dm; extra_objective = θ -> 0.0))
 
     factors(ex, b = :b) = NoLimits._cs_slope_factors!(Any[], NoLimits._cs_normal_form(NoLimits._cs_slope_form(ex, [b], Symbol[])), b, :η, 0)
@@ -968,6 +968,10 @@ end
         plain === nothing ? (plain = θn) : @test abs(θn.b) < abs(plain.b)
         isempty(kw) || (haskey(kw, :penalty) ? (penalized = θn) : @test penalized ≈ θn)
     end
+
+    # An effect that is best at 0 on the log scale ends at a small value and not at -Inf.
+    end_of(x) = (θp = copy(θ); θp.p = x; NoLimits._cs_range((; fe = :p, mode = :slope), fe, θp, (; lb, ub))[1])
+    @test end_of(0.2) ≈ -0.18 && end_of(5.0e-8) ≈ -4.0e-8 && end_of(1.0e-8) == end_of(1.0e-12) == 0
 
     # Maximum in a box: the first coordinate stops at its bound, the second takes the best value given that.
     box(N, hi) = NoLimits._cs_prior_shift([(; fe = :a, mode = :add), (; fe = :b, mode = :add)], ComponentArray(a = 0.0, b = 0.0), _ -> 0.0, [2.0 1.0; 1.0 2.0], N, 1; hi)
