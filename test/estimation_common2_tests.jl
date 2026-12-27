@@ -783,10 +783,11 @@ end
     model = @Model begin
         @helpers begin
             recursion_start(pre, cc) = (tol = 0.0,)
-            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tol = 0.5 * s.tol + 0.1 * y_prev.y,)
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tol = 0.5 * s.tol + 0.1 * (y_prev.y - pre.base),)
         end
         @fixedEffects begin
             a = RealNumber(3.0)
+            b = RealNumber(0.2)
             ω = RealNumber(0.3; scale = :log)
             σ = RealNumber(0.4; scale = :log)
             ζ = FFNNParameters((2, 1, 1); function_name = :NN1, seed = 1)
@@ -798,20 +799,26 @@ end
         @randomEffects begin
             η = RandomEffect(Normal(0.0, ω); column = :ID)
         end
+        @preDifferentialEquation begin
+            base = a
+        end
         @formulas begin
-            y ~ Normal(a + η + NN1([tol, t / 10], ζ)[1], σ)
+            y ~ Normal(base + η - b * tol + NN1([tol, t / 10], ζ)[1], σ)
         end
     end
     t = [0.5, 2.0, 7.0, 16.0]
     ys = [[4.1, 3.2, 4.4, 2.9], [2.7, 3.9, 3.1, 3.6], [3.3, 3.0, 4.8, 4.0]]
-    dm = DataModel(model, DataFrame(ID = repeat(1:3; inner = 4), t = repeat(t, 3), tol = 0.0, y = reduce(vcat, ys)); primary_id = :ID, time_col = :t)
+    dm = DataModel(model, DataFrame(ID = repeat(1:3; inner = 4), t = repeat(t, 3), tol = 1.0, y = reduce(vcat, ys)); primary_id = :ID, time_col = :t)
+    # SAEM and MCEM center neither `a`, which the recursion reads as well, nor `b`: the column of `tol` is not used
+    pairs = NoLimits._saem_detect_centering_pairs(dm, [:a, :b])
+    @test isempty(pairs) && isempty(NoLimits._saem_slope_terms(dm, [:a, :b], pairs))
     θ = get_params(dm; scale = :untransformed)
     θ.ζ = [2.0, -1.0, -0.5, 2.0, 0.3]
     function exact(θ)
         z = θ.ζ
         return sum(ys) do y
-            s = accumulate((s, v) -> 0.5 * s + 0.1 * v, [0.0; y[1:3]])
-            μ = θ.a .+ z[4] .* tanh.(z[1] .* s .+ z[2] .* t ./ 10 .+ z[3]) .+ z[5]
+            s = accumulate((s, v) -> 0.5 * s + 0.1 * v, [zero(θ.a); y[1:3] .- θ.a])
+            μ = θ.a .- θ.b .* s .+ z[4] .* tanh.(z[1] .* s .+ z[2] .* t ./ 10 .+ z[3]) .+ z[5]
             logpdf(MvNormal(μ, Symmetric(θ.σ^2 * I + fill(θ.ω^2, 4, 4))), y)
         end
     end

@@ -22,6 +22,8 @@
 
 ### Changes
 
+- `fit_cv` takes a `Multistart` as first argument, as `fit_model` does. Every fold runs its own multistart on
+  its training data and is scored with the best run. The cost is folds times starts.
 - `fit_model` accepts a tuple or vector of methods, e.g. `fit_model(dm, (SAEM(), Laplace()))`. Each method
   starts from the estimate of the one before, and the result is the fit of the last one, with a record
   of all of them in `get_notes(res).method_chain`. Also in `Multistart`, `fit_cv` and `store_compiled`.
@@ -79,6 +81,13 @@
 - `SAEM` and `MCEM` move the coefficient of a covariate effect in `@formulas`, as in `exp(μ + β * x.w + η)`,
   together with the draws of the random effect. Before, such a coefficient could stay near its start
   value when the data were precise, with `converged = true`. Results of such models change.
+  This includes a covariate declared as `Covariate()` that is constant or changes only a little within the
+  individuals (or the levels of the random effect), such as a body weight measured at every visit. Not used if
+  more than a fifth of its variance is within them, where the usual updates are fast enough.
+- This step, and the one for a typical value (`μ + η`), of `SAEM` and `MCEM` now also apply when a part of the
+  sum has a name of its own (`tv = μ + β * x.w`, then `v = exp(tv + η)`, also in `let` and `begin` blocks), and
+  to parameters with a `penalty`, finite bounds or a prior (`SAEMMAP`, `MCEMMAP`). The coefficients can be on
+  the log or logit scale. Results of such models change.
 - `MCEM` is marked as converged only when the score check of `SAEM` puts the estimate close to the
   maximum of the likelihood. Before, slow EM steps could end a fit far from the maximum with
   `converged = true`, for example with few individuals and very precise data. Such a fit now warns, and
@@ -566,6 +575,16 @@
 
 ### Bug fixes
 
+- The numeric M-step of MCEM could stay at its first result without a message. A far trial point in the first M-step
+  spoiled the curvature that is carried to the next M-steps, so that the optimizer did not move any more. For example,
+  the residual SD stayed near its start value. The curvature is now dropped when the optimizer hardly moves with it.
+- `SAEM` and `MCEM`: the observed information of the score check and of `compute_uq` had a large Monte Carlo
+  error for a covariate coefficient in `@formulas` when the data were precise. The coefficient is now
+  shifted into the random effect there, as the fixed effect in `a + η` was before. The `converged` flag and the
+  standard errors of such models can change. `SAEM` fits can also stop earlier, because the check can now end
+  them, so that their estimates change slightly; those of `MCEM` do not. Not with `likelihood_weights`.
+- `MCEM(louis = :online)` weighted the draws after the centering steps had moved them, which gave wrong
+  weights. It now uses the draws from before these steps.
 - `fit_cv` ignored `constants_re` without a message for `HMMEM`, `Pooled` and other methods that were not
   on an internal list. Now `HMMEM` uses it, and a method that cannot use it stops with an error.
 

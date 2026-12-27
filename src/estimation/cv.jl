@@ -1046,7 +1046,15 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::Union{FittingMethod, Tupl
     )
     # `fit_model` stops with an error for a method that cannot pin levels
     fit_kw = isempty(constants_re_f) ? base_kw : merge(base_kw, (constants_re = constants_re_f,))
-    res_train = Base.invokelatest(fit_model, dm_train, method, args...; fit_kw..., kwargs...)
+    res_fit = if opts.multistart === nothing
+        Base.invokelatest(fit_model, dm_train, method, args...; fit_kw..., kwargs...)
+    else
+        # a user's `rng` object would advance from fold to fold, and be raced by threaded folds
+        ms = opts.multistart
+        ms.rng === nothing || (ms = _with_fields(ms, (; rng = copy(ms.rng))))
+        Base.invokelatest(fit_model, ms, dm_train, method, args...; fit_kw..., kwargs...)
+    end
+    res_train = res_fit isa MultistartFitResult ? get_multistart_best(res_fit) : res_fit
     obs_df = Base.invokelatest(
         _cv_score_fold, dm_train, dm_test, res_train, f, score_rows, held, constants_re_f, opts
     )::DataFrame
@@ -1075,7 +1083,7 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::Union{FittingMethod, Tupl
         sum(ll_finite)
     end
 
-    fit_res = opts.store_results ? res_train : nothing
+    fit_res = opts.store_results ? res_fit : nothing
     return CVFoldResult{typeof(fit_res)}(f, test_ll, obs_df, fit_res, _cv_converged(res_train))
 end
 
@@ -1126,10 +1134,19 @@ end
            fold_serialization=EnsembleSerial(), rng=Xoshiro(42),
            constants_re=NamedTuple(), ode_args=(), ode_kwargs=NamedTuple(),
            kwargs...)
+    fit_cv(multistart::Multistart, cv_spec, method, args...; kwargs...)
 
 Fit `method` on each training fold defined by `cv_spec` and evaluate predictive
 performance on the held-out test set. All `kwargs` are forwarded to
 [`fit_model`](@ref). `method` can be a chain of methods, which then runs in every fold.
+
+With a [`Multistart`](@ref), in the argument order of [`fit_model`](@ref), every fold runs its own multistart on
+its training data and is scored with the best run, so the cost is folds times starts; with `store_results = true`
+the fold holds the [`MultistartFitResult`](@ref). The starts are sampled with the `rng` of the `Multistart`,
+the same in every fold and call (each fold ranks them on its own training data if `n_draws_requested > n_draws_used`);
+`rng` of `fit_cv` seeds the fits. Folds and starts both run threaded if
+`fold_serialization` and the `serialization` of the `Multistart` say so. `MCMC` and `penalty = :cv` throw an
+`ArgumentError`.
 
 # Keyword Arguments
 - `seen_re_mode`: prediction strategy for individuals present in the training
@@ -1202,6 +1219,7 @@ function fit_cv(
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         weighted::Bool = true,
+        _multistart::Union{Nothing, Multistart} = nothing,
         kwargs...
     )
     chain = _method_or_chain(methods)
@@ -1239,7 +1257,7 @@ function fit_cv(
         seen_re_mode = seen_re_mode, unseen_re_mode = unseen_re_mode,
         n_mc_samples = n_mc_samples, store_results = store_results, loss = loss,
         constants_re = constants_re, ode_args = ode_args, ode_kwargs = ode_kwargs,
-        use_weights = use_weights, train_rngs = child_rngs[1:n_folds],
+        use_weights = use_weights, multistart = _multistart, train_rngs = child_rngs[1:n_folds],
         fold_rngs = child_rngs[(n_folds + 1):(2 * n_folds)],
     )
 
@@ -1283,4 +1301,14 @@ function fit_cv(
         mean_obs,
         length(scored)
     )
+end
+
+function fit_cv(
+        ms::Multistart, cv_spec::CVSpec, methods::Union{FittingMethod, _MethodChain}, args...; kwargs...
+    )
+    any(m -> _base_method(m) isa MCMC, _stages(_method_or_chain(methods))) &&
+        throw(ArgumentError("fit_cv: Multistart does not apply to MCMC, which has no best run. Call fit_cv without it."))
+    isempty(_auto_penalty_names(get(kwargs, :penalty, NamedTuple()), :cv)) ||
+        throw(ArgumentError("fit_cv: with a Multistart, penalty = :cv is not available. Use :auto or a number."))
+    return fit_cv(cv_spec, methods, args...; _multistart = ms, kwargs...)
 end

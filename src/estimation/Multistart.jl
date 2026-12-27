@@ -63,6 +63,9 @@ fully optimized.
 - `ebe_maxiters::Int = 30`: maximum iterations of each inner optimization (one per
   individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
+[`fit_cv`](@ref) takes a `Multistart` as first argument; every fold then runs its own multistart, so the cost is folds times
+starts.
+
 With a chain of methods (see [`fit_model`](@ref)), each start runs the whole chain, and the runs are ranked
 as fits of the last method.
 
