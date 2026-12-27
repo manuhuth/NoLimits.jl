@@ -713,7 +713,7 @@ end
     terms(dm; kw...) = NoLimits._saem_slope_terms(dm, free, NoLimits._saem_detect_centering_pairs(dm, free; lognormal = true); kw...)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     ts = @test_logs (:info, r"covariate coefficients") match_mode = :any terms(dm)
-    # coefficients used twice or with a covariate that changes over time are left out
+    # coefficients used twice or with a covariate that changes mostly over time are left out
     @test [(t.re, [(q.fe, q.k, q.mode) for q in t.cols]) for t in ts] == [
         (:η, [(:b, 0, :slope), (:a, 0, :mean)]), (:l, [(:p, 0, :slope), (:m, 0, :mean)]), (:e, [(:d, 1, :slope), (:f, 2, :slope)]),
     ]
@@ -769,6 +769,42 @@ end
     )
     @test only(st2.re.l.mean) ≈ mean(x -> log(x[2]) - θs.m, reduce(vcat, ch)) atol = 1.0e-10
 
+    # A covariate that changes less within the persons than between them moves with its mean per person.
+    dfz = copy(df)
+    dfz.z .= u[id] .+ 0.2 .* randn(Xoshiro(6), 3n)
+    dmz = DataModel(model, dfz; primary_id = :ID, time_col = :t)
+    tz = only(filter(t -> t.re === :e, terms(dmz)))
+    @test [(q.fe, q.k, q.mode) for q in tz.cols] == [(:d, 1, :slope), (:vary, 1, :vary), (:f, 2, :slope)]
+    @test tz.cols[2].x ≈ [mean(dfz.z[id .== i]) for i in 1:n]
+    ctx = (; const_cache = cc, ll_cache = NoLimits.build_ll_cache(dmz), serialization = EnsembleSerial())
+    θz, b = copy(θ), draws()
+    fresh(t) = [merge(t, (; nw = NoLimits._SAEMNewton()))]
+    for σ in (0.05, 5.0)        # the outcomes or the prior decide
+        θz.σ, θz.vary, bn = σ, 0.1, deepcopy(b)
+        joint(θ, b) = sum(NoLimits._laplace_logf_batch(dmz, info, θ, x, cc, ctx.ll_cache) for (bi, info) in enumerate(infos) for x in eachcol(b[bi]))
+        θn = NoLimits._mcem_center_slopes!(fresh(tz), θz, dmz, infos, bn, nothing, nothing, none, ctx.ll_cache, names; ctx)
+        @test θn.vary != θz.vary && joint(θn, bn) > joint(θz, b)
+        # the objective is quadratic here, so one step reaches its maximum
+        @test NoLimits._mcem_center_slopes!(fresh(tz), θn, dmz, infos, bn, nothing, nothing, none, ctx.ll_cache, names; ctx) ≈ θn rtol = 1.0e-5
+        # also with a penalty, and with a bound between the start and that maximum
+        lb, ub = NoLimits.get_bounds_transformed(NoLimits.get_fixed(model))
+        (θn.vary > θz.vary ? ub : lb).vary = (θz.vary + θn.vary) / 2
+        for kw in ((; penalty = (; vary = 50.0, d = 3.0)), (; bounds = (; lb, ub)))
+            value(θ, b) = joint(θ, b) / size(b[1], 2) - (haskey(kw, :penalty) ? NoLimits._penalty_value(θ, kw.penalty) : 0.0)
+            bl = deepcopy(b)
+            step(θ) = NoLimits._mcem_center_slopes!(fresh(tz), θ, dmz, infos, bl, nothing, nothing, none, ctx.ll_cache, names; ctx, kw...)
+            θl = step(θz)
+            @test θl.vary != θz.vary && value(θl, bl) > value(θz, b)
+            haskey(kw, :bounds) ? (@test θl.vary ≈ (θz.vary + θn.vary) / 2) : (@test !(θl ≈ θn))
+            @test step(θl) ≈ θl rtol = 1.0e-5
+        end
+    end
+    # Without a derivative the coefficient stays, the others move.
+    δ = @test_logs (:warn, r"cannot be differentiated") NoLimits._cs_vary_shift(
+        tz, [2], Matrix(1.0I, 3, 3), ones(3), (A, v, hold = Int[]) -> 0.5 .* pinv(A) * v, _ -> 0.0, (u, grad) -> error("no derivative")
+    )
+    @test δ ≈ [0.5, 0.0, 0.5]
+
     # Two covariates that are equal up to rounding: no huge coefficients.
     dfe = copy(df)
     dfe.v .= dfe.u .* (1 .+ 1.0e-9 .* randn(Xoshiro(5), n)[id])
@@ -787,7 +823,7 @@ end
         end
         @covariates begin
             t = Covariate()
-            x = ConstantCovariate(constant_on = :ID)
+            x = Covariate()
         end
         @randomEffects begin
             η = RandomEffect(Normal(a, ω); column = :ID)
@@ -802,9 +838,15 @@ end
     df = DataFrame(ID = id, t = repeat(1.0:5.0, 12), x = x[id], y = η[id] .+ 0.8 .* x[id] .+ 0.02 .* randn(r, 60))
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     b_ls = ([ones(12) x] \ [mean(df.y[id .== i]) for i in 1:12])[2]     # the estimate for balanced data
-    for method in (NoLimits.SAEM(; progress = false), NoLimits.MCEM(; maxiters = 30, progress = false))
-        θ = NoLimits.get_params(fit_model(dm, method; rng = Xoshiro(2)); scale = :untransformed)
-        @test abs(θ.b - b_ls) < 0.02
+    # The same with a covariate that changes a little within the persons. Laplace is exact here.
+    xv = x[id] .+ 0.05 .* randn(r, 60)
+    dfv = copy(df)
+    dfv.x, dfv.y = xv, df.y .+ 0.8 .* (xv .- x[id])
+    dmv = DataModel(model, dfv; primary_id = :ID, time_col = :t)
+    b_ml = NoLimits.get_params(fit_model(dmv, NoLimits.Laplace()); scale = :untransformed).b
+    for method in (NoLimits.SAEM(; progress = false), NoLimits.MCEM(; maxiters = 30, progress = false)), (d, b) in ((dm, b_ls), (dmv, b_ml))
+        θ = NoLimits.get_params(fit_model(d, method; rng = Xoshiro(2)); scale = :untransformed)
+        @test abs(θ.b - b) < 0.02
     end
 
     # MCEM(louis = :online) weights the draws from before the centering steps. B holds the products of the scores
@@ -948,20 +990,22 @@ end
         end
         @covariates begin
             t = Covariate()
-            x = ConstantCovariateVector([:u, :v, :w]; constant_on = :ID)
+            s = Covariate()
+            x = ConstantCovariateVector([:v, :w]; constant_on = :ID)
         end
         @randomEffects begin
             e = RandomEffect(MvNormal(zeros(2), [0.25 0.05; 0.05 0.16]); column = :ID)
             l = RandomEffect(LogNormal(0.1, 0.3); column = :ID)
         end
         @formulas begin
-            y ~ Normal(b * x.u + d * x.v + e[1] + (2c + e[2]) * t + log(k * l * exp(p * x.w)), σ)
+            y ~ Normal(b * s + d * x.v + e[1] + (2c + e[2]) * t + log(k * l * exp(p * x.w)), σ)
         end
     end
     n, ts, r, ser = 10, [0.0, 0.5, 1.0, 1.5], Xoshiro(8), EnsembleSerial()
     X = randn(r, n, 3)
     id = repeat(1:n; inner = 4)
-    df = DataFrame(ID = id, t = repeat(ts, n), u = X[id, 1], v = X[id, 2], w = X[id, 3], y = randn(r, 4n), wt = Float64.(id))
+    s = X[id, 1] .+ 0.1 .* randn(r, 4n)      # changes a little within the individuals
+    df = DataFrame(ID = id, t = repeat(ts, n), s, v = X[id, 2], w = X[id, 3], y = randn(r, 4n), wt = Float64.(id))
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     names = [:b, :c, :d, :k, :p, :σ]
     slopes = NoLimits._louis_shift_slopes(dm, names)
@@ -973,7 +1017,7 @@ end
     _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
     re_names = collect(Symbol, NoLimits.get_re_names(NoLimits.get_random(model)))
     Z, Σ = [ones(4) ts ones(4)], [0.25 0.05 0.0; 0.05 0.16 0.0; 0.0 0.0 0.09]
-    μ(θ, i) = θ.b * X[i, 1] + θ.d * X[i, 2] + log(θ.k) + 0.1 + θ.p * X[i, 3] .+ 2 * θ.c .* ts
+    μ(θ, i) = θ.b .* s[id .== i] .+ (θ.d * X[i, 2] + log(θ.k) + 0.1 + θ.p * X[i, 3]) .+ 2 * θ.c .* ts
     # largest error of the information, relative to its diagonal, with and without the shift on the same draws
     function errors(σ)
         θt = Tf(ComponentArray(; b = 0.3, c = 0.2, d = -0.4, k = 1.5, p = 0.6, σ))

@@ -98,23 +98,24 @@ end
 # φ (_LouisRemainder). An RE without such a level is shifted first. SAEM and MCEM do not center
 # on an RE with such a level; the form in φ does not need that.
 function _louis_shift_pairs(dm::DataModel, names::Vector{Symbol})
-    pairs = _saem_detect_centering_pairs(dm, names; last_res = _cs_mixed_weight_res(dm))
+    pairs = _saem_detect_centering_pairs(dm, names; last_res = _cs_mixed_weight_res(dm), limited = true)
     return [p for p in pairs if p.mode in (:add, :mul)]
 end
 
 # Covariate coefficients (`b * x + η`, see _saem_slope_terms) enter through the sum as well, and with precise data the
 # cancellation is worse than for a. They are shifted by b x, or on the log scale for a log-normal effect, together with
-# an `a * η` of that effect. Every shift is a valid change of the latent, so a coefficient needs one only.
+# an `a * η` of that effect. Every shift is a valid change of the latent, so a coefficient needs one only, and the mean of
+# a covariate that changes within the levels will do.
 # shortcut: not with likelihood weights, where the row of b needs the level-weighted prior; add x to _LouisLevelWeighted then
 function _louis_shift_slopes(dm::DataModel, names::Vector{Symbol})
     out = @NamedTuple{fe::Symbol, re::Symbol, k::Int, mode::Symbol, lnm::Bool, x::Vector{Float64}}[]
     get_likelihood_weights(dm) === nothing || return out
     terms = with_logger(NullLogger()) do      # its message came with the fit
-        _saem_slope_terms(dm, names, _saem_detect_centering_pairs(dm, names; lognormal = true))
+        _saem_slope_terms(dm, names, _saem_detect_centering_pairs(dm, names; lognormal = true, limited = true))
     end
     logs = Set(s.name for s in get_transform(get_fixed(get_model(dm))).specs if s.kind === :log)
     for t in terms, c in t.cols
-        (c.mode === :slope || c.mode === :lnmul && c.fe in logs) && !any(o -> o.fe === c.fe, out) &&
+        (c.mode in (:slope, :vary) || c.mode === :lnmul && c.fe in logs) && !any(o -> o.fe === c.fe, out) &&
             push!(out, (; c.fe, t.re, c.k, c.mode, t.lnm, c.x))
     end
     return out
@@ -232,7 +233,7 @@ function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, 
     end
     for p in slopes
         bidx = _cs_batch_indices(info, re_names, p.re, p.k)
-        x = p.x[get_reps(get_re_info(info)[findfirst(==(p.re), re_names)])]
+        x = p.x[get_levels(get_re_map(get_re_info(info)[findfirst(==(p.re), re_names)]))]
         push!(shifts, (; bidx, upos = upos_of[p.fe], mul = p.mode === :lnmul, lw = ones(length(bidx)), x, p.lnm))
     end
     return shifts

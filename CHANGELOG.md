@@ -81,6 +81,9 @@
 - `SAEM` and `MCEM` move the coefficient of a covariate effect in `@formulas`, as in `exp(μ + β * x.w + η)`,
   together with the draws of the random effect. Before, such a coefficient could stay near its start
   value when the data were precise, with `converged = true`. Results of such models change.
+  This includes a covariate declared as `Covariate()` that is constant or changes only a little within the
+  individuals (or the levels of the random effect), such as a body weight measured at every visit. Not used if
+  more than a fifth of its variance is within them, where the usual updates are fast enough.
 - This step, and the one for a typical value (`μ + η`), of `SAEM` and `MCEM` now also apply when a part of the
   sum has a name of its own (`tv = μ + β * x.w`, then `v = exp(tv + η)`, also in `let` and `begin` blocks), and
   to parameters with a `penalty`, finite bounds or a prior (`SAEMMAP`, `MCEMMAP`). The coefficients can be on
@@ -582,7 +585,6 @@
   them, so that their estimates change slightly; those of `MCEM` do not. Not with `likelihood_weights`.
 - `MCEM(louis = :online)` weighted the draws after the centering steps had moved them, which gave wrong
   weights. It now uses the draws from before these steps.
-
 - `fit_cv` ignored `constants_re` without a message for `HMMEM`, `Pooled` and other methods that were not
   on an internal list. Now `HMMEM` uses it, and a method that cannot use it stops with an error.
 
