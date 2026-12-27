@@ -806,6 +806,98 @@ end
         θ = NoLimits.get_params(fit_model(dm, method; rng = Xoshiro(2)); scale = :untransformed)
         @test abs(θ.b - b_ls) < 0.02
     end
+
+    # MCEM(louis = :online) weights the draws from before the centering steps. B holds the products of the scores
+    # of the individuals, which are known here. The start is off by 0.8 in b, so one iteration moves the draws.
+    u = collect(range(-1.0, 1.0; length = 12))
+    df = DataFrame(ID = repeat(1:12; inner = 2), t = repeat(1.0:2.0, 12), x = repeat(u; inner = 2))
+    df.y = 2 .+ 0.8 .* df.x .+ repeat(0.5 .* randn(r, 12); inner = 2) .+ 0.5 .* randn(r, 24)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    e_step = NoLimits.MCEM_MCMC(; sample_schedule = 32000, thin = 2)
+    res = fit_model(
+        dm, NoLimits.MCEM(; e_step, maxiters = 1, louis = :online, progress = false); rng = Xoshiro(3),
+        theta_0_untransformed = (; a = 2.0, b = 1.6, ω = 0.5, σ = 0.5)
+    )
+    @test abs(NoLimits.get_params(res; scale = :untransformed).b - 1.6) > 0.2
+    θt = NoLimits.get_params(res; scale = :transformed)
+    inv_t = NoLimits.get_inverse_transform(NoLimits.get_fixed(model))
+    function person(z, i)
+        θ = inv_t(ComponentArray(z, getaxes(θt)))
+        return logpdf(MvNormal(fill(θ.a + θ.b * u[i], 2), Symmetric(θ.σ^2 * I(2) + θ.ω^2 * ones(2, 2))), df.y[df.ID .== i])
+    end
+    B = sum(s * s' for s in (NoLimits.ForwardDiff.gradient(z -> person(z, i), collect(θt)) for i in 1:12))
+    @test NoLimits.get_notes(res).louis.B ≈ B rtol = 0.15
+end
+
+@testset "Louis information with covariate coefficients in the formulas" begin
+    # Linear in e and log(l), so the posterior and the marginal likelihood are normal.
+    model = @Model begin
+        @fixedEffects begin
+            b = RealNumber(0.3)
+            c = RealNumber(0.2)
+            d = RealNumber(-0.4)
+            k = RealNumber(1.5, scale = :log)
+            p = RealNumber(0.6)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariateVector([:u, :v, :w]; constant_on = :ID)
+        end
+        @randomEffects begin
+            e = RandomEffect(MvNormal(zeros(2), [0.25 0.05; 0.05 0.16]); column = :ID)
+            l = RandomEffect(LogNormal(0.1, 0.3); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(b * x.u + d * x.v + e[1] + (2c + e[2]) * t + log(k * l * exp(p * x.w)), σ)
+        end
+    end
+    n, ts, r, ser = 10, [0.0, 0.5, 1.0, 1.5], Xoshiro(8), EnsembleSerial()
+    X = randn(r, n, 3)
+    id = repeat(1:n; inner = 4)
+    df = DataFrame(ID = id, t = repeat(ts, n), u = X[id, 1], v = X[id, 2], w = X[id, 3], y = randn(r, 4n), wt = Float64.(id))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    names = [:b, :c, :d, :k, :p, :σ]
+    slopes = NoLimits._louis_shift_slopes(dm, names)
+    @test [(q.fe, q.re, q.k, q.lnm) for q in slopes] == [(:b, :e, 1, false), (:d, :e, 1, false), (:c, :e, 2, false), (:p, :l, 0, true), (:k, :l, 0, true)]
+    @test isempty(NoLimits._louis_shift_slopes(DataModel(model, df; primary_id = :ID, time_col = :t, likelihood_weights = :wt), names))
+
+    fe = NoLimits.get_fixed(model)
+    Tf, Ti = NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    re_names = collect(Symbol, NoLimits.get_re_names(NoLimits.get_random(model)))
+    Z, Σ = [ones(4) ts ones(4)], [0.25 0.05 0.0; 0.05 0.16 0.0; 0.0 0.0 0.09]
+    μ(θ, i) = θ.b * X[i, 1] + θ.d * X[i, 2] + log(θ.k) + 0.1 + θ.p * X[i, 3] .+ 2 * θ.c .* ts
+    # largest error of the information, relative to its diagonal, with and without the shift on the same draws
+    function errors(σ)
+        θt = Tf(ComponentArray(; b = 0.3, c = 0.2, d = -0.4, k = 1.5, p = 0.6, σ))
+        θ, x = Ti(θt), collect(θt)
+        H = NoLimits.ForwardDiff.hessian(x) do z
+            θz = Ti(ComponentArray(z, getaxes(θt)))
+            -sum(logpdf(MvNormal(μ(θz, i), Symmetric(Z * Σ * Z' + θz.σ^2 * I(4))), df.y[df.ID .== i]) for i in 1:n)
+        end
+        V = inv(Symmetric(Z' * Z ./ σ^2 + inv(Σ)))
+        draws = map(infos) do info
+            i, b = only(NoLimits.get_inds(info)), zeros(3, 4000)
+            q = V * (Z' * (df.y[df.ID .== i] .- μ(θ, i))) ./ σ^2 .+ cholesky(Symmetric(V)).L * randn(r, 3, 4000)
+            for (re, k, v) in ((:e, 1, q[1, :]), (:e, 2, q[2, :]), (:l, 0, exp.(0.1 .+ q[3, :])))
+                b[only(NoLimits._cs_batch_indices(info, re_names, re, k)), :] = v
+            end
+            b
+        end
+        lmap = NoLimits._LouisThetaMap(getaxes(θt), θt, getaxes(θt), names, Ti)
+        return map((true, false)) do shift
+            st = NoLimits._louis_init(dm, infos, lmap, cc, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser, shift)
+            NoLimits._louis_average!(st, dm, infos, x, bi -> eachcol(draws[bi]), _ -> nothing, ser)
+            A = NoLimits._louis_matrices(st.S, st.Δw, st.Δu, dm, infos)[1]
+            maximum(abs.(A .- H) ./ sqrt.(diag(H) * diag(H)'))
+        end
+    end
+    shifted, plain = errors(0.5)
+    @test shifted < 0.1 && plain < 0.5
+    # precise data: without the shift the Monte Carlo error is larger than the information
+    shifted, plain = errors(0.02)
+    @test shifted < 0.1 && plain > 1
 end
 
 @testset "SAEM/MCEM Laplace finish" begin

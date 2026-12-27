@@ -1991,6 +1991,7 @@ function _fit_model(
 
     mstep_curv = _em_mstep_curvature(refinements)   # carried M-step curvature (see the Q1 M-step)
     θu_draws = nothing   # θ the final E-step draws target (Louis)
+    louis_samples = samples_by_batch     # with louis = :online the draws before the centering steps, which match θu_draws
     for iter in 1:(method.em.maxiters)
         mstep_skipped = false
         θt_curr = θ_prev isa ComponentArray ? θ_prev : ComponentArray(θ_prev, axs_free)
@@ -2387,7 +2388,9 @@ function _fit_model(
         end
 
         # Centering step (post M-step): jump to the best point of the a + η ridge.
+        louis_samples = samples_by_batch
         if !(isempty(center_pairs) && isempty(level_pairs) && isempty(slope_terms)) && !mstep_skipped
+            method.louis === :online && method.update_schedule === :all && (louis_samples = copy.(samples_by_batch))
             θu_new = _mcem_center!(
                 center_pairs, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params,
@@ -2614,8 +2617,8 @@ function _fit_model(
                 last_params, proposal_blocks, method.louis_draws, length(diag.Q_hist) + 1; burn = louis_burn
             )
         else
-            samples_by_batch, _louis_reweight(
-                    dm_s, batch_infos, θu_draws, θ_hat_u, samples_by_batch,
+            louis_samples, _louis_reweight(
+                    dm_s, batch_infos, θu_draws, θ_hat_u, louis_samples,
                     prev_use_mcmc === true ? nothing : weights_store,
                     const_cache, louis_st.cache, serialization
                 )

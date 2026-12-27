@@ -21,6 +21,21 @@ end
 # rule to the Wald coordinates x is applied once per E-step to the averaged moments:
 # ∇_x = Jᵀ∇_θ and ∇²_x = Jᵀ∇²_θ J + Σ_k ∂ℓ/∂θ_k ∇²_x θ_k, with J = ∂θ/∂x.
 
+# One fixed effect moved into the latent of a random effect: the levels `bidx` hold φ = η + s(θ) x, with s = θ[upos]
+# or its log (`mul`), or φ = η exp(s(θ) x) for a log-normal effect (`lnm`). `lw`: likelihood weights of the levels.
+const _LouisShift = @NamedTuple{bidx::Vector{Int}, upos::Int, mul::Bool, lw::Vector{Float64}, x::Vector{Float64}, lnm::Bool}
+
+# η -> φ (sg = 1) or φ -> η (sg = -1) in place; returns the log of its Jacobian determinant.
+function _louis_move!(b, sh::_LouisShift, u, sg::Int)
+    s = sh.mul ? log(u[sh.upos]) : u[sh.upos]
+    if sh.lnm
+        b[sh.bidx] .*= exp.(sg .* s .* sh.x)
+        return sg * s * sum(sh.x)
+    end
+    b[sh.bidx] .+= sg .* s .* sh.x
+    return zero(s)
+end
+
 # One part of the batch log-likelihood as a function of the natural coordinates pos of θ.
 struct _LouisPartLogf{F, D, C, L, AX}
     fun::F
@@ -32,20 +47,22 @@ struct _LouisPartLogf{F, D, C, L, AX}
     u::Vector{Float64}
     pos::Vector{Int}
     axs::AX
-    shifts::Vector{Tuple{Vector{Int}, Int, Bool, Vector{Float64}}}
+    shifts::Vector{_LouisShift}
 end
 function (f::_LouisPartLogf)(z)
     uu = eltype(z).(f.u)
     uu[f.pos] .= z
     isempty(f.shifts) &&
         return f.fun(f.dm, f.info, ComponentArray(uu, f.axs), f.b, f.const_cache, f.cache[])
-    # b holds φ = η + s(θ̂); evaluate at η = φ - s(θ)
+    # b holds φ at θ̂; evaluate at the η of θ
     bb = eltype(z).(f.b)
-    for (bidx, upos, mul) in f.shifts
-        s = mul ? log(uu[upos]) : uu[upos]
-        bb[bidx] .-= s
+    lj = zero(eltype(z))
+    for sh in f.shifts
+        lj += _louis_move!(bb, sh, uu, -1)
     end
-    return f.fun(f.dm, f.info, ComponentArray(uu, f.axs), bb, f.const_cache, f.cache[])
+    ll = f.fun(f.dm, f.info, ComponentArray(uu, f.axs), bb, f.const_cache, f.cache[])
+    # only the density of the random effects changes with the latent
+    return f.fun === _re_logpdf_batch ? ll + lj : ll
 end
 
 # The RE prior part with one more coordinate t_m per shifted pair, which moves level k of the
@@ -83,6 +100,24 @@ end
 function _louis_shift_pairs(dm::DataModel, names::Vector{Symbol})
     pairs = _saem_detect_centering_pairs(dm, names; last_res = _cs_mixed_weight_res(dm))
     return [p for p in pairs if p.mode in (:add, :mul)]
+end
+
+# Covariate coefficients (`b * x + η`, see _saem_slope_terms) enter through the sum as well, and with precise data the
+# cancellation is worse than for a. They are shifted by b x, or on the log scale for a log-normal effect, together with
+# an `a * η` of that effect. Every shift is a valid change of the latent, so a coefficient needs one only.
+# shortcut: not with likelihood weights, where the row of b needs the level-weighted prior; add x to _LouisLevelWeighted then
+function _louis_shift_slopes(dm::DataModel, names::Vector{Symbol})
+    out = @NamedTuple{fe::Symbol, re::Symbol, k::Int, mode::Symbol, lnm::Bool, x::Vector{Float64}}[]
+    get_likelihood_weights(dm) === nothing || return out
+    terms = with_logger(NullLogger()) do      # its message came with the fit
+        _saem_slope_terms(dm, names, _saem_detect_centering_pairs(dm, names; lognormal = true))
+    end
+    logs = Set(s.name for s in get_transform(get_fixed(get_model(dm))).specs if s.kind === :log)
+    for t in terms, c in t.cols
+        (c.mode === :slope || c.mode === :lnmul && c.fe in logs) && !any(o -> o.fe === c.fe, out) &&
+            push!(out, (; c.fe, t.re, c.k, c.mode, t.lnm, c.x))
+    end
+    return out
 end
 
 # The observation part under the remainder weights of one shifted pair, with one more coordinate
@@ -187,14 +222,20 @@ function _louis_add_remainder!(g, H, c, loc_obs, hess::Bool)
     return nothing
 end
 
-function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, upos_of)
-    get_n_b(info) == 0 && return Tuple{Vector{Int}, Int, Bool, Vector{Float64}}[]
-    return Tuple{Vector{Int}, Int, Bool, Vector{Float64}}[
-        (
-                _cs_batch_indices(info, re_names, p.re, p.k), upos_of[p.fe], p.mode === :mul,
-                _louis_level_constants(dm, info, re_names, p.re)[1],
-            ) for p in pairs
-    ]
+function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, slopes, upos_of)
+    shifts = _LouisShift[]
+    get_n_b(info) == 0 && return shifts
+    for p in pairs
+        bidx = _cs_batch_indices(info, re_names, p.re, p.k)
+        lw = _louis_level_constants(dm, info, re_names, p.re)[1]
+        push!(shifts, (; bidx, upos = upos_of[p.fe], mul = p.mode === :mul, lw, x = ones(length(bidx)), lnm = false))
+    end
+    for p in slopes
+        bidx = _cs_batch_indices(info, re_names, p.re, p.k)
+        x = p.x[get_reps(get_re_info(info)[findfirst(==(p.re), re_names)])]
+        push!(shifts, (; bidx, upos = upos_of[p.fe], mul = p.mode === :lnmul, lw = ones(length(bidx)), x, p.lnm))
+    end
+    return shifts
 end
 
 # Per-batch functors, ForwardDiff configs and buffers (one set per batch, so configs are
@@ -263,11 +304,12 @@ end
     posF = _louis_positions(θu, names)
     loc(ns) = Int[findfirst(==(k), posF) for k in _louis_positions(θu, ns)]
     pairs = shift ? _louis_shift_pairs(dm, names) : NamedTuple[]
-    shifted = Set{Symbol}(p.fe for p in pairs)
+    slopes = shift ? _louis_shift_slopes(dm, names) : NamedTuple[]
+    shifted = Symbol[p.fe for ps in (pairs, slopes) for p in ps]
     loc_re, loc_obs = loc([n for n in names if n in re_syms || n in shifted]), loc(p1)
-    upos_of = Dict{Symbol, Int}(p.fe => only(_louis_positions(θu, [p.fe])) for p in pairs)
+    upos_of = Dict{Symbol, Int}(fe => only(_louis_positions(θu, [fe])) for fe in shifted)
     re_names = get_re_names(get_random(model))
-    shifts = [_louis_batch_shifts(dm, info, re_names, pairs, upos_of) for info in batch_infos]
+    shifts = [_louis_batch_shifts(dm, info, re_names, pairs, slopes, upos_of) for info in batch_infos]
     q = length(posF)
     mk(fun, d, bi, l) = _LouisPartLogf(
         fun, d, batch_infos[bi], const_cache, Ref(c1), zeros(get_n_b(batch_infos[bi])),
@@ -361,9 +403,7 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
         fill!(H, 0.0)
         for f in parts
             copyto!(f.b, b)
-            for (bidx, upos, mul) in f.shifts
-                f.b[bidx] .+= mul ? log(u[upos]) : u[upos]
-            end
+            foreach(sh -> _louis_move!(f.b, sh, u, 1), f.shifts)
         end
         if W.fr !== nothing
             r = lvl ? _louis_hessian!(W.vres[bi], W.frv[bi], zv, W.vcfg[bi]) :
