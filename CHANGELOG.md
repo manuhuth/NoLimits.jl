@@ -566,6 +566,13 @@
 
 ### Bug fixes
 
+- `SAEM` and `MCEM`: the observed information of the score check and of `compute_uq` had a large Monte Carlo
+  error for a covariate coefficient in `@formulas` when the data were precise. The coefficient is now
+  shifted into the random effect there, as the fixed effect in `a + η` was before. The `converged` flag and the
+  standard errors of such models can change, the estimates do not. Not with `likelihood_weights`.
+- `MCEM(louis = :online)` weighted the draws after the centering steps had moved them, which gave wrong
+  weights. It now uses the draws from before these steps.
+
 - `fit_cv` ignored `constants_re` without a message for `HMMEM`, `Pooled` and other methods that were not
   on an internal list. Now `HMMEM` uses it, and a method that cannot use it stops with an error.
 
