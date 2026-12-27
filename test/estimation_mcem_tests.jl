@@ -123,13 +123,13 @@ end
 end
 
 @testset "MCEM slow EM steps are not convergence" begin
-    # A penalty switches the centering of `a` off, and with precise data EM then hardly moves it.
+    # An extra objective switches the centering of `a` off, and with precise data EM then hardly moves it.
     rng, n = Xoshiro(3), 6
     b, ids = 0.5 .* randn(rng, n), repeat(1:n, inner = 4)
     df = DataFrame(ID = ids, t = repeat(0.0:3.0, n), y = 3 .+ b[ids] .+ 0.02 .* randn(rng, 4n))
     dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
     res = @test_logs (:warn, r"passed the stopping test at iteration \d+, but the score check") match_mode = :any fit_model(
-        dm, NoLimits.MCEM(; progress = false); penalty = (; a = 1.0e-8)
+        dm, NoLimits.MCEM(; progress = false); extra_objective = _ -> 0.0
     )
     @test abs(NoLimits.get_params(res; scale = :untransformed).a - mean(df.y)) > 1
     @test !NoLimits.get_converged(res)

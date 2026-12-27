@@ -2906,6 +2906,72 @@ function _cs_normal_form(ex)
     return Expr(:call, :*, filter(!isexp, args)..., Expr(:call, :exp, Expr(:call, :+, flat([a.args[2] for a in es], :+)...)))
 end
 
+# `tv = a + b * x; v = exp(tv + eta)`: the lines with the names of `let` and `begin` blocks as lines of their own,
+# and the names that can be replaced by what they stand for: assigned once, not the name of something else and
+# not used by a differential equation (`excluded`).
+function _cs_unfold(model, lines, excluded)
+    assigned = Dict{Symbol, Int}()
+    add(ex, n) = ex isa Symbol ? (assigned[ex] = get(assigned, ex, 0) + n) : ex isa Expr ? foreach(a -> add(a, n), ex.args) : nothing
+    function scan(ex)
+        ex isa Expr || return nothing
+        if ex.head === :(=)
+            add(ex.args[1], ex.args[1] isa Symbol ? 1 : 2)
+        elseif ex.head in (:->, :function, :local, :global) || endswith(string(ex.head), "=")
+            add(ex.args[1], 2)
+        elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :~
+            add(ex.args[2], 2)
+        end
+        return foreach(scan, ex.args)
+    end
+    foreach(scan, lines)
+    cov = get_covariates(model)
+    reserved = Set{Symbol}([:t; excluded...; get_names(get_fixed(model)); get_re_names(get_random(model))...; cov.names; cov.flat_names])
+    single(s) = s isa Symbol && get(assigned, s, 0) == 1 && !(s in reserved)
+    isdef(ex) = Meta.isexpr(ex, :(=), 2) && single(ex.args[1])
+    out = Any[]
+    function lift(ex)
+        # what stands in a loop or an anonymous function has no single value
+        (ex isa Expr && !(ex.head in (:->, :function, :generator, :for, :while))) || return ex
+        ex.head in (:let, :block) || return Expr(ex.head, map(lift, ex.args)...)
+        parts = ex.head === :let ? reduce(vcat, [Meta.isexpr(a, :block) ? a.args : Any[a] for a in ex.args]; init = Any[]) : ex.args
+        parts = filter(a -> !(a isa LineNumberNode), parts)
+        # a name of Base is something else outside the block
+        !isempty(parts) && all(a -> isdef(a) && !isdefined(Base, a.args[1]), parts[1:(end - 1)]) &&
+            !(Meta.isexpr(last(parts), :(=)) && !isdef(last(parts))) || return ex
+        foreach(a -> push!(out, Expr(:(=), a.args[1], lift(a.args[2]))), parts[1:(end - 1)])
+        return lift(isdef(last(parts)) ? last(parts).args[2] : last(parts))
+    end
+    for l in lines
+        push!(out, Meta.isexpr(l, :(=), 2) ? Expr(:(=), l.args[1], lift(l.args[2])) : lift(l))
+    end
+    return out, Set{Symbol}(l.args[1] for l in out if isdef(l))
+end
+
+_cs_size(ex) = ex isa Expr ? 1 + sum(_cs_size, ex.args; init = 0) : 1
+
+function _cs_replace(ex, s::Symbol, by)
+    ex === s && return by
+    ex isa Expr || return ex
+    from = ex.head === :call && ex.args[1] isa Symbol ? 2 : 1
+    return Expr(ex.head, ex.args[1:(from - 1)]..., [_cs_replace(a, s, by) for a in ex.args[from:end]]...)
+end
+
+# The lines without the names in `defs` that hold only one of `fe` and the RE term. Both stand in one sum if
+# the counts below find them together everywhere.
+function _cs_inline(lines, defs, fe::Symbol, re::Symbol, k::Int)
+    partial(l) = Meta.isexpr(l, :(=), 2) && l.args[1] in defs && (_cs_count_sym(l, fe) > 0) != (_cs_count_term(l, re, k) > 0)
+    while any(partial, lines)
+        i = findfirst(partial, lines)
+        s, rhs = lines[i].args
+        rest = lines[eachindex(lines) .!= i]
+        # a definition that is left in place keeps the fixed effect or the RE term out of the pairs
+        n = sum(l -> _cs_count_sym(l, s), rest; init = 0)
+        (_cs_count_sym(rhs, s) > 0 || n * _cs_size(rhs) > 10_000) && return lines
+        lines = Any[_cs_replace(l, s, rhs) for l in rest]
+    end
+    return lines
+end
+
 _cs_is_term(ex, re::Symbol, k::Int) =
     k == 0 ? ex === re : (
         ex isa Expr && ex.head === :ref && length(ex.args) == 2 &&
@@ -2977,18 +3043,28 @@ fixed effect `fe` (scalar, identity scale, unbounded, absent from every RE distr
 and the RE term occur in `@formulas`/`@preDifferentialEquation` only as two direct
 arguments of the same `+` call, never in `@DifferentialEquation`/`@initialDE`, for a
 `Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired. With `sums = true`
-nested sums and products of `exp` count as one sum.
+nested sums and products of `exp` count as one sum, also when a part of it has a name of its own.
+`limited = true` keeps fixed effects with a penalty or bounds, for a caller whose step respects them.
 """
-@once function _saem_detect_centering_pairs(
+function _saem_detect_centering_pairs(
+        dm::DataModel, free_names::Vector{Symbol}; sums::Bool = :nested_sums in _EM_REFINEMENTS_ON, kw...
+    )
+    pairs = _cs_detect_pairs(dm, free_names; sums, kw...)
+    # names only for what is left, so that they never change a pair found without them
+    return sums ? _cs_detect_pairs(dm, free_names; sums, named = true, pairs, kw...) : pairs
+end
+
+@once function _cs_detect_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
         lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = (),
-        last_res = (), sums::Bool = :nested_sums in _EM_REFINEMENTS_ON
+        last_res = (), sums::Bool = true, limited::Bool = false, named::Bool = false,
+        pairs = NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
     )
-    # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
+    # The shift after each M-step would undo an extra objective, and a penalty or bound unless it knows them (#421).
     # A pinned level of the RE would not be shifted, so a + η would change for it.
     pinned(re) = haskey(constants_re, re) && !isempty(getfield(constants_re, re))
-    extra_objective === nothing || return NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
+    extra_objective === nothing || return pairs
     model = get_model(dm)
     fe = get_fixed(model)
     lines = Any[]
@@ -3004,7 +3080,15 @@ nested sums and products of `exp` count as one sum.
         de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
         de.initial !== nothing && union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
     end
+    defs = Set{Symbol}()
+    named && ((lines, defs) = _cs_unfold(model, lines, excluded))
+    unnamed = lines
     sums && (lines = map(_cs_normal_form, lines))
+    function lines_for(a, re, k)
+        named || return lines
+        ls = _cs_inline(unnamed, defs, a, re, k)
+        return ls === unnamed ? lines : map(_cs_normal_form, ls)
+    end
     re_syms_map = get_re_syms(get_random(model))
     in_re_dists = Set{Symbol}()
     for (_, syms) in Base.pairs(re_syms_map)
@@ -3014,27 +3098,26 @@ nested sums and products of `exp` count as one sum.
     θ0 = get_θ0_untransformed(fe)
     lo, hi = get_bounds_untransformed(fe)
     kinds = Dict(s.name => s.kind for s in get_transform(fe).specs)
-    count_all(f) = sum((f(l) for l in lines); init = 0)
-    candidates = Pair{Symbol, Symbol}[]      # fe => :add (identity, unbounded) | :mul (log)
+    count_all(f, ls = lines) = sum((f(l) for l in ls); init = 0)
+    candidates = Pair{Symbol, Symbol}[]      # fe => :add (identity) | :mul (log)
+    unlimited = Set{Symbol}()
     for a in free_names
         a in in_re_dists && continue
         a in excluded && continue
-        haskey(penalty, a) && continue
-        (_em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a)) && continue
         getproperty(θ0, a) isa Real || continue
         l, h = getproperty(lo, a), getproperty(hi, a)
         kind = get(kinds, a, nothing)
-        if kind === :identity && !isfinite(l) && !isfinite(h)
-            push!(candidates, a => :add)
-        elseif kind === :log && 0 <= l <= EPSILON && !isfinite(h)
-            push!(candidates, a => :mul)
-        end
+        kind in (:identity, :log) || continue
+        free = !haskey(penalty, a) && !_em_user_bound_finite(lb, a) && !_em_user_bound_finite(ub, a) &&
+            !isfinite(h) && (kind === :log ? 0 <= l <= EPSILON : !isfinite(l))
+        free && push!(unlimited, a)
+        (free || limited) && push!(candidates, a => kind === :log ? :mul : :add)
     end
-    pairs = NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
+    sort!(candidates; by = c -> !(first(c) in unlimited))
     for re in re_order
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam in (:normal, :mvnormal) || continue
-        (re in excluded || pinned(re)) && continue
+        (re in excluded || pinned(re) || any(p -> p.re === re, pairs)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         ri === nothing && continue
@@ -3050,11 +3133,12 @@ nested sums and products of `exp` count as one sum.
         for k in ks
             for (a, mode) in candidates
                 (any(p -> p.fe === a, pairs) || any(p -> p.fe === a, found)) && continue
-                np = mode === :add ? count_all(l -> _cs_count_pairs(l, a, re, k)) :
-                    count_all(l -> _cs_count_mul_pairs(l, a, re, k, sums))
+                ls = lines_for(a, re, k)
+                np = mode === :add ? count_all(l -> _cs_count_pairs(l, a, re, k), ls) :
+                    count_all(l -> _cs_count_mul_pairs(l, a, re, k, sums), ls)
                 np >= 1 || continue
-                np == count_all(l -> _cs_count_sym(l, a)) || continue
-                np == count_all(l -> _cs_count_term(l, re, k)) || continue
+                np == count_all(l -> _cs_count_sym(l, a), ls) || continue
+                np == count_all(l -> _cs_count_term(l, re, k), ls) || continue
                 push!(found, (fe = a, re = re, k = k, mode = mode))
                 break                    # next component
             end
@@ -3067,16 +3151,17 @@ nested sums and products of `exp` count as one sum.
     for re in re_order
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam === :lognormal || continue
-        (re in excluded || pinned(re)) && continue
+        (re in excluded || pinned(re) || any(p -> p.re === re, pairs)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         (ri === nothing || !rc.is_scalar[ri]) && continue
-        for (a, _) in candidates
-            any(p -> p.fe === a, pairs) && continue
-            np = count_all(l -> _cs_count_prod_pairs(l, a, re))
+        for (a, mode) in candidates
+            (any(p -> p.fe === a, pairs) || (mode === :add && !(a in unlimited))) && continue
+            ls = lines_for(a, re, 0)
+            np = count_all(l -> _cs_count_prod_pairs(l, a, re), ls)
             np >= 1 || continue
-            np == count_all(l -> _cs_count_sym(l, a)) || continue
-            np == count_all(l -> _cs_count_term(l, re, 0)) || continue
+            np == count_all(l -> _cs_count_sym(l, a), ls) || continue
+            np == count_all(l -> _cs_count_term(l, re, 0), ls) || continue
             push!(pairs, (fe = a, re = re, k = 0, mode = :lnmul))
             break
         end
@@ -3230,7 +3315,7 @@ _cs_groups(pairs) = [filter(p -> p.re === re, pairs) for re in unique(p.re for p
 # the update of the prior mean of an effect has no likelihood weights). Empty when
 # there is nothing to average. `draws(bi)` iterates the draws of a batch, `ws(bi)` gives their
 # weights (nothing: no draws).
-function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, draws::F, ws::G; prior = nothing, lik = true) where {F, G}
+function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, draws::F, ws::G; lik = true, kw...) where {F, G}
     re, lnm, d = first(ps).re, first(ps).mode === :lnmul, length(ps)
     ri = findfirst(==(re), re_names)
     dists = _re_dists_by_batch(dm, θu, cache, re)
@@ -3262,53 +3347,88 @@ function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, dra
             end
         end
     end
-    priors = get_priors(get_fixed(get_model(dm)))
-    if prior !== nothing && any(p -> !(getfield(priors, p.fe) isa Priorless), ps)
-        # SAEMMAP/MCEMMAP: the prior of the shifted fixed effect changes along the ridge, so δ
-        # maximizes the RE prior term plus the log-prior; δ = 0 at the EM fixed point still
+    lim = _cs_limits(ps, dm, θu; kw...)
+    if lim !== nothing
         if plain
             n == 0 && return Float64[]
             P1 = inv(Symmetric(first(m for mb in moms for m in mb)[2]))
-            return _cs_prior_shift(ps, θu, prior, n .* Matrix(P1), P1 * N, γ)
+            return _cs_prior_shift(ps, θu, lim.prior, n .* Matrix(P1), P1 * N, γ; lim.lo, lim.hi)
         end
-        return all(iszero, D) ? Float64[] : _cs_prior_shift(ps, θu, prior, D, N, γ)
+        return all(iszero, D) ? Float64[] : _cs_prior_shift(ps, θu, lim.prior, D, N, γ; lim.lo, lim.hi)
     end
     plain && return n == 0 ? Float64[] : γ .* N ./ n
     return all(iszero, D) ? Float64[] : D \ (γ .* N)
 end
 
-# argmax_δ N'δ - δ'Dδ/2 + log p(θ(δ)), θ(δ) the parameters with the paired fixed effects shifted
-# (`prior` returns -log p); Newton from the prior-free shift D \ N, with backtracking.
-function _cs_prior_shift(ps, θu, prior, D, N, γ)
-    function θ_of(δ)
-        θ = ComponentArray(eltype(δ).(collect(θu)), getaxes(θu))
-        for (p, d) in zip(ps, δ)
-            v = getproperty(θu, p.fe)
-            setproperty!(θ, p.fe, p.mode === :add ? v + d : v * exp(d))
-        end
-        return θ
+# What a shift of the fixed effects in `ps` has to respect: `prior`, -log prior (SAEMMAP, MCEMMAP) plus penalty, which
+# changes along the ridge, and the range lo <= δ <= hi in which the fixed effects stay inside `bounds`
+# (lb and ub on the transformed scale). `nothing` if there is nothing to respect.
+function _cs_limits(ps, dm::DataModel, θu; prior = nothing, penalty = NamedTuple(), bounds = nothing)
+    fe = get_fixed(get_model(dm))
+    has_prior = prior !== nothing && any(p -> !(getfield(get_priors(fe), p.fe) isa Priorless), ps)
+    has_penalty = any(p -> haskey(penalty, p.fe), ps)
+    ranges = [bounds === nothing ? (-Inf, Inf) : _cs_range(p, fe, θu, bounds) for p in ps]
+    (has_prior || has_penalty || any(r -> any(isfinite, r), ranges)) || return nothing
+    neg(θ) = (has_prior ? prior(θ) : 0) + (has_penalty ? _penalty_value(θ, penalty) : 0)
+    return (; prior = neg, lo = first.(ranges), hi = last.(ranges))
+end
+
+function _cs_range(p, fe, θu, bounds)
+    j = max(get(p, :i, 0), 1)
+    x, l, h = getproperty(θu, p.fe)[j], getproperty(bounds.lb, p.fe)[j], getproperty(bounds.ub, p.fe)[j]
+    scale = only(s for s in get_transform(fe).specs if s.name === p.fe).kind
+    if p.mode in (:mul, :lnmul)
+        scale === :log || return (-Inf, Inf)
+        lo, hi = l - log(x), h - log(x)
+    else
+        # at most 90 % of the way to the end of a log or logit scale, which is at infinity there
+        a, b = _scale_domain(fe, p.fe, j)
+        lo = isfinite(l) ? _scalar_inverse(scale, l) - x : 0.9 * (a - x)
+        hi = isfinite(h) ? _scalar_inverse(scale, h) - x : 0.9 * (b - x)
     end
+    return (min(lo, 0.0), max(hi, 0.0))
+end
+
+# argmax_δ N'δ - δ'Dδ/2 + log p(θ(δ)) in the box lo <= δ <= hi, θ(δ) the parameters with the fixed effects of
+# `ps` shifted (`prior` returns -log p); Newton from the prior-free shift D \ N, with backtracking. A
+# coordinate at its bound stays there while its step points outward, and the others still move. The gradient at
+# δ = 0 is that of the log-likelihood plus log p, so the step is zero where the usual updates under the bounds are stationary.
+function _cs_prior_shift(ps, θu, prior, D, N, γ; lo = fill(-Inf, length(N)), hi = fill(Inf, length(N)), solve::S = \) where {S}
+    θ_of(δ) = _cs_slope_step!(ComponentArray(eltype(δ).(collect(θu)), getaxes(θu)), (; cols = ps), δ)
     F(δ) = dot(N, δ) - dot(δ, D * δ) / 2 - prior(θ_of(δ))
+    outward(δ, s) = ((δ .<= lo) .& (s .< 0)) .| ((δ .>= hi) .& (s .> 0))
     function climb(δ)
         for _ in 1:50
             g = ForwardDiff.gradient(F, δ)
             H = ForwardDiff.hessian(F, δ)
             (all(isfinite, g) && all(isfinite, H)) || break
-            # Newton where F is concave, else a D-preconditioned gradient step
-            step = isposdef(Symmetric(-H)) ? -(Symmetric(H) \ g) : D \ g
-            f0, t = F(δ), 1.0
-            while !(F(δ + t * step) >= f0) && t > 1.0e-10
+            free, step = .!outward(δ, g), zeros(length(δ))
+            while any(free)
+                # Newton where F is concave, else a D-preconditioned gradient step
+                Hf, gf = H[free, free], g[free]
+                step[free] = isposdef(Symmetric(-Hf)) ? -solve(Symmetric(Hf), gf) : solve(D[free, free], gf)
+                out = free .& outward(δ, step)
+                any(out) || break
+                free .&= .!out
+                step .= 0
+            end
+            # up to the first bound
+            room = [s > 0 ? (h - d) / s : s < 0 ? (l - d) / s : Inf for (d, s, l, h) in zip(δ, step, lo, hi)]
+            at(t) = [t >= r ? (s > 0 ? h : l) : d + t * s for (d, s, l, h, r) in zip(δ, step, lo, hi, room)]
+            f0, t0 = F(δ), min(1.0, minimum(room))
+            t = t0
+            while !(F(at(t)) >= f0) && t > 1.0e-10 * t0
                 t /= 2
             end
-            t > 1.0e-10 || break
-            δ = δ + t * step
+            t > 1.0e-10 * t0 || break
+            δ = at(t)
             maximum(abs, t * step) < 1.0e-12 && break
         end
         return δ
     end
     # A prior that is not log-concave can give several maxima, and lower values on the way to the best one.
     none = zeros(length(N))
-    steps = [γ .* climb(δ) for δ in (D \ N, none) if isfinite(F(δ))]
+    steps = [γ .* climb(δ) for δ in (clamp.(solve(D, N), lo, hi), none) if isfinite(F(δ))]
     return argmax(δ -> (f = F(δ); isnan(f) ? oftype(f, -Inf) : f), push!(steps, none))
 end
 
@@ -3322,15 +3442,16 @@ For a log-normal η that enters as `a * η` the shift acts on log η.
 function _saem_center!(
         pairs, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
         sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1, stats = nothing;
-        prior = nothing
+        prior = nothing, penalty = NamedTuple(), bounds = nothing
     )
     θn = copy(θu)
     # the RE prior term of each batch carries its batch weight
     # (the prior shift needs the chain mean: per-chain weights then sum to the batch weight)
-    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])) / (prior === nothing ? 1 : n_chains), n_chains)
+    nc = prior === nothing && !any(p -> haskey(penalty, p.fe), pairs) ? 1 : n_chains
+    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])) / nc, n_chains)
     draws(bi) = view(b_chains[bi], 1:n_chains)
     # SA step γ: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
-    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, γ, draws, ws; prior))
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, γ, draws, ws; prior, penalty, bounds))
         lnm = p.mode === :lnmul      # the shift acts on log η
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
         (isfinite(δ) && δ != 0) || continue
@@ -3404,7 +3525,7 @@ function _saem_level_pairs(
             n == count_all(l -> _cs_count_sym(l, a)) == count_all(l -> _cs_count_term(l, re, k)) || continue
         end
         any(p -> p.re === re && p.k == k, pairs) || any(p -> p.re === re, center_pairs) || haskey(penalty, a) ||
-            (mode === :add && isfinite(getproperty(lower, a))) || isfinite(getproperty(upper, a)) ||
+            getproperty(lower, a) > (mode === :mul ? EPSILON : -Inf) || isfinite(getproperty(upper, a)) ||
             _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a) || push!(pairs, (; fe = a, with, kw, re, k, mode))
     end
     # a vector effect only when all its components are paired, and in the same way
@@ -3488,7 +3609,7 @@ end
 const _CS_COVARIATE_FUNS = (:+, :-, :*, :/, :^, :log, :log2, :log10, :log1p, :exp, :sqrt, :abs, :min, :max, :(==), :(!=), :<, :>, :<=, :>=)
 
 # Value of an expression of constant covariates and numbers for one individual, NaN for every other expression.
-function _cs_covariate_value(ex, cov::NamedTuple)
+function _cs_covariate_value(ex, cov)
     v = if ex isa Symbol
         get(cov, ex, NaN)
     elseif Meta.isexpr(ex, :., 2) && ex.args[1] isa Symbol && ex.args[2] isa QuoteNode && haskey(cov, ex.args[1])
@@ -3537,8 +3658,8 @@ end
 # Per random effect the columns of the regression: coefficients (`:slope`), centered fixed effects (modes of
 # `center_pairs`) and means in its distribution (`:mean`, entry `i` of a vector). `x`: the values per individual.
 function _saem_slope_terms(
-        dm::DataModel, free_names, center_pairs; penalty = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing, constants_re = NamedTuple(), skip_res = (), on::Bool = true, label = "SAEM"
+        dm::DataModel, free_names, center_pairs; extra_objective = nothing,
+        constants_re = NamedTuple(), skip_res = (), on::Bool = true, label = "SAEM"
     )
     Col = @NamedTuple{fe::Symbol, i::Int, k::Int, mode::Symbol, x::Vector{Float64}}
     terms = @NamedTuple{re::Symbol, lnm::Bool, cols::Vector{Col}}[]
@@ -3550,17 +3671,14 @@ function _saem_slope_terms(
     excluded = Set{Symbol}(skip_res)
     de = model.de
     if de !== nothing
-        de.prede !== nothing && append!(lines, de.prede.meta.lines)
+        de.prede !== nothing && prepend!(lines, de.prede.meta.lines)
         de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
         de.initial !== nothing && union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
     end
-    θ0, (lower, upper) = get_θ0_untransformed(fe), get_bounds_untransformed(fe)
-    unscaled = Set(s.name for s in get_transform(fe).specs if s.kind === :identity && s.mask === nothing)
-    unbounded(a) = a in free_names && a in unscaled && !haskey(penalty, a) &&
-        !any(isfinite, getproperty(lower, a)) && !any(isfinite, getproperty(upper, a)) &&
-        !_em_user_bound_finite(lb, a) && !_em_user_bound_finite(ub, a)
+    θ0 = get_θ0_untransformed(fe)
+    movable = Set(s.name for s in get_transform(fe).specs if s.name in free_names && s.mask === nothing && (s.kind in (:identity, :log) || _is_logit_scale(s.kind)))
     in_dists = Set{Symbol}(s for (_, syms) in Base.pairs(get_re_syms(get_random(model))) for s in syms)
-    coefs = [b for b in free_names if !(b in excluded) && !(b in in_dists) && getproperty(θ0, b) isa Real && unbounded(b)]
+    coefs = [b for b in free_names if !(b in excluded) && !(b in in_dists) && getproperty(θ0, b) isa Real && b in movable]
     isempty(coefs) && return terms
     q2 = _partition_q1_q2_names(model, collect(Symbol, free_names)).q2
     family, exprs = _saem_re_family_map(dm), get_re_dist_exprs(get_random(model))
@@ -3568,9 +3686,19 @@ function _saem_slope_terms(
     fam(re) = hasproperty(family, re) ? getproperty(family, re) : :unsupported
     lognormals = [re for (ri, re) in enumerate(names) if fam(re) === :lognormal && rc.is_scalar[ri]]
     own = Set{Symbol}((keys(get_helper_funs(model))..., keys(get_model_funs(model))...))     # a helper can be called `max`
-    lines = [_cs_normal_form(_cs_slope_form(_rename_helper_calls(l, own), coefs, lognormals)) for l in lines]
-    count_all(f) = sum(f, lines; init = 0)
+    lines, defs = _cs_unfold(model, lines, excluded)
+    unnamed = Any[_cs_slope_form(_rename_helper_calls(l, own), coefs, lognormals) for l in lines]
+    lines = map(_cs_normal_form, unnamed)
+    count_all(f, ls = lines) = sum(f, ls; init = 0)
     inds, ids = get_individuals(dm), get_ind_level_ids(rc)
+    # constant covariates, and names for expressions of them
+    covs = map(inds) do ind
+        cov = Dict{Symbol, Any}(Base.pairs(get_const_cov(ind)))
+        for l in unnamed
+            Meta.isexpr(l, :(=), 2) && l.args[1] in defs && (cov[l.args[1]] = _cs_covariate_value(l.args[2], cov))
+        end
+        cov
+    end
     # the mean of component k in the distribution, if it is a parameter of its own
     function mean_column(re, k, dim)
         args = getproperty(exprs, re).args
@@ -3578,7 +3706,7 @@ function _saem_slope_terms(
         i = k > 0 && m isa Symbol ? k : 0
         Meta.isexpr(m, :vect) && k > 0 && (m = k <= length(m.args) ? m.args[k] : nothing)
         # likelihood weights do not enter the update of a mean
-        (m isa Symbol && m in q2 && unbounded(m) && get_likelihood_weights(dm) === nothing) || return nothing
+        (m isa Symbol && m in q2 && m in movable && get_likelihood_weights(dm) === nothing) || return nothing
         p = getproperty(θ0, m)
         (i > 0 ? length(p) == dim && p isa AbstractVector : p isa Real) || return nothing
         sum(r -> _cs_count_sym(getproperty(exprs, r), m), names) == 1 || return nothing
@@ -3593,10 +3721,13 @@ function _saem_slope_terms(
         first(ks) == 0 || count_all(l -> _cs_count_sym(l, re)) == sum(uses) || continue
         cols = Col[]
         for (n, k) in zip(uses, ks), b in coefs
-            any(c -> c.fe === b, cols) && continue
-            gs = foldl((o, l) -> _cs_slope_factors!(o, l, b, re, k), lines; init = Any[])
-            (n >= 1 && n == length(gs) == count_all(l -> _cs_count_sym(l, b))) || continue
-            xs = [[_cs_covariate_value(g, get_const_cov(ind)) for ind in inds] for g in gs]
+            (n >= 1 && !any(c -> c.fe === b, cols)) || continue
+            ls = _cs_inline(unnamed, defs, b, re, k)
+            ls = ls === unnamed ? lines : map(_cs_normal_form, ls)
+            gs = foldl((o, l) -> _cs_slope_factors!(o, l, b, re, k), ls; init = Any[])
+            n = count_all(l -> _cs_count_term(l, re, k), ls)
+            (n >= 1 && n == length(gs) == count_all(l -> _cs_count_sym(l, b), ls)) || continue
+            xs = [[_cs_covariate_value(g, cov) for cov in covs] for g in gs]
             all(isfinite, first(xs)) && allequal(xs) || continue
             x, level = first(xs), Dict{Int, Float64}()
             all(get!(level, id, x[i]) == x[i] for i in eachindex(inds) for id in ids[i][ri]) || continue
@@ -3615,8 +3746,14 @@ function _saem_slope_terms(
     return terms
 end
 
-# The generalized least squares fit δ, one value per column (see the section comment).
-function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, draws::F, ws::G) where {F, G}
+# A x = v without a step along directions that change nothing (collinear covariates).
+function _cs_least_squares(A, v)
+    s = [a != 0 ? sqrt(abs(a)) : 1.0 for a in diag(A)]
+    return (pinv(A ./ s ./ s'; rtol = 1.0e-10) * (v ./ s)) ./ s
+end
+
+# The generalized least squares fit δ, one value per column (see the section comment), times γ.
+function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, draws::F, ws::G; γ = 1, kw...) where {F, G}
     ri, q = findfirst(==(t.re), re_names), length(t.cols)
     dists = _re_dists_by_batch(dm, θu, cache, t.re)
     A, v = zeros(q, q), zeros(q)
@@ -3642,15 +3779,15 @@ function _cs_slope_shift(t, dm::DataModel, batch_infos, θu, cache, re_names, dr
         end
     end
     (all(isfinite, A) && all(isfinite, v)) || return zeros(q)
-    s = [a > 0 ? sqrt(a) : 1.0 for a in diag(A)]
-    # collinear covariates: no step along directions that change nothing
-    return (pinv(A ./ s ./ s'; rtol = 1.0e-10) * (v ./ s)) ./ s
+    lim = _cs_limits(t.cols, dm, θu; kw...)
+    lim === nothing && return γ .* _cs_least_squares(A, v)
+    return _cs_prior_shift(t.cols, θu, lim.prior, A, v, γ; lim.lo, lim.hi, solve = _cs_least_squares)
 end
 
 function _cs_slope_step!(θn, t, δ)
     for (c, d) in zip(t.cols, δ)
         p = getproperty(θn, c.fe)
-        if c.i > 0
+        if get(c, :i, 0) > 0
             p[c.i] += d
         else
             setproperty!(θn, c.fe, c.mode in (:mul, :lnmul) ? p * exp(d) : p + d)
@@ -3666,13 +3803,16 @@ end
 
 function _saem_center_slopes!(
         terms, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
-        sample_store, cache, re_names, n_chains::Int, γ::Real, stats
+        sample_store, cache, re_names, n_chains::Int, γ::Real, stats;
+        prior = nothing, penalty = NamedTuple(), bounds = nothing
     )
     θn = copy(θu)
-    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])), n_chains)
+    # as in `_saem_center!`
+    nc = prior === nothing && !any(c -> haskey(penalty, c.fe), c for t in terms for c in t.cols) ? 1 : n_chains
+    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])) / nc, n_chains)
     draws(bi) = view(b_chains[bi], 1:n_chains)
     for t in terms
-        δ = γ .* _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws; γ, prior, penalty, bounds)
         all(iszero, δ) && continue
         _cs_slope_step!(θn, t, δ)
         ri, ks = findfirst(==(t.re), re_names), unique(c.k for c in t.cols)
@@ -3705,7 +3845,8 @@ end
 
 # MCEM counterpart.
 function _mcem_center_slopes!(
-        terms, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names
+        terms, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names;
+        kw...
     )
     θn = copy(θu)
     function ws(bi)
@@ -3716,7 +3857,7 @@ function _mcem_center_slopes!(
     end
     draws(bi) = eachcol(samples_by_batch[bi])
     for t in terms
-        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws)
+        δ = _cs_slope_shift(t, dm, batch_infos, θn, cache, re_names, draws, ws; kw...)
         all(iszero, δ) && continue
         _cs_slope_step!(θn, t, δ)
         ri = findfirst(==(t.re), re_names)
@@ -7761,7 +7902,7 @@ end
     center_pairs = _saem_detect_centering_pairs(
         dm, base_free_names; lognormal = true, penalty = penalty, extra_objective = extra_objective,
         lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
-        sums = _em_nested_sums(method)
+        sums = _em_nested_sums(method), limited = true
     )
     level_pairs = _saem_level_pairs(
         dm, base_free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
@@ -7769,9 +7910,9 @@ end
         map_fit = _is_em_map(method), on = _level_shift(method.saem.sampler)
     )
     slope_terms = _saem_slope_terms(
-        dm, base_free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
-        on = method.saem.suffstats === nothing && !_is_em_map(method) && isempty(method.saem.anneal_to_fixed)
+        dm, base_free_names, center_pairs; extra_objective = extra_objective,
+        constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
+        on = method.saem.suffstats === nothing && isempty(method.saem.anneal_to_fixed)
     )
     cf_targets = _em_closed_form_targets(_cf_cfg)
     _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
@@ -8720,7 +8861,7 @@ end
                 center_pairs, θu_new, dm, batch_infos, b_current, b_chains,
                 last_chain_params, sample_store, const_cache,
                 ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state;
-                prior = prior_term
+                prior = prior_term, penalty, bounds = fit_bounds
             )
             θu_new, builtin_stats_state = _saem_center_levels!(
                 level_pairs, θu_new, dm, batch_infos, b_current, b_chains, last_chain_params, sample_store,
@@ -8728,7 +8869,8 @@ end
             )
             θu_new, builtin_stats_state = _saem_center_slopes!(
                 slope_terms, θu_new, dm, batch_infos, b_current, b_chains, last_chain_params, sample_store,
-                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state;
+                prior = prior_term, penalty, bounds = fit_bounds
             )
             θt_full = transform(θu_new)
             for name in base_free_names

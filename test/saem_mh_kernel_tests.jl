@@ -718,7 +718,7 @@ end
         (:η, [(:b, 0, :slope), (:a, 0, :mean)]), (:l, [(:p, 0, :slope), (:m, 0, :mean)]), (:e, [(:d, 1, :slope), (:f, 2, :slope)]),
     ]
     @test ts[1].cols[1].x ≈ log.(w ./ 70) && ts[3].cols[1].x ≈ -u
-    @test [t.re for t in terms(dm; penalty = (; b = 1.0), constants_re = (; e = Dict(1 => zeros(2))))] == [:l]
+    @test [t.re for t in terms(dm; constants_re = (; e = Dict(1 => zeros(2))))] == [:η, :l]
     @test isempty(terms(dm; extra_objective = θ -> 0.0))
 
     factors(ex, b = :b) = NoLimits._cs_slope_factors!(Any[], NoLimits._cs_normal_form(NoLimits._cs_slope_form(ex, [b], Symbol[])), b, :η, 0)
@@ -806,6 +806,111 @@ end
         θ = NoLimits.get_params(fit_model(dm, method; rng = Xoshiro(2)); scale = :untransformed)
         @test abs(θ.b - b_ls) < 0.02
     end
+    # A penalty enters the size of the step, and a bound stops it.
+    par(m; kw...) = NoLimits.get_params(fit_model(dm, m; rng = Xoshiro(2), kw...); scale = :untransformed)
+    for kw in ((; penalty = (; b = 100.0)), (;))
+        ub = isempty(kw) ? (; b = 0.5) : nothing
+        ml = par(NoLimits.Laplace(; ub); kw...)
+        for method in (NoLimits.SAEM(; ub, progress = false), NoLimits.MCEM(; ub, maxiters = 30, progress = false))
+            θ = par(method; kw...)
+            @test θ.b ≈ ml.b atol = 0.02
+            @test θ.a ≈ ml.a atol = 0.15
+        end
+    end
+end
+
+@testset "SAEM/MCEM centering: names, blocks, scales, bounds, penalty" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            m = RealNumber(1.2, scale = :log)
+            b = RealNumber(0.1, prior = Normal(0.0, 0.05))
+            p = RealNumber(0.2, scale = :log)
+            q = RealNumber(0.3, scale = :logit)
+            r = RealNumber(0.0, lower = -1.0, upper = 0.05)
+            h = RealNumber(0.1)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate(constant_on = :ID)
+            x = ConstantCovariate(constant_on = :ID)
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Normal(0.0, 0.5); column = :ID)
+            η2 = RandomEffect(Normal(0.0, 0.5); column = :ID)
+            η3 = RandomEffect(LogNormal(0.0, 0.4); column = :ID)
+            η4 = RandomEffect(Normal(0.0, 0.5); column = :ID)
+        end
+        @formulas begin
+            lw = log(w / 70)
+            eff = b * lw
+            tv = a + eff
+            v = exp(tv + r * x + η1)
+            tcl = m * (w / 70)^p
+            cl = tcl * exp(η2)
+            g = let s1 = q * x
+                s2 = exp(s1)
+                s2 * η3
+            end
+            o1 = let u = h * x
+                u + η4
+            end
+            o2 = let u = 1.0
+                u * t
+            end
+            y ~ Normal(v + cl * t / v + g + o1 + o2, σ)
+        end
+    end
+    n = 8
+    w, x = 70 .+ 10 .* randn(Xoshiro(1), n), randn(Xoshiro(2), n)
+    id = repeat(1:n; inner = 3)
+    df = DataFrame(ID = id, t = repeat([0.0, 1.0, 2.0], n), w = w[id], x = x[id], y = randn(Xoshiro(4), 3n))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    fe = NoLimits.get_fixed(model)
+    free = collect(Symbol, NoLimits.get_names(fe))
+    pairs = NoLimits._saem_detect_centering_pairs(dm, free; lognormal = true, limited = true)
+    @test [(p.fe, p.re, p.mode) for p in pairs] == [(:a, :η1, :add), (:m, :η2, :mul)]
+    ts = NoLimits._saem_slope_terms(dm, free, pairs)
+    # the name `u` is assigned twice, so `h` is left out
+    @test [(t.re, [(c.fe, c.mode) for c in t.cols]) for t in ts] == [
+        (:η1, [(:b, :slope), (:r, :slope), (:a, :add)]), (:η2, [(:p, :slope), (:m, :mul)]), (:η3, [(:q, :slope)]),
+    ]
+    @test ts[1].cols[1].x ≈ log.(w ./ 70) && ts[3].cols[1].x ≈ x
+
+    θ, cache = NoLimits.get_θ0_untransformed(fe), NoLimits.build_ll_cache(dm)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    names = collect(Symbol, NoLimits.get_re_names(NoLimits.get_random(model)))
+    ll(θ, b) = [
+        NoLimits._loglikelihood_individual(dm, i, θ, NoLimits._build_eta_ind(dm, i, info, z, cc, θ), cache)
+            for (bi, info) in enumerate(infos) for i in NoLimits.get_inds(info) for z in eachcol(b[bi])
+    ]
+    none = Any[nothing for _ in infos]
+    lb, ub = NoLimits.get_bounds_transformed(fe)
+    plain = penalized = nothing
+    for kw in ((;), (; penalty = (; b = 200.0)), (; prior = θ -> -logpdf(Normal(0.0, 0.05), θ.b)))
+        b = [exp.(randn(Xoshiro(bi), NoLimits.get_n_b(info), 5) ./ 3) for (bi, info) in enumerate(infos)]
+        # draws with an effect that keeps `p` and `q` inside their scales
+        foreach(bi -> (b[bi][2, :] .+= 1.5 * log(w[bi] / 70); b[bi][3, :] .*= exp(0.3 * x[bi])), eachindex(b))
+        lim = (; kw..., bounds = (; lb, ub))
+        step(θ) = NoLimits._mcem_center_slopes!(ts, θ, dm, infos, b, nothing, nothing, none, cache, names; lim...)
+        before = ll(θ, b)
+        θn = step(θ)
+        @test ll(θn, b) ≈ before
+        @test all(k -> getproperty(θn, k) != getproperty(θ, k), (:a, :b, :m, :p, :q)) && θn.h == θ.h
+        @test -1 <= θn.r <= 0.05 && θn.p > 0 && 0 < θn.q < 1
+        @test step(θn) ≈ θn rtol = 1.0e-6
+        # 200 b² is the negative log density of Normal(0, 0.05)
+        plain === nothing ? (plain = θn) : @test abs(θn.b) < abs(plain.b)
+        isempty(kw) || (haskey(kw, :penalty) ? (penalized = θn) : @test penalized ≈ θn)
+    end
+
+    # Maximum in a box: the first coordinate stops at its bound, the second takes the best value given that.
+    box(N, hi) = NoLimits._cs_prior_shift([(; fe = :a, mode = :add), (; fe = :b, mode = :add)], ComponentArray(a = 0.0, b = 0.0), _ -> 0.0, [2.0 1.0; 1.0 2.0], N, 1; hi)
+    @test box([3.0, 0.0], [Inf, Inf]) ≈ [2.0, -1.0]
+    @test box([3.0, 0.0], [0.5, Inf]) ≈ [0.5, -0.25]
+    @test box([3.0, 2.0], [0.0, Inf]) ≈ [0.0, 1.0]
+    @test box([3.0, 0.0], [0.0, Inf]) == [0.0, 0.0]
 end
 
 @testset "SAEM/MCEM Laplace finish" begin

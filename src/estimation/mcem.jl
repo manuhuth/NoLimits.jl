@@ -934,7 +934,7 @@ end
 # level in the bijected space, which is the identity for the Normal/MvNormal REs paired here.
 function _mcem_center!(
         pairs, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch,
-        proposal_blocks, last_params, const_cache, cache, re_names; prior = nothing
+        proposal_blocks, last_params, const_cache, cache, re_names; kw...
     )
     θn = copy(θu)
     # (IS-)weights of the draws; the RE prior term of each batch carries its batch weight
@@ -945,7 +945,7 @@ function _mcem_center!(
             fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
     end
     draws(bi) = eachcol(samples_by_batch[bi])
-    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, 1, draws, ws; prior))
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, 1, draws, ws; kw...))
         ri = findfirst(==(p.re), re_names)
         lnm = p.mode === :lnmul
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
@@ -1930,7 +1930,7 @@ function _fit_model(
         dm, free_names; lognormal = true, penalty = penalty,
         extra_objective = extra_objective, lb = user_lb, ub = user_ub,
         constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm),
-        sums = _em_nested_sums(method)
+        sums = _em_nested_sums(method), limited = true
     )
     level_pairs = _saem_level_pairs(
         dm, free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
@@ -1938,9 +1938,8 @@ function _fit_model(
         map_fit = _is_em_map(method), on = _level_shift(_mcem_sampler(method.e_step))
     )
     slope_terms = _saem_slope_terms(
-        dm, free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub, constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm),
-        on = !_is_em_map(method), label = "MCEM"
+        dm, free_names, center_pairs; extra_objective = extra_objective,
+        constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm), label = "MCEM"
     )
     # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
     cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]
@@ -2391,7 +2390,7 @@ function _fit_model(
             θu_new = _mcem_center!(
                 center_pairs, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params,
-                const_cache, ll_cache_single, re_names; prior = prior_term
+                const_cache, ll_cache_single, re_names; prior = prior_term, penalty, bounds = fit_bounds
             )
             θu_new = _mcem_center_levels!(
                 level_pairs, θu_new, dm, batch_infos, samples_by_batch,
@@ -2399,7 +2398,8 @@ function _fit_model(
             )
             θu_new = _mcem_center_slopes!(
                 slope_terms, θu_new, dm, batch_infos, samples_by_batch,
-                use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names
+                use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params, ll_cache_single, re_names;
+                prior = prior_term, penalty, bounds = fit_bounds
             )
         end
 
