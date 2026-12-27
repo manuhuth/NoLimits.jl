@@ -85,7 +85,7 @@
   with occasions, where it uses the same split of the random effects as the fit (#753).
 - `GHQuadrature` gives the mean of a random effect that the model exponentiates (`cl = exp(η)`,
   `η ~ Normal(tcl, ω)`) the step size of a parameter on the log scale, so that one step no longer moves
-  it by its own value. Fits take less time and can end at other points.
+  it by its own value. Fits can end at other points.
 - New option `Laplace(second_start = true)`, off by default: a fit that did not converge is repeated
   once from a moved start, and the fit with the lower objective is returned.
   `get_notes(res).second_start` describes both fits.
