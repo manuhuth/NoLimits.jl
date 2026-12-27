@@ -256,10 +256,10 @@ function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
         c.B .+= (yθ * yθ') ./ sy .- (Bs * Bs') ./ sBs
         c.n_updates += 1
     end
-    # Without positive definiteness (rounding) no later M-step could use it: start again. A solve whose
-    # trial points give no usable pair is locked in by the approximation (up to 1e88 after a far first
-    # trial point) and could never correct it.
-    if (c.guard && !(all(isfinite, c.B) && isposdef(Symmetric(c.B)))) || (length(c.zs) > 1 && c.n_updates == before)
+    # Without positive definiteness (rounding) no later M-step could use it: start again. The same if the solve
+    # hardly moved: the approximation (up to 1e88 after a far first trial point) has locked it in, and over such
+    # steps no difference of the gradients can correct it.
+    if (c.guard && !(all(isfinite, c.B) && isposdef(Symmetric(c.B)))) || (length(c.zs) > 1 && c.n_updates == before && longest < 1.0e-8)
         c.B, c.n_updates = zeros(0, 0), 0
     end
     empty!(c.zs)

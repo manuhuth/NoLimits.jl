@@ -577,7 +577,7 @@
 
 - The numeric M-step of MCEM could stay at its first result without a message. A far trial point in the first M-step
   spoiled the curvature that is carried to the next M-steps, so that the optimizer did not move any more. For example,
-  the residual SD stayed near its start value. The curvature is now dropped when an M-step gains nothing from it.
+  the residual SD stayed near its start value. The curvature is now dropped when the optimizer hardly moves with it.
 - `SAEM` and `MCEM`: the observed information of the score check and of `compute_uq` had a large Monte Carlo
   error for a covariate coefficient in `@formulas` when the data were precise. The coefficient is now
   shifted into the random effect there, as the fixed effect in `a + η` was before. The `converged` flag and the
