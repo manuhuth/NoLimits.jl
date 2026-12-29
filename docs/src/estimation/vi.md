@@ -27,7 +27,7 @@ The following conditions must hold to use `VI`:
 - `penalty` is not supported.
 - `DiscreteTransitionMatrix` and `ContinuousTransitionMatrix` parameters must be held in `constants`, unless their prior is a user-defined distribution on transition matrices.
 
-`VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`, are not enforced; `VI` warns when the prior extends beyond them, and for every eigenvalue bound.
+`VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix` and `sd_lower`/`sd_upper` of a `RealSDCorrelationMatrix`, are not enforced; `VI` warns when the prior extends beyond them, and for every bound on an eigenvalue or standard deviation. `fix_sds` is not supported.
 
 ## Basic Usage (Fixed Effects)
 

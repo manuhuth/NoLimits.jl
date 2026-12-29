@@ -22,7 +22,7 @@ Base.rand(rng::Random.AbstractRNG, ::Flat) = rand(rng)
 Distributions.logpdf(::Flat, x::Real) = zero(x)
 
 export AbstractParameterBlock
-export RealNumber, RealVector, RealPSDMatrix, RealLiePSDMatrix, RealDiagonalMatrix,
+export RealNumber, RealVector, RealPSDMatrix, RealLiePSDMatrix, RealSDCorrelationMatrix, RealDiagonalMatrix,
     NNParameters, NPFParameter, SoftTreeParameters, SplineParameters
 export ProbabilityVector, DiscreteTransitionMatrix, ContinuousTransitionMatrix
 export Priorless
@@ -125,8 +125,8 @@ struct Priorless end
 Abstract base type for all parameter block types used in `@fixedEffects`.
 
 Concrete subtypes: [`RealNumber`](@ref), [`RealVector`](@ref),
-[`RealPSDMatrix`](@ref), [`RealLiePSDMatrix`](@ref), [`RealDiagonalMatrix`](@ref),
-[`ProbabilityVector`](@ref), [`DiscreteTransitionMatrix`](@ref),
+[`RealPSDMatrix`](@ref), [`RealLiePSDMatrix`](@ref), [`RealSDCorrelationMatrix`](@ref),
+[`RealDiagonalMatrix`](@ref), [`ProbabilityVector`](@ref), [`DiscreteTransitionMatrix`](@ref),
 [`ContinuousTransitionMatrix`](@ref), [`NNParameters`](@ref),
 [`SoftTreeParameters`](@ref), [`SplineParameters`](@ref),
 [`NPFParameter`](@ref).
@@ -312,7 +312,7 @@ function RealVector(
 end
 
 """
-    RealPSDMatrix(value; name, scale, prior, calculate_se) -> RealPSDMatrix
+    RealPSDMatrix(value; name, scale, sinh_width, prior, calculate_se) -> RealPSDMatrix
 
 A symmetric positive semi-definite (PSD) matrix parameter block, typically used
 to parameterize covariance matrices of random-effect distributions.
@@ -326,7 +326,11 @@ automatically satisfied.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :cholesky`: reparameterization. Must be one of `PSD_SCALES`
-  (`:cholesky`, `:expm`).
+  (`:cholesky`, `:cholesky_sinh`, `:expm`).
+- `sinh_width::Real = 0.1`: only for `:cholesky_sinh`. The scale stores the diagonal of the Cholesky factor
+  as `sqrt((w * sinh(t))^2 + (w / 1000)^2)` with `w = sinh_width`: close to linear in `t` below `w` and
+  logarithmic above it, so that a vanishing standard deviation (SD) is reached in few steps. `w` is in the units of the
+  SDs and should not be larger than them; it also sets the smallest diagonal entry, `w / 1000`.
 - `prior = Priorless()`: a matrix-variate distribution (e.g. `Wishart`) of matching size or `Priorless()`.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
   `calculate_se = false` at its estimate, so the standard errors and intervals of the
@@ -339,6 +343,7 @@ struct RealPSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     scale::Symbol
     prior
     calculate_se::Bool
+    sinh_width::T
 end
 
 RealPSDMatrix(; value, kwargs...) = RealPSDMatrix(value; kwargs...)
@@ -362,14 +367,22 @@ end
 
 function RealPSDMatrix(
         value::AbstractMatrix{<:Real}; name::Symbol = :unnamed,
-        scale::Symbol = :cholesky, prior = Priorless(), calculate_se::Bool = false
+        scale::Symbol = :cholesky, prior = Priorless(), calculate_se::Bool = false,
+        sinh_width::Real = 0.1
     )
     _check_matrix_prior(prior, name, size(value))
     scale in PSD_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(PSD_SCALES); got $(scale).")
     T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
     v = _validated_psd_value(T.(value), name)
-    return RealPSDMatrix{T, typeof(v)}(name, v, scale, prior, calculate_se)
+    isfinite(sinh_width) && sinh_width > 0 ||
+        error("sinh_width for parameter $(name) must be positive and finite; got $(sinh_width).")
+    if scale === :cholesky_sinh && isposdef(Symmetric(v))
+        d, floor = minimum(diag(cholesky(Symmetric(v)).L)), _SINH_FLOOR * sinh_width
+        d > floor ||
+            error("The initial value of parameter $(name) has a Cholesky factor with diagonal entry $(d), but scale = :cholesky_sinh with sinh_width = $(sinh_width) holds only entries above $(floor). Use a smaller sinh_width or another start.")
+    end
+    return RealPSDMatrix{T, typeof(v)}(name, v, scale, prior, calculate_se, sinh_width)
 end
 
 """
@@ -456,21 +469,21 @@ struct RealLiePSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <: AbstractParameter
     fixed_eigenvalues::Vector{Int}
 end
 
-# Normalize scalar-or-vector eigenvalue bounds to length-n Float64 vectors and validate.
+# Normalize scalar-or-vector eigenvalue (or SD) bounds to length-n Float64 vectors and validate.
 # `lower` of 0 means "unbounded below" (maps to log(EPSILON) = -Inf); `upper` of Inf
 # means "unbounded above". Bounds live on the natural (eigenvalue) scale.
-function _normalize_eig_bounds(lower, upper, n::Int, name::Symbol)
+function _normalize_eig_bounds(lower, upper, n::Int, name::Symbol, what = "eigenvalue")
     lo = lower isa AbstractVector ? collect(Float64, lower) : fill(Float64(lower), n)
     up = upper isa AbstractVector ? collect(Float64, upper) : fill(Float64(upper), n)
     length(lo) == n ||
-        error("eigenvalue_lower for $(name) must have length $(n); got $(length(lo)).")
+        error("$(what)_lower for $(name) must have length $(n); got $(length(lo)).")
     length(up) == n ||
-        error("eigenvalue_upper for $(name) must have length $(n); got $(length(up)).")
+        error("$(what)_upper for $(name) must have length $(n); got $(length(up)).")
     for i in 1:n
         (isfinite(lo[i]) && lo[i] >= 0) ||
-            error("eigenvalue_lower[$(i)] for $(name) must be finite and ≥ 0; got $(lo[i]).")
+            error("$(what)_lower[$(i)] for $(name) must be finite and ≥ 0; got $(lo[i]).")
         up[i] >= lo[i] ||
-            error("eigenvalue_upper[$(i)] for $(name) must be ≥ eigenvalue_lower[$(i)]; got upper=$(up[i]), lower=$(lo[i]).")
+            error("$(what)_upper[$(i)] for $(name) must be ≥ $(what)_lower[$(i)]; got upper=$(up[i]), lower=$(lo[i]).")
     end
     return lo, up
 end
@@ -557,6 +570,70 @@ function RealLiePSDMatrix(;
         fix_eigenvalues = fix_eigenvalues
     )
 end
+
+"""
+    RealSDCorrelationMatrix(value; fix_sds, sd_lower, sd_upper, name, scale, prior, calculate_se)
+
+A symmetric positive-definite covariance matrix whose standard deviations (SDs) can be held fixed or
+bounded, with free correlations. The matrix is `Diagonal(ω) * C * Diagonal(ω)`. The optimizer works on
+`log(ω[i])` and on `atanh` of the partial correlation of `i` and `j` given the dimensions before `j`,
+so every value of the free coordinates gives a valid matrix. A fixed SD is dropped from the optimizer.
+
+Without such a constraint use [`RealPSDMatrix`](@ref), which needs fewer iterations.
+
+`MCMC`, `VI` and `mcmc_refit` do not support `fix_sds` and ignore the bounds, with a warning.
+
+# Arguments
+- `value::AbstractMatrix{<:Real}`: initial symmetric positive-definite covariance matrix.
+
+# Keyword Arguments
+- `fix_sds = Int[]`: dimensions whose SD `sqrt(value[i, i])` is held fixed.
+- `sd_lower`, `sd_upper`: bounds on the SDs (a scalar for all dimensions, or a vector). They default to
+  `0.0` and `Inf`. The SDs of `value` must lie within them.
+- `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
+- `scale::Symbol = :partial_correlation`: reparameterization. Must be in `SD_CORRELATION_SCALES`.
+- `prior = Priorless()`: a matrix-variate distribution (e.g. `InverseWishart`) of matching size,
+  evaluated on the covariance matrix, or `Priorless()`.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and
+  profile UQ hold a block with `calculate_se = false` at its estimate, so the standard errors and intervals
+  of the other parameters are conditional on it, not marginal.
+"""
+struct RealSDCorrelationMatrix{T <: Real, MT <: AbstractMatrix{T}} <: AbstractParameterBlock
+    name::Symbol
+    value::MT
+    scale::Symbol
+    prior::Any
+    calculate_se::Bool
+    sd_lower::Vector{Float64}
+    sd_upper::Vector{Float64}
+    fixed_sds::Vector{Int}
+end
+
+function RealSDCorrelationMatrix(
+        value::AbstractMatrix{<:Real}; name::Symbol = :unnamed,
+        scale::Symbol = :partial_correlation, prior = Priorless(), calculate_se::Bool = false,
+        sd_lower = 0.0, sd_upper = Inf, fix_sds = Int[]
+    )
+    _check_matrix_prior(prior, name, size(value))
+    scale in SD_CORRELATION_SCALES ||
+        error("Invalid scale for parameter $(name). Expected one of $(SD_CORRELATION_SCALES); got $(scale).")
+    T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
+    v = _validated_psd_value(T.(value), name)
+    n = size(v, 1)
+    lo, up = _normalize_eig_bounds(sd_lower, sd_upper, n, name, "sd")
+    fixed = sort(unique(collect(Int, fix_sds)))
+    for i in 1:n
+        sd = sqrt(v[i, i])
+        lo[i] * (1 - 1.0e-10) <= sd <= up[i] * (1 + 1.0e-10) ||
+            error("The initial value of parameter $(name) has SD $(sd) in dimension $(i), outside [sd_lower, sd_upper] = [$(lo[i]), $(up[i])].")
+    end
+    issubset(fixed, 1:n) || error("fix_sds for $(name) must contain dimensions from 1 to $(n); got $(fixed).")
+    return RealSDCorrelationMatrix{T, typeof(v)}(name, v, scale, prior, calculate_se, lo, up, fixed)
+end
+RealSDCorrelationMatrix(; value, kwargs...) = RealSDCorrelationMatrix(value; kwargs...)
+
+# Blocks whose value is a full covariance matrix.
+const _PSDBlock = Union{RealPSDMatrix, RealLiePSDMatrix, RealSDCorrelationMatrix}
 
 """
     RealDiagonalMatrix(value; name, scale, prior, calculate_se) -> RealDiagonalMatrix

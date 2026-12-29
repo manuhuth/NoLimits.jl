@@ -109,7 +109,7 @@ function _wald_unit_free(fe::FixedEffects, free_names::Vector{Symbol})
         spec = spec_map[name]
         if spec.kind == :elementwise
             append!(out, [k !== :identity for k in spec.mask])
-        elseif spec.kind == :cholesky
+        elseif spec.kind == :cholesky || spec.kind == :cholesky_sinh
             n = spec.size[1]
             append!(out, [r == c for c in 1:n for r in c:n])   # log-diagonal
         else
@@ -428,8 +428,8 @@ function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, ac
         k = findall(in((pos + 1):(pos + len)), active_idx)
         pos += len
         length(k) == len || continue
-        ij = if spec.kind === :cholesky
-            [(r, c) for c in 1:spec.size[1] for r in c:spec.size[1]]
+        ij = if spec.kind === :cholesky || spec.kind in _VECH_KINDS
+            _vech_free([(r, c) for c in 1:spec.size[1] for r in c:spec.size[1]], spec)
         elseif spec.kind === :expm || (spec.kind === :lie && spec.lie === nothing)
             [(r, c) for c in 1:spec.size[1] for r in 1:c]
         else
@@ -447,6 +447,9 @@ function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, ac
             V === nothing || (se = max.(se, sqrt.(max.(var_n(V), 0.0))))
         end
         sd = Dict(r => sqrt(est_n[k[m]]) for (m, (r, c)) in enumerate(ij) if r == c)
+        for i in setdiff(1:spec.size[1], keys(sd))   # fixed SDs, not among the coordinates
+            sd[i] = sqrt(get_θ0_untransformed(fe)[name][i, i])
+        end
         hit = [!(se[m] <= 10 * sd[r] * sd[c]) for (m, (r, c)) in enumerate(ij)]
         any(hit) || continue
         lost = [r for (m, (r, c)) in enumerate(ij) if r == c && hit[m]]

@@ -1,8 +1,9 @@
 export EPSILON
 
 const REAL_SCALES = (:identity, :log, :logit)
-const PSD_SCALES = (:cholesky, :expm)
+const PSD_SCALES = (:cholesky, :cholesky_sinh, :expm)
 const LIE_PSD_SCALES = (:lie,)
+const SD_CORRELATION_SCALES = (:partial_correlation,)
 const DIAGONAL_SCALES = (:log,)
 const PROBABILITY_SCALES = (:stickbreak,)
 const TRANSITION_SCALES = (:stickbreakrows,)

@@ -6641,14 +6641,19 @@ function _saem_clamp_constants_to_bounds(constants::NamedTuple, fe::FixedEffects
     return NamedTuple(pairs)
 end
 
-# A covariance with the block zeros, pinned eigenvalues and eigenvalue bounds of its
-# `RealLiePSDMatrix` enforced. Without pins and with one eigenvalue interval per block this
-# clips the eigenvalues of each block, which is the constrained maximizer of the M-step.
+# A covariance with the constraints of its `RealLiePSDMatrix` (block zeros, pinned eigenvalues,
+# eigenvalue bounds) or `RealSDCorrelationMatrix` (fixed and bounded SDs) enforced. Without pinned
+# eigenvalues and with one eigenvalue interval per block this clips the eigenvalues of each block,
+# which is the constrained maximizer of the M-step.
 function _em_project_lie(fe::FixedEffects, name::Symbol, Ω::AbstractMatrix)
     spec = get(_spec_map(fe), name, nothing)
-    (spec === nothing || spec.kind !== :lie) && return Ω
+    (spec === nothing || !(spec.kind in (:lie, :partial_correlation))) && return Ω
     lb, ub = (getproperty(b, name) for b in get_bounds_transformed(fe))
     layout = spec.lie
+    if spec.kind === :partial_correlation
+        isempty(layout.fixed_idx) && !any(isfinite, lb) && !any(isfinite, ub) && return Ω
+        return _vech_kind_inverse(spec, clamp.(_vech_kind_forward(spec, Ω), lb, ub))
+    end
     layout === nothing && !any(isfinite, lb) && !any(isfinite, ub) && return Ω
     t = clamp.(layout === nothing ? liepsd_forward(Ω) : _liepsd_forward_layout(Ω, layout), lb, ub)
     return layout === nothing ? liepsd_inverse(t) : _liepsd_inverse_layout(t, layout)
@@ -6657,6 +6662,8 @@ end
 # Whether clipping gives the closed-form M-step of this covariance (see `_em_project_lie`).
 function _em_lie_closed_form(fe::FixedEffects, target)
     p = target isa Symbol && hasproperty(get_params(fe), target) ? getproperty(get_params(fe), target) : nothing
+    p isa RealSDCorrelationMatrix &&
+        return isempty(p.fixed_sds) && all(iszero, p.sd_lower) && all(isinf, p.sd_upper)
     p isa RealLiePSDMatrix || return true
     one_interval(b) = allequal(p.eigenvalue_lower[b]) && allequal(p.eigenvalue_upper[b])
     return isempty(p.fixed_eigenvalues) && all(k -> one_interval(p.blocks .== k), p.blocks)
@@ -7525,7 +7532,7 @@ end
             free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end
-    # Pinned eigenvalues and different eigenvalue bounds within a block have no closed form.
+    # Pinned eigenvalues, different eigenvalue bounds within a block, and constrained SDs have no closed form.
     re_cov_params = NamedTuple(re => t for (re, t) in Base.pairs(re_cov_params) if _em_lie_closed_form(get_fixed(get_model(dm)), t))
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE
     # loses both its mean and covariance update: the covariance is centered on the mean.

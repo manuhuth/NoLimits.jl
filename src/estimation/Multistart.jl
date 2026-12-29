@@ -469,7 +469,7 @@ function _multistart_initials(
         param = getproperty(params, name)
         samples = _sample_param(
             name, value, dist, n_sampled, ms.sampling, rng;
-            repair_psd = param isa Union{RealPSDMatrix, RealLiePSDMatrix}
+            repair_psd = param isa _PSDBlock
         )
         lb = getproperty(lower, name)
         ub = getproperty(upper, name)

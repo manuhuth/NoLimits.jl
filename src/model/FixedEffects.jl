@@ -283,7 +283,7 @@ end
 # to this module so models build even when another loaded package (e.g. Makie, which
 # exports `RealVector`) puts a same-named binding into the caller's namespace.
 const _PARAM_BLOCK_CTORS = (
-    :RealNumber, :RealVector, :RealPSDMatrix, :RealLiePSDMatrix,
+    :RealNumber, :RealVector, :RealPSDMatrix, :RealLiePSDMatrix, :RealSDCorrelationMatrix,
     :RealDiagonalMatrix, :ProbabilityVector, :DiscreteTransitionMatrix,
     :ContinuousTransitionMatrix, :NNParameters, :FFNNParameters, :SoftTreeParameters,
     :SplineParameters, :NPFParameter,
@@ -355,7 +355,7 @@ Compile a block of fixed-effect parameter declarations into a [`FixedEffects`](@
 
 Each statement must be an assignment `name = constructor(...)` where the right-hand side
 is a parameter block constructor: [`RealNumber`](@ref), [`RealVector`](@ref),
-[`RealPSDMatrix`](@ref), [`RealLiePSDMatrix`](@ref), [`RealDiagonalMatrix`](@ref),
+[`RealPSDMatrix`](@ref), [`RealLiePSDMatrix`](@ref), [`RealSDCorrelationMatrix`](@ref), [`RealDiagonalMatrix`](@ref),
 [`ProbabilityVector`](@ref), [`DiscreteTransitionMatrix`](@ref),
 [`ContinuousTransitionMatrix`](@ref), [`NNParameters`](@ref), [`FFNNParameters`](@ref),
 [`SoftTreeParameters`](@ref), [`SplineParameters`](@ref), or [`NPFParameter`](@ref).
@@ -463,7 +463,7 @@ function _forward_or_argerror(transform, θu)
         (e isa PosDefException || e isa DomainError) || rethrow(e)
         throw(
             ArgumentError(
-                "Declared starting values could not be transformed: $(e). A :cholesky/:expm scale needs a strictly positive definite matrix, not merely positive semi-definite."
+                "Declared starting values could not be transformed: $(e). The scale of a covariance matrix needs a strictly positive definite matrix, not merely positive semi-definite."
             )
         )
     end
@@ -574,13 +574,9 @@ const _ExplicitBoundsBlock = Union{
 _param_lower(p::_ExplicitBoundsBlock) = p.lower
 _param_upper(p::_ExplicitBoundsBlock) = p.upper
 
-function _param_lower(p::RealPSDMatrix)
-    return fill(-Inf, size(p.value))
-end
-
-# Natural-scale bounds on the matrix entries are unbounded; the eigenvalue box bounds
-# are applied on the transformed eigenvalue slots in `_transform_bounds`.
-function _param_lower(p::RealLiePSDMatrix)
+# Natural-scale bounds on the matrix entries are unbounded; the bounds on eigenvalues and SDs
+# are applied on the transformed slots in `_transform_bounds`.
+function _param_lower(p::_PSDBlock)
     return fill(-Inf, size(p.value))
 end
 
@@ -607,11 +603,7 @@ function _param_lower(p::ContinuousTransitionMatrix)
     return lb
 end
 
-function _param_upper(p::RealPSDMatrix)
-    return fill(Inf, size(p.value))
-end
-
-function _param_upper(p::RealLiePSDMatrix)
+function _param_upper(p::_PSDBlock)
     return fill(Inf, size(p.value))
 end
 
@@ -646,7 +638,17 @@ function _param_spec(name::Symbol, p::RealVector)
 end
 
 function _param_spec(name::Symbol, p::RealPSDMatrix)
-    return TransformSpec(name, p.scale, size(p.value), nothing)
+    return TransformSpec(name, p.scale, size(p.value), nothing, nothing, p.sinh_width)
+end
+
+function _param_spec(name::Symbol, p::RealSDCorrelationMatrix)
+    n = size(p.value, 1)
+    ij = [(i, j) for j in 1:n for i in j:n]
+    isfixed((i, j)) = i == j && i in p.fixed_sds
+    fixed = findall(isfixed, ij)
+    logsd = [log(p.value[i, i]) / 2 for (i, _) in ij[fixed]]
+    layout = LiePSDLayout(n, ones(Int, n), findall(!isfixed, ij), fixed, logsd)
+    return TransformSpec(name, p.scale, size(p.value), nothing, layout)
 end
 
 function _param_spec(name::Symbol, p::RealLiePSDMatrix)
@@ -902,13 +904,9 @@ function _flatten_by_specs(
     for (i, name) in enumerate(names)
         spec = specs[i]
         val = θ[name]
-        if spec.kind == :cholesky
+        if spec.kind == :cholesky || spec.kind in _VECH_KINDS
             # Lower triangle only, column-major -- must match `_vech_lower`.
-            for c in 1:spec.size[2]
-                for r in c:spec.size[1]
-                    push!(flat_names, Symbol(name, "_", r, "_", c))
-                end
-            end
+            append!(flat_names, _vech_free([Symbol(name, "_", r, "_", c) for c in 1:spec.size[2] for r in c:spec.size[1]], spec))
         elseif spec.kind == :expm
             # Upper triangle, column by column -- must match `_upper_tri_vec` and the
             # natural-scale `:expm` branch of `_coords_for_param`. `:lie` keeps linear
@@ -946,6 +944,10 @@ function _logit_upper_bound_t(sk, x)
     _, b = _logit_domain(sk)
     return (isinf(x) || x >= b) ? Inf : _scalar_forward(sk, x)
 end
+
+# Bounds of the free :partial_correlation coordinates: `log(sd)` for the SDs, `other` for the rest.
+_sd_slot_bounds(sd, other, spec::TransformSpec) =
+    _vech_free([i == j ? log(sd[i]) : other for j in eachindex(sd) for i in j:length(sd)], spec)
 
 @once function _transform_bounds(
         bounds::Tuple{ComponentArray, ComponentArray},
@@ -997,7 +999,12 @@ end
             end
             push!(lower_pairs, name => l2)
             push!(upper_pairs, name => u2)
-        elseif spec.kind == :cholesky
+        elseif spec.kind == :partial_correlation
+            p = hasproperty(params, name) ? getproperty(params, name) : nothing
+            sd_lo, sd_up = p isa RealSDCorrelationMatrix ? (p.sd_lower, p.sd_upper) : (fill(0.0, spec.size[1]), fill(Inf, spec.size[1]))
+            push!(lower_pairs, name => _sd_slot_bounds(sd_lo, -Inf, spec))
+            push!(upper_pairs, name => _sd_slot_bounds(sd_up, Inf, spec))
+        elseif spec.kind == :cholesky || spec.kind == :cholesky_sinh
             n1, _ = spec.size
             n = n1 * (n1 + 1) ÷ 2
             push!(lower_pairs, name => fill(-Inf, n))

@@ -39,13 +39,18 @@ struct LiePSDLayout
     fixed_val::Vector{Float64}
 end
 
+# `lie` is also the layout of the :partial_correlation scale: `free_idx`/`fixed_idx` are then
+# positions in `_vech_lower` order and `fixed_val` holds the logs of the fixed SDs.
+# `width` belongs to the :cholesky_sinh scale.
 struct TransformSpec
     name::Symbol
     kind::_ScaleKind
     size::Tuple{Int, Int}
     mask::Union{Nothing, Vector{_ScaleKind}}
     lie::Union{Nothing, LiePSDLayout}
+    width::Float64
 end
+TransformSpec(name, kind, size, mask, lie) = TransformSpec(name, kind, size, mask, lie, NaN)
 # Backward-compatible 4-arg constructor (all non-Lie specs carry no layout).
 function TransformSpec(
         name::Symbol, kind::_ScaleKind, size::Tuple{Int, Int},
@@ -182,6 +187,8 @@ function _write_forward_spec!(flat::Vector, k::Int, spec::TransformSpec, val)
             k += 1
         end
         return k
+    elseif kind in _VECH_KINDS
+        return _write_flat!(flat, _vech_kind_forward(spec, val), k)
     elseif kind === :expm
         M = expm_forward(val)
         n = size(M, 1)
@@ -250,6 +257,8 @@ function _write_inverse_spec!(flat::Vector, k::Int, spec::TransformSpec, val)
     elseif kind === :cholesky
         n1, _ = spec.size
         return _write_flat!(flat, cholesky_inverse(_lower_from_free(val, n1)), k)
+    elseif kind in _VECH_KINDS
+        return _write_flat!(flat, _vech_kind_inverse(spec, val), k)
     elseif kind === :expm
         n1, _ = spec.size
         return _write_flat!(flat, expm_inverse(_sym_from_upper(val, n1)), k)
@@ -550,6 +559,77 @@ function cholesky_inverse(T::AbstractMatrix{<:Real})
     Lexp = L - Diagonal(d) + Diagonal(exp.(d))
     return Lexp * Lexp'
 end
+
+# Covariance scales whose coordinates keep the `_vech_lower` order of the matrix entries.
+const _VECH_KINDS = (:cholesky_sinh, :partial_correlation)
+
+# :cholesky_sinh: Σ = L Lᵀ with free entries below the diagonal and
+# L[i, i] = √((w sinh t)² + f²), linear in t below the width w and logarithmic above it. A
+# vanishing SD is a few steps away, not at t = -∞. The floor f = _SINH_FLOOR w keeps Σ
+# positive definite.
+const _SINH_FLOOR = 1.0e-3
+_sinh_diag(t, w) = hypot(w * sinh(t), _SINH_FLOOR * w)
+_sinh_diag_deriv(t, w) = w * sinh(t) / _sinh_diag(t, w) * w * cosh(t)
+function _sinh_diag_inverse(d, w)
+    f = _SINH_FLOOR * w
+    return d <= f ? zero(d) : asinh(sqrt(d - f) * sqrt(d + f) / w)
+end
+
+function _sinh_factor(t::AbstractVector{<:Real}, n::Int, w)
+    L = _lower_from_free(t, n)
+    for i in 1:n
+        L[i, i] = _sinh_diag(L[i, i], w)
+    end
+    return L
+end
+# Inverse of `_sinh_factor`.
+_sinh_coords(L::AbstractMatrix, w) =
+    [i == j ? _sinh_diag_inverse(L[i, i], w) : L[i, j] for j in axes(L, 2) for i in j:size(L, 1)]
+
+# :partial_correlation: Σ = Diag(ω) C Diag(ω) with t[i, i] = log ω[i] and t[i, j] = atanh of the
+# canonical partial correlation of i and j given 1, ..., j - 1. Row i of the Cholesky factor of C is
+# (tanh t[i, 1], sech t[i, 1] tanh t[i, 2], ..., Π sech t[i, j]), of length 1.
+function _partial_correlation_inverse(t::AbstractVector{<:Real}, n::Int)
+    K = _lower_from_free(t, n)
+    ω = exp.(diag(K))
+    for i in 1:n
+        r = ω[i]
+        for j in 1:(i - 1)
+            z = K[i, j]
+            K[i, j] = r * tanh(z)
+            r *= sech(z)
+        end
+        K[i, i] = r
+    end
+    Σ = K * K'
+    for i in 1:n
+        Σ[i, i] = ω[i]^2   # a fixed SD without rounding
+    end
+    return Σ
+end
+function _partial_correlation_forward(Σ::AbstractMatrix{<:Real})
+    K = Matrix(cholesky(Symmetric((Σ + Σ') / 2)).L)
+    n = size(K, 1)
+    return [
+        i == j ? log(norm(view(K, i, 1:i))) : asinh(K[i, j] / norm(view(K, i, (j + 1):i)))
+            for j in 1:n for i in j:n
+    ]
+end
+
+function _vech_kind_inverse(spec::TransformSpec, t::AbstractVector{<:Real})
+    n = spec.size[1]
+    if spec.kind === :cholesky_sinh
+        L = _sinh_factor(t, n, spec.width)
+        return L * L'
+    end
+    return _partial_correlation_inverse(_liepsd_scatter(t, spec.lie), n)
+end
+_vech_kind_forward(spec::TransformSpec, Σ::AbstractMatrix{<:Real}) = spec.kind === :cholesky_sinh ?
+    _sinh_coords(cholesky(Symmetric((Σ + Σ') / 2)).L, spec.width) :
+    _partial_correlation_forward(Σ)[spec.lie.free_idx]
+
+# Entries of a `_vech_lower` vector that are free: not the variances with a fixed SD.
+_vech_free(v, spec::TransformSpec) = spec.kind === :partial_correlation ? v[spec.lie.free_idx] : v
 
 function expm_forward(A::AbstractMatrix{<:Real})
     Asym = Symmetric((A + A') / 2)
@@ -1339,6 +1419,9 @@ function _block_logabsdetjac(spec::TransformSpec, block)
         return _logabsdetjac_elementwise(spec, block)
     elseif kind === :cholesky
         return _logabsdetjac_cholesky(block)
+    elseif kind in _VECH_KINDS
+        f = z -> _vech_free(_vech_lower(_vech_kind_inverse(spec, z)), spec)
+        return logabsdet(ForwardDiff.jacobian(f, collect(block)))[1]
     elseif kind === :expm
         return _logabsdetjac_expm(block)
     elseif kind === :stickbreak
@@ -1551,6 +1634,15 @@ function _inv_jac_spec_val(spec::TransformSpec, θti, gu)
                 end
             end
             return _vech_lower(grad_T)
+        elseif spec.kind === :cholesky_sinh
+            n = spec.size[1]
+            grad_L = (gu + gu') * _sinh_factor(θti, n, spec.width)
+            for (i, t) in enumerate(diag(_lower_from_free(θti, n)))
+                grad_L[i, i] *= _sinh_diag_deriv(t, spec.width)
+            end
+            return _vech_lower(grad_L)
+        elseif spec.kind === :partial_correlation
+            return ForwardDiff.gradient(t -> dot(gu, _vech_kind_inverse(spec, t)), collect(θti))
         elseif spec.kind == :expm
             n1, n2 = spec.size
             T = _sym_from_upper(θti, n1)
@@ -1619,6 +1711,8 @@ function _transform_vals(
             return [_scalar_forward(spec.mask[j], val[j]) for j in eachindex(val)]
         elseif spec.kind == :cholesky
             return _vech_lower(cholesky_forward(val))
+        elseif spec.kind in _VECH_KINDS
+            return _vech_kind_forward(spec, val)
         elseif spec.kind == :expm
             T = expm_forward(val)
             return _upper_tri_vec(T)
@@ -1655,6 +1749,8 @@ function _inverse_vals(
         elseif spec.kind == :cholesky
             n1, _ = spec.size
             return cholesky_inverse(_lower_from_free(val, n1))
+        elseif spec.kind in _VECH_KINDS
+            return _vech_kind_inverse(spec, val)
         elseif spec.kind == :expm
             n1, n2 = spec.size
             T = _sym_from_upper(val, n1)
