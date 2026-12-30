@@ -2665,7 +2665,7 @@ Log absolute determinant of the Jacobian of the inverse parameter transform (unc
 natural) at the transformed point `θt` - the change-of-variables correction for a density
 placed on the unconstrained optimizer scale. Summed block-by-block over fixed effects: scalar
 scales (`:identity`/`:log`/`:logit`/`Logit(a, b)`/`:elementwise`) use their closed form, and the structured
-matrix/simplex scales (`:cholesky`/`:expm`/`:stickbreak`/`:stickbreakrows`/`:lograterows`/`:lie`)
+matrix/simplex scales (`:cholesky`/`:cholesky_sinh`/`:partial_correlation`/`:expm`/`:stickbreak`/`:stickbreakrows`/`:lograterows`/`:lie`)
 differentiate their minimal square inverse map. ForwardDiff-safe, including nested AD.
 
 For `:lie` with fixed eigenvalues the matrices form a curved set of dimension `d` (the number

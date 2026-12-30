@@ -20,14 +20,10 @@ function _chain_keys_for_free(fe::FixedEffects, free_names::Vector{Symbol})
             for k in eachindex(spec.lie.free_idx)
                 push!(out, string(name, "[", k, "]"))
             end
-        elseif spec.kind == :cholesky && v isa AbstractMatrix
+        elseif (spec.kind == :cholesky || spec.kind in _VECH_KINDS) && v isa AbstractMatrix
             n = size(v, 1)
             # Column-major lower triangle, the `_vech_lower` order of the flat names.
-            for j in 1:n
-                for i in j:n
-                    push!(out, string(name, "[", i, ",", j, "]"))
-                end
-            end
+            append!(out, _vech_free([string(name, "[", i, ",", j, "]") for j in 1:n for i in j:n], spec))
         elseif (spec.kind == :expm || spec.kind == :lie) && v isa AbstractMatrix
             n = size(v, 1)
             # Column-major upper triangle, the natural-coordinate order of `_coords_for_param`.

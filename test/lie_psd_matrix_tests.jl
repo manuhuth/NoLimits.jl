@@ -951,3 +951,186 @@ end
         @test Ω ≈ ref atol = 0.08
     end
 end
+
+@testset "cholesky_sinh and partial_correlation: maps, gradients, constraints" begin
+    rng = Xoshiro(7)
+    Σ = _rand_spd(4, rng)
+    fe = @fixedEffects begin
+        S = RealPSDMatrix(Σ; scale = :cholesky_sinh, calculate_se = true)
+        P = RealSDCorrelationMatrix(Σ; fix_sds = [3, 1], sd_lower = [0.0, 0.1, 0.0, 0.2], sd_upper = 100.0, calculate_se = true)
+    end
+    ft, it = NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    θ = NoLimits.get_θ0_untransformed(fe)
+    θt = ft(θ)
+    @test length(θt.S) == 10 && length(θt.P) == 8
+    @test it(θt).S ≈ Σ rtol = 1.0e-12
+    @test it(θt).P ≈ Σ rtol = 1.0e-12
+    names = NoLimits.get_flat_names(fe)
+    @test length(names) == length(θt) && !(:P_1_1 in names) && !(:P_3_3 in names) && :P_2_2 in names && :P_4_3 in names
+
+    # any free vector gives a covariance matrix with the fixed SDs, and is recovered from it
+    x = ComponentArray(randn(rng, length(θt)), getaxes(θt))
+    θx = it(x)
+    @test issymmetric(Matrix(θx.P)) && isposdef(Matrix(θx.P)) && isposdef(Matrix(θx.S))
+    @test diag(θx.P)[[1, 3]] ≈ diag(Σ)[[1, 3]] rtol = 1.0e-14
+    @test ft(θx).P ≈ x.P rtol = 1.0e-10
+    @test it(ft(θx)).S ≈ θx.S rtol = 1.0e-12
+
+    # a not symmetric gradient, against ForwardDiff through the inverse map
+    G = ComponentArray(randn(rng, length(θ)), getaxes(θ))
+    F = z -> dot(G, it(ComponentArray(z, getaxes(θt))))
+    @test collect(apply_inv_jacobian_T(it, x, G)) ≈ ForwardDiff.gradient(F, collect(x)) rtol = 1.0e-10
+    H = ForwardDiff.hessian(F, collect(x))
+    @test isapprox(H, H'; rtol = 1.0e-8) && all(isfinite, H)
+    # change of variables: the free entries of the lower triangle, without the fixed variances
+    free = vcat(1:10, 10 .+ setdiff(1:10, [1, 8]))
+    vech = z -> (θz = it(ComponentArray(z, getaxes(θt))); vcat(NoLimits._vech_lower(θz.S), NoLimits._vech_lower(θz.P))[free])
+    @test NoLimits.logabsdetjac(it, x) ≈ logabsdet(ForwardDiff.jacobian(vech, collect(x)))[1] rtol = 1.0e-10
+    @test NoLimits._coords_on_transformed_layout(fe, θx, [:S, :P]; natural = true) ≈ vech(collect(x)) rtol = 1.0e-12
+    @test length(NoLimits._chain_keys_for_free(fe, [:S, :P])) == length(x)
+
+    lo, up = NoLimits.get_bounds_transformed(fe)
+    @test lo.P ≈ [-Inf, -Inf, -Inf, log(0.1), -Inf, -Inf, -Inf, log(0.2)]
+    @test up.P ≈ [Inf, Inf, Inf, log(100), Inf, Inf, Inf, log(100)]
+    @test all(isinf, lo.S) && all(isinf, up.S)
+
+    # SDs outside the bounds are moved into them, fixed ones are kept
+    P = NoLimits._em_project_lie(fe, :P, 1.0e-4 .* Σ)
+    @test sqrt.(diag(P)) ≈ [sqrt(Σ[1, 1]), 0.1, sqrt(Σ[3, 3]), 0.2] rtol = 1.0e-10
+    @test NoLimits._em_project_lie(fe, :S, Σ) === Σ
+    @test !NoLimits._em_lie_closed_form(fe, :P) && NoLimits._em_lie_closed_form(fe, :S)
+
+    # the floor and invalid input
+    tiny = [1.0 0.0; 0.0 1.0e-10]
+    @test_throws r"smaller sinh_width" RealPSDMatrix(tiny; scale = :cholesky_sinh)
+    @test RealPSDMatrix(tiny; scale = :cholesky_sinh, sinh_width = 1.0e-3).sinh_width == 1.0e-3
+    @test_throws r"sinh_width" RealPSDMatrix([1.0 0.0; 0.0 1.0]; sinh_width = 0.0)
+    @test_throws r"outside" RealSDCorrelationMatrix([1.0 0.0; 0.0 4.0]; sd_upper = 1.5)
+    @test_throws r"fix_sds" RealSDCorrelationMatrix([1.0 0.0; 0.0 4.0]; fix_sds = [3])
+    @test_throws r"sd_lower" RealSDCorrelationMatrix([1.0 0.0; 0.0 4.0]; sd_lower = [0.1])
+    specs = NoLimits._spec_map(fe)
+    @test NoLimits._validate_constant_domain(:P, specs[:P], Σ) === nothing
+    @test_throws r"fix_sds" NoLimits._validate_constant_domain(:P, specs[:P], 2 .* Σ)
+    @test_throws r"sinh_width" NoLimits._validate_constant_domain(:S, specs[:S], Matrix(Diagonal([1.0, 1.0, 1.0, 1.0e-12])))
+end
+
+@testset "Sign check of the :cholesky_sinh scale" begin
+    fe = @fixedEffects begin
+        Ω = RealPSDMatrix(Matrix(1.0I, 3, 3); scale = :cholesky_sinh)
+    end
+    spec = NoLimits._spec_map(fe)[:Ω]
+    it = NoLimits.get_inverse_transform(fe)
+    θ0t = NoLimits.get_θ0_transformed(fe)
+    # The best factor has L[2, 2] < 0 for the given entries below it.
+    Ltrue = [1.0 0 0; 0.3 -0.2 0; 0.2 0.5 0.7]
+    target = Ltrue * Ltrue'
+    Q = Ω -> sum(abs2, Ω - target)
+    stopped = copy(θ0t)   # the same factor, stopped at the floor
+    stopped.Ω .= NoLimits._sinh_coords([1.0 0 0; 0.3 1.0e-4 0; 0.2 0.5 0.7], 0.1)
+    grad(θt) = ComponentArray(; Ω = 2 .* (Matrix(it(θt).Ω) - target))
+    @test iszero(apply_inv_jacobian_T(it, stopped, grad(stopped)).Ω[4])   # no slope in the coordinate of L[2, 2]
+    moved = NoLimits._sinh_sign_start([spec], stopped, grad(stopped), 1.0e-6)
+    @test Q(it(moved).Ω) < Q(it(stopped).Ω)
+    @test moved.Ω[5] ≈ -0.5   # the entry below is flipped
+    # effect 2 (G L)[p, p] δ + G[p, p] δ² of a change of L[p, p] by δ, exact for a linear function of Σ
+    G = [0.4 -0.2 0.1; -0.2 0.3 0.6; 0.1 0.6 -0.5]
+    L, δ = [1.0 0 0; 0.3 0.1 0; 0.2 0.5 0.7], -0.25
+    Lδ = L + δ * [0 0 0; 0 1 0; 0 0 0]
+    @test dot(G, Lδ * Lδ' - L * L') ≈ 2 * (G * L)[2, 2] * δ + G[2, 2] * δ^2 rtol = 1.0e-12
+    # nothing to gain: a zero gradient, or no entry near zero
+    @test NoLimits._sinh_sign_start([spec], stopped, ComponentArray(; Ω = zeros(3, 3)), 1.0e-6) === nothing
+    @test NoLimits._sinh_sign_start([spec], θ0t, grad(θ0t), 1.0e-6) === nothing
+    # a fit that did not converge moves the entry near zero anyway, and only that one
+    kicked = NoLimits._sinh_sign_start([spec], stopped, ComponentArray(; Ω = zeros(3, 3)), 1.0e-6, true)
+    @test NoLimits._sinh_factor(kicked.Ω, 3, 0.1) ≈ [1.0 0 0; 0.3 0.1 * hypot(0.3, 1.0e-4) 0; 0.2 0.5 0.7]
+    @test NoLimits._sinh_sign_start([spec], θ0t, grad(θ0t), 1.0e-6, true) === nothing
+end
+
+@testset "cholesky_sinh and partial_correlation as random-effect covariance" begin
+    using DataFrames
+
+    psd_model(Ω0, sc) = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealPSDMatrix(Ω0; scale = sc)
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a + η[1] + (b + η[2]) * t, σ)
+        end
+    end
+    sd_model(Ω0, fixed, up) = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealSDCorrelationMatrix(Ω0; fix_sds = fixed, sd_upper = up, calculate_se = true)
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a + η[1] + (b + η[2]) * t, σ)
+        end
+    end
+    rng = Xoshiro(1)
+    C = cholesky([1.0 0.8; 0.8 1.0]).L
+    df = DataFrame(ID = Int[], t = Float64[], y = Float64[])
+    for i in 1:60
+        e = C * randn(rng, 2)
+        for t in 0:0.5:3
+            push!(df, (i, t, 1 + e[1] + (0.5 + e[2]) * t + 0.3 * randn(rng)))
+        end
+    end
+    data(m) = DataModel(m, df; primary_id = :ID, time_col = :t)
+    fit(m, method = NoLimits.FOCEI()) = fit_model(data(m), method; rng = Xoshiro(1))
+    Ωhat(res) = Matrix(NoLimits.get_params(res; scale = :untransformed).Ω)
+
+    ref = fit(psd_model([0.3 0.0; 0.0 0.3], :cholesky))
+    # the second start has L[1, 1] at the floor and the wrong sign of the entry below it
+    L = [1.01e-4 0.0; -1.0 0.6]
+    for Ω0 in ([0.3 0.0; 0.0 0.3], L * L')
+        res = fit(psd_model(Ω0, :cholesky_sinh))
+        @test NoLimits.get_converged(res)
+        @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ref) atol = 1.0e-4
+        @test Ωhat(res) ≈ Ωhat(ref) rtol = 1.0e-2
+    end
+
+    # SDs fixed at the free estimate do not change the optimum
+    v = diag(Ωhat(ref))
+    both = fit(sd_model(Matrix(Diagonal(v)), [1, 2], Inf))
+    @test diag(Ωhat(both)) ≈ v rtol = 1.0e-14
+    @test NoLimits.get_objective(both) ≈ NoLimits.get_objective(ref) atol = 1.0e-4
+    @test Ωhat(both) ≈ Ωhat(ref) rtol = 1.0e-3
+
+    # one fixed SD and one at its bound, in every kind of estimator
+    m = sd_model([0.81 0.0; 0.0 0.25], [1], [Inf, 0.7])
+    con = fit(m)
+    @test Ωhat(con)[1, 1] ≈ 0.81 rtol = 1.0e-14
+    @test Ωhat(con)[2, 2] ≈ 0.49 rtol = 1.0e-6
+    @test NoLimits.get_objective(con) > NoLimits.get_objective(ref)
+    for method in (NoLimits.SAEM(maxiters = 100), NoLimits.MCEM(maxiters = 15))
+        Ω = Ωhat(fit(m, method))
+        @test Ω[1, 1] ≈ 0.81 rtol = 1.0e-12
+        @test Ω[2, 2] <= 0.49 * (1 + 1.0e-8)
+        @test Ω ≈ Ωhat(con) atol = 0.08
+    end
+
+    uq = compute_uq(both; method = :wald, n_draws = 200, rng = Xoshiro(1))
+    names = get_uq_parameter_names(uq)
+    @test :Ω_2_1 in names && !(:Ω_1_1 in names) && !(:Ω_2_2 in names)
+    se = sqrt(get_uq_vcov(uq; scale = :natural)[(k = findfirst(==(:Ω_2_1), names); k), k])
+    @test 0 < se < 0.3
+
+    @test_throws r"fix_sds" NoLimits._turing_priors(NoLimits.get_fixed(m), [:Ω])
+end

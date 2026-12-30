@@ -4014,7 +4014,7 @@ Hessian that is not positive definite.
 - `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`.
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, where `s` is 1 for every coordinate that already lives in
-  log/logit space (`:log`, `:logit`, `:cholesky`, `:expm`, `:lie`, the diagonal-log,
+  log/logit space (`:log`, `:logit`, `:cholesky`, `:cholesky_sinh`, `:partial_correlation`, `:expm`, `:lie`, the diagonal-log,
   stick-breaking and log-rate coordinates, and any `:identity` parameter the model itself
   exponentiates, as `tcl` in `cl = exp(tcl + η)`) and `max(abs(θ0), 1)` for any other `:identity`
   coordinate, also for `tcl` in `cl = exp(η)` with `η ~ Normal(tcl, ω)`, so every coordinate gets
@@ -5132,6 +5132,40 @@ const _STALE_MODE_RESTARTS = 3
 _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
     isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
 
+# Sign check of the :cholesky_sinh scale. Its floor keeps L[p, p] positive, and L[p, p] < 0 is the same
+# covariance as -L[p, p] with the entries below it negated. So a fit that wants to go through zero stops
+# there, where the slope of the diagonal in its coordinate is 0. For each L[p, p] below 1 % of its SD, the
+# gradient `G` with respect to Σ gives the first-order effect 2 (G L)[p, p] δ + G[p, p] δ² of a change
+# of L[p, p] by δ. Returns the transformed parameters moved to the best such change, or
+# `nothing` where none lowers the objective by more than `tol`. With `stuck`, for a fit that did not
+# converge (mostly at a saddle point), every such L[p, p] moves, by 10 % of its SD where no change helps.
+const _SIGN_CHECK_ROUNDS = 3
+@once function _sinh_sign_start(specs, θt, grad_u, tol, stuck = false)
+    out = nothing
+    for spec in specs
+        n = spec.size[1]
+        L = _sinh_factor(collect(getproperty(θt, spec.name)), n, spec.width)
+        g = getproperty(grad_u, spec.name)
+        G = Matrix((g .+ g') ./ 2)
+        moved = false
+        for p in 1:n
+            sd = norm(view(L, p, 1:p))
+            L[p, p] < 0.01 * sd || continue
+            a = 2 * dot(view(G, p, :), view(L, :, p))
+            δs = (a > 0 ? -1 : 1) .* (0.01, 0.03, 0.1) .* sd .- L[p, p]
+            change, k = findmin(δ -> a * δ + G[p, p] * δ^2, δs)
+            change < -tol || stuck || continue
+            L[p, p] += change < -tol ? δs[k] : last(δs)
+            L[p, p] < 0 && (L[p:n, p] .*= -1)
+            moved = true
+        end
+        moved || continue
+        out === nothing && (out = copy(θt))
+        setproperty!(out, spec.name, _sinh_coords(L, spec.width))
+    end
+    return out
+end
+
 # The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
 # higher log f, by more than `tol(log f)`, gets it back as the start of the next solve.
 # `tracked[bi] === nothing`: no tracked mode. Returns whether any batch did.
@@ -5418,6 +5452,9 @@ end
     # the first such request on: NLopt marks gradient methods as second-order too.
     second_order = SciMLBase.requireshessian(method.optimizer)
     keep_hess = Ref(false)
+    # for the sign check after the solve
+    sinh_specs = filter(s -> s.kind === :cholesky_sinh && s.name in free_names, inv_transform.specs)
+    last_grad_u = Ref{Any}(nothing)
 
     function obj_grad(z, p)
         θt_free = _θt_from_z(z)
@@ -5460,6 +5497,7 @@ end
             isfinite(obj) || return (infT, ComponentArray(zeros(T, length(θt_free)), axs_free))
             grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
+        isempty(sinh_specs) || (last_grad_u[] = grad_u)
         finite_seen[] = true
         grad_t_ca = apply_inv_jacobian_T(inv_transform, θt_full, grad_u)
         grad_free = similar(θt_free)
@@ -5849,8 +5887,36 @@ end
         new.final_obj - r.final_obj <= _warm_cold_tol(r.final_obj, dm, gap_noise)
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
-    (; sol, niter, seen, fitted, converged, warm_obj, final_obj, held, reasons) =
-        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable, tie)
+    function sign_check_start(r)
+        isfinite(r.final_obj) || return nothing
+        r.sol.retcode in (SciMLBase.ReturnCode.MaxIters, SciMLBase.ReturnCode.MaxTime) && return nothing
+        obj_cache.has_grad = false
+        isfinite(obj_grad(r.sol.u, nothing)[1]) || return nothing
+        θt = _sinh_sign_start(sinh_specs, r.fitted.transformed, last_grad_u[], 0.01 * _weight_scale(dm), !r.converged)
+        θt === nothing && return nothing
+        z = _z_from_θt(θt)
+        return !use_bounds || all(lb_z .<= z .<= ub_z) ? z : nothing
+    end
+    # Solve again from the changed signs, as long as that lowers the objective.
+    function sign_check_rounds(r)
+        for _ in 1:_SIGN_CHECK_ROUNDS
+            local z = sign_check_start(r)
+            z === nothing && break
+            hessians[] = _NE_HESSIANS
+            recording[] = true
+            best_obj[] = Inf
+            local s, n = solve_from(SciMLBase.remake(prob; u0 = z))
+            local new = _stale_mode_rounds(evaluate, resolve, stale, restore, s, r.niter + n, usable, tie)
+            new.final_obj < r.final_obj && usable(new) || return restore(r, new.niter)
+            local gain = r.final_obj - new.final_obj
+            r = new
+            gain > 0.005 * _weight_scale(dm) || break
+        end
+        return r
+    end
+    fit_end = _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable, tie)
+    isempty(sinh_specs) || ws !== nothing || mb !== nothing || (fit_end = sign_check_rounds(fit_end))
+    (; sol, niter, seen, fitted, converged, warm_obj, final_obj, held, reasons) = fit_end
     _release_logs(held)
     unconverged(r) = (push!(reasons, r); converged = false)
 

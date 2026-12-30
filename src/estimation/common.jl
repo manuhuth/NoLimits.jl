@@ -1032,12 +1032,23 @@ end
 # √(M[i, i] M[j, j]), as rounding to three digits gives: relative to the largest entry, a small
 # variance next to a large one could be wrong by any factor. The term 1e-11 covers the rounding
 # of the transform, which is relative to the largest entry.
-function _check_lie_structure(name::Symbol, layout::LiePSDLayout, M::Matrix{Float64})
-    _validate_block_diagonal(M, layout.blocks, "constants.$(name)")
-    P = _liepsd_inverse_layout(_liepsd_forward_layout(M, layout), layout)
+function _check_covariance_structure(name::Symbol, spec::TransformSpec, M::Matrix{Float64})
+    layout = spec.lie
+    if spec.kind === :lie
+        _validate_block_diagonal(M, layout.blocks, "constants.$(name)")
+        P = _liepsd_inverse_layout(_liepsd_forward_layout(M, layout), layout)
+    else
+        P = _vech_kind_inverse(spec, _vech_kind_forward(spec, M))
+    end
     s = sqrt.(diag(M))
     change, k = findmax(abs.(P .- M) ./ (s .* s' .+ 1.0e-11 * maximum(abs2, s)))
     change <= 5.0e-3 && return nothing
+    spec.kind === :cholesky_sinh && throw(
+        ArgumentError("constants.$(name) has a Cholesky factor with a diagonal entry below the smallest one that sinh_width = $(spec.width) can hold, $(_SINH_FLOOR * spec.width). Use a smaller sinh_width.")
+    )
+    spec.kind === :partial_correlation && throw(
+        ArgumentError("constants.$(name) must have the SDs that `fix_sds` holds at the declared start; with them its entry $(Tuple(k)) would be $(P[k]) instead of $(M[k]).")
+    )
     pinned = [_lie_eig_inverse(v) for (i, v) in zip(layout.fixed_idx, layout.fixed_val) if i <= layout.n]
     throw(
         ArgumentError(
@@ -1050,12 +1061,13 @@ end
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
     spec.kind in (:stickbreak, :stickbreakrows) &&
         return _check_simplex_value(spec, val, "constants.$(name)")
-    if spec.kind in (:cholesky, :expm, :lie)
+    if spec.kind in (:cholesky, :expm, :lie) || spec.kind in _VECH_KINDS
         M = reshape(float.(collect(val)), spec.size)
         (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
             ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
         )
-        spec.lie === nothing || _check_lie_structure(name, spec.lie, Matrix{Float64}(M))
+        spec.lie === nothing && spec.kind !== :cholesky_sinh ||
+            _check_covariance_structure(name, spec, Matrix{Float64}(M))
         return nothing
     end
     if spec.kind === :elementwise && spec.mask !== nothing
@@ -8707,7 +8719,7 @@ end
 # `symmetrize_psd_parameters` return immediately for the (common) no-PSD case
 # instead of running a boxing `getfield(params, name)` loop on every call.
 @generated function _has_psd_params(::NamedTuple{names, T}) where {names, T}
-    return any(p -> p <: RealPSDMatrix || p <: RealLiePSDMatrix, T.parameters) ?
+    return any(p -> p <: _PSDBlock, T.parameters) ?
         :(true) : :(false)
 end
 
@@ -8738,7 +8750,7 @@ end
     ex = Expr(:block)
     for (i, n) in enumerate(names)
         P = T.parameters[i]
-        (P <: RealPSDMatrix || P <: RealLiePSDMatrix) || continue
+        P <: _PSDBlock || continue
         push!(
             ex.args, quote
                 A = getproperty(θ, $(QuoteNode(n)))

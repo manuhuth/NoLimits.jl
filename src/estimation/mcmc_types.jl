@@ -51,14 +51,14 @@ function _warn_if_scaled_params(fe::FixedEffects; method_name::AbstractString = 
         _prior_exceeds_bounds(pr, lo, hi) &&
             @warn "$(method_name) ignores the declared bounds of $(name) (lower = $(lo), upper = $(hi)): sampling uses its prior, whose support extends beyond them. Use a prior restricted to the bounds, e.g. truncated(prior, lower, upper)."
     end
-    # Eigenvalue bounds exist only on the transformed scale, where rotations are unbounded.
+    # Bounds on eigenvalues and SDs exist only on the transformed scale.
     lo_t, hi_t = get_bounds_transformed(fe)
     for spec in specs
         name = spec.name
-        (spec.kind === :lie && haskey(priors, name)) || continue
+        (spec.kind in (:lie, :partial_correlation) && haskey(priors, name)) || continue
         getfield(priors, name) isa Priorless && continue
         (any(isfinite, getproperty(lo_t, name)) || any(isfinite, getproperty(hi_t, name))) &&
-            @warn "$(method_name) ignores eigenvalue_lower and eigenvalue_upper of $(name): sampling uses its prior, so draws and the posterior mean can have eigenvalues outside these bounds. Choose a prior with little mass outside them, or use a method that enforces them, e.g. MAP, Laplace or FOCEI."
+            @warn "$(method_name) ignores $(spec.kind === :lie ? "eigenvalue_lower and eigenvalue_upper" : "sd_lower and sd_upper") of $(name): sampling uses its prior, so draws and the posterior mean can have $(spec.kind === :lie ? "eigenvalues" : "SDs") outside these bounds. Choose a prior with little mass outside them, or use a method that enforces them, e.g. MAP, Laplace or FOCEI."
     end
     return nothing
 end
@@ -423,6 +423,9 @@ function _turing_priors(fe::FixedEffects, free_names)
             return _RestrictedPrior(pr, Dirichlet(ones(length(v))))
         pr isa MatrixDistribution && v isa AbstractVector &&
             return _RestrictedPrior(pr, product_distribution([LogNormal(log(x), 1.0) for x in v]))
+        spec.kind === :partial_correlation && !isempty(spec.lie.fixed_idx) && throw(
+            ArgumentError("MCMC, VI and mcmc_refit do not support the RealSDCorrelationMatrix $(n) with fix_sds: the prior covers all covariance matrices. Use MAP, Laplace or FOCEI.")
+        )
         (spec.kind === :lie && spec.lie !== nothing && pr isa MatrixDistribution) || return pr
         _check_liepsd_rotation_domain(spec.lie, n)
         z0 = collect(Float64, getproperty(θ0_t, n))

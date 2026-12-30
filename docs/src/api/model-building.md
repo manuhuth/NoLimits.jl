@@ -39,6 +39,7 @@ RealVector
 Logit
 RealPSDMatrix
 RealLiePSDMatrix
+RealSDCorrelationMatrix
 RealDiagonalMatrix
 ProbabilityVector
 DiscreteTransitionMatrix
