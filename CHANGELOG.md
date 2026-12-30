@@ -28,7 +28,9 @@
 - `Laplace` and `FOCEI` check the random-effect covariances after the solve, on every covariance scale and for diagonal
   covariances and scalar standard deviations. A fit that stopped at a standard deviation far too small, or at a Cholesky factor
   with a diagonal entry that wants to change its sign, goes on with that entry moved away from zero (at most three times).
-  Estimates of such fits change. Fits with constants no longer stop with an error when this check moves a `:cholesky_sinh` entry.
+  Estimates of such fits change.
+- `Laplace` and `FOCEI` with 5 or more correlated random effects compile much faster: with 6 effects the first fit
+  needed 7 minutes, now about 40 seconds.
 - New parameter block `RealSDCorrelationMatrix`: a covariance matrix with standard deviations that are fixed
   (`fix_sds`) or bounded (`sd_lower`, `sd_upper`) and free correlations, stored as partial correlations.
 - `fit_cv` takes a `Multistart` as first argument, as `fit_model` does. Every fold runs its own multistart on

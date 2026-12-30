@@ -1276,7 +1276,7 @@ _vem_lp_bytes(d, v) = (NoLimits._logpdf_ad(d, v); @allocated NoLimits._logpdf_ad
         @test g ≈ ForwardDiff.gradient(t -> logpdf(MvNormal(zeros(2), Ω(t)), x), t0) rtol = 1.0e-14
         @test g[2] != 0
     end
-    # scalar forward substitution up to 4 dimensions, the vector solve above (#515)
+    # scalar forward substitution up to 4 dimensions, the vector solve above (#515), a loop for Duals
     rng = Xoshiro(515)
     for n in 1:5
         A = randn(rng, n, n)
@@ -1286,6 +1286,11 @@ _vem_lp_bytes(d, v) = (NoLimits._logpdf_ad(d, v); @allocated NoLimits._logpdf_ad
         @test ForwardDiff.gradient(z -> NoLimits._logpdf_ad(d, z), x) ≈
             ForwardDiff.gradient(z -> logpdf(d, z), x) rtol = 1.0e-12
         n <= 4 && @test _vem_lp_bytes(d, view(x, 1:n)) == 0
+        for u in (:U, :L)       # Dual covariance, both storage orders of the factor
+            dt(t) = MvNormal(d.μ, Distributions.PDMats.PDMat(cholesky(Symmetric(A * A' + (0.5 + t) * I, u))))
+            @test ForwardDiff.derivative(t -> NoLimits._logpdf_ad(dt(t), x), 0.0) ≈
+                ForwardDiff.derivative(t -> logpdf(dt(t), x), 0.0) rtol = 1.0e-12
+        end
     end
     @test NoLimits._logpdf_ad(Normal(0.0, 2.0), 0.5) === logpdf(Normal(0.0, 2.0), 0.5)
     @test_throws DimensionMismatch NoLimits._logpdf_ad(MvNormal(zeros(2), [1.0 0.0; 0.0 1.0]), [1.0])
