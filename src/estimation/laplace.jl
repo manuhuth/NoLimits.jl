@@ -5132,38 +5132,172 @@ const _STALE_MODE_RESTARTS = 3
 _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
     isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
 
-# Sign check of the :cholesky_sinh scale. Its floor keeps L[p, p] positive, and L[p, p] < 0 is the same
-# covariance as -L[p, p] with the entries below it negated. So a fit that wants to go through zero stops
-# there, where the slope of the diagonal in its coordinate is 0. For each L[p, p] below 1 % of its SD, the
-# gradient `G` with respect to Σ gives the first-order effect 2 (G L)[p, p] δ + G[p, p] δ² of a change
-# of L[p, p] by δ. Returns the transformed parameters moved to the best such change, or
-# `nothing` where none lowers the objective by more than `tol`. With `stuck`, for a fit that did not
-# converge (mostly at a saddle point), every such L[p, p] moves, by 10 % of its SD where no change helps.
-const _SIGN_CHECK_ROUNDS = 3
-@once function _sinh_sign_start(specs, θt, grad_u, tol, stuck = false)
-    out = nothing
-    for spec in specs
-        n = spec.size[1]
-        L = _sinh_factor(collect(getproperty(θt, spec.name)), n, spec.width)
-        g = getproperty(grad_u, spec.name)
-        G = Matrix((g .+ g') ./ 2)
-        moved = false
-        for p in 1:n
-            sd = norm(view(L, p, 1:p))
-            L[p, p] < 0.01 * sd || continue
-            a = 2 * dot(view(G, p, :), view(L, :, p))
-            δs = (a > 0 ? -1 : 1) .* (0.01, 0.03, 0.1) .* sd .- L[p, p]
-            change, k = findmin(δ -> a * δ + G[p, p] * δ^2, δs)
-            change < -tol || stuck || continue
-            L[p, p] += change < -tol ? δs[k] : last(δs)
-            L[p, p] < 0 && (L[p:n, p] .*= -1)
-            moved = true
-        end
-        moved || continue
-        out === nothing && (out = copy(θt))
-        setproperty!(out, spec.name, _sinh_coords(L, spec.width))
+# Restart check of the random-effect covariances, for every covariance scale. The slope of a log-type
+# coordinate of an SD is proportional to the SD, so a fit with an SD far too small looks converged
+# although a larger one is better. And with Σ = L Lᵀ, L[p, p] < 0 is the same covariance as -L[p, p]
+# with the entries below it negated, so a fit that wants to go through zero stops there. The check works
+# on Σ: the gradient `G` with respect to Σ gives the first-order effect 2 (G L)[p, p] δ + G[p, p] δ²
+# of a change of L[p, p] by δ. If a larger |L[p, p]| lowers the objective, the fit goes on from there.
+const _COV_RESTART_ROUNDS = 3
+const _FULL_COV_KINDS = (:cholesky, :expm, :lie, _VECH_KINDS...)
+
+_entry(x, i) = x isa Number ? x : x[i]
+
+# The covariance of each random effect that is normal on its own or the log scale: the name of a full
+# matrix, or for each dimension of a diagonal one (parameter, index, holds an SD); else `nothing`.
+@once function _cov_targets(dm::DataModel, θu, kinds)
+    re = get_random(get_model(dm))
+    exprs = get_re_dist_exprs(re)
+    return map(get_re_names(re)) do n
+        ex = hasproperty(exprs, n) ? getproperty(exprs, n) : nothing
+        m = _saem_parse_re_gaussian_mapping(ex, Set(keys(kinds)))
+        (m === nothing || m.cov === nothing) && return nothing
+        m.family in (:normal, :lognormal) && return [(m.cov, 1, true)]
+        m.family in (:mvnormal, :mvlognormal) || return nothing
+        m.cov isa Symbol || return [(c, 1, false) for c in m.cov]
+        bare = ex.args[3] isa Symbol
+        kinds[m.cov] in _FULL_COV_KINDS && return bare ? m.cov : nothing
+        # MvNormal(μ, ω) with a vector takes SDs, MvNormal(μ, Diagonal(v)) variances
+        return [(m.cov, i, bare) for i in eachindex(getproperty(θu, m.cov))]
     end
-    return out
+end
+
+function _cov_factor(t::Symbol, θu)
+    Σ = Symmetric(Matrix(getproperty(θu, t)))
+    ch = cholesky(Σ; check = false)
+    issuccess(ch) || (ch = cholesky(Σ + 1.0e-12 * Diagonal(diag(Σ))))   # singular up to rounding
+    return Matrix(ch.L)
+end
+_cov_factor(t, θu) = Matrix(Diagonal([(v = _entry(getproperty(θu, n), i); sd ? v : sqrt(v)) for (n, i, sd) in t]))
+
+# Information about effect p with the other columns of L held fixed: M[p, p] of
+# M = H - H L₀ (I + L₀' H L₀)⁻¹ L₀' H, with L₀ = L without column p and H the information of the data.
+# For Gaussian outcomes with a linear mean the likelihood depends on L[p, p] on the scale 1 / √M[p, p].
+function _col_info(H, L, p)
+    L0 = copy(L)
+    L0[:, p] .= 0
+    HL = H * L0
+    return H[p, p] - dot(HL[p, :], (I + L0' * HL) \ HL[p, :])
+end
+
+# (parameter, p) => the size of L[p, p] that the data can just resolve, 1 / √(mean over the levels of M[p, p]).
+# FOCEI has the curvature of every batch in `hess_cache` from its last gradient.
+@once function _cov_resolution(dm::DataModel, targets, batch_infos, bstars, θu, const_cache, llc, hmode, hess_cache)
+    info = Dict{Tuple{Symbol, Int}, Vector{Float64}}()
+    fim = FisherInformationCurvature(true)
+    curvature(bi, mode) = try
+        ch = _laplace_logdet_negH(
+            dm, batch_infos[bi], θu, bstars[bi], const_cache, llc, nothing, bi;
+            hmode = mode, hess_cache, use_cache = mode === hmode
+        )[3]
+        ch === nothing || ch.info != 0 ? nothing : ch
+    catch err
+        err isa InterruptException && rethrow()
+        nothing   # no Fisher information for an outcome
+    end
+    factors = map(t -> t === nothing ? nothing : _cov_factor(t, θu), targets)
+    for (bi, batch) in enumerate(batch_infos)
+        res = [
+            (targets[ri], factors[ri], rinfo) for (ri, rinfo) in enumerate(get_re_info(batch))
+                if targets[ri] !== nothing && !isempty(rinfo.ranges) && rinfo.chart in (:none, :log)
+        ]
+        isempty(res) && continue
+        ch = @something curvature(bi, fim) curvature(bi, hmode) Some(nothing)
+        ch === nothing && continue
+        C = Matrix(inv(ch))
+        for (t, L, rinfo) in res
+            Pinv = inv(cholesky(Symmetric(L * L')))
+            for r in rinfo.ranges
+                # C[r, r]: the other effects of the batch are integrated out
+                H = inv(Symmetric(C[r, r])) - Pinv
+                for p in axes(L, 1)
+                    v = get!(() -> [0.0, 0.0], info, t isa Symbol ? (t, p) : t[p][1:2])
+                    v .+= (max(_col_info((H + H') / 2, L, p), 0.0), 1.0)
+                end
+            end
+        end
+    end
+    return Dict(k => 1 / sqrt(s / n) for (k, (s, n)) in info)
+end
+
+# The transformed parameters `θt` with every L[p, p] that is far too small moved to the best of a few
+# larger sizes of either sign, or `nothing` where that does not lower the objective by more than `tol`.
+# Far too small is below 1 % of its SD, or below 10 % of the size that the data can resolve.
+# `resolution` is a function: it is called only when the gradient allows a gain. `project` moves
+# transformed parameters into the bounds. With `stuck`, for a fit that did not converge, an entry of a full
+# matrix near zero moves without a gain: next to a singular Σ the errors of the modes dominate `G`.
+@once function _cov_restart(specs, targets, resolution, ft, it, project, θt, θu, grad_u, tol, stuck = false)
+    full = [
+        begin
+                g = getproperty(grad_u, s.name)
+                (s, _cov_factor(s.name, θu), Matrix((g .+ g') ./ 2))
+            end for s in specs if s.kind in _FULL_COV_KINDS
+    ]
+    free = Set(s.name for s in specs)
+    # with respect to the variance; an SD ω has dF/dω = 2ω dF/dω²
+    diagonal = [
+        begin
+                v, g = _entry(getproperty(θu, n), i), _entry(getproperty(grad_u, n), i)
+                sd ? (n, i, true, v, g / 2v) : (n, i, false, sqrt(v), g)
+            end for (n, i, sd) in unique(Iterators.flatten(Iterators.filter(t -> t isa Vector, targets))) if n in free
+    ]
+    # the lowest value of a δ + g δ² over all δ
+    can_gain(a, g) = g < 0 || a^2 > 4 * g * tol
+    slope(G, L, p) = 2 * dot(view(G, p, :), view(L, :, p))
+    kick(L, p) = stuck && L[p, p] < 0.01 * norm(view(L, p, 1:p))
+    any(((_, L, G),) -> any(p -> can_gain(slope(G, L, p), G[p, p]) || kick(L, p), axes(L, 1)), full) ||
+        any(((_, _, _, ω, g),) -> can_gain(2 * g * ω, g), diagonal) || return nothing
+    res = resolution()
+    # the best change of an entry `l` in a row with SD `sd`, and its effect
+    function best(l, sd, r, a, g)
+        sizes = Float64[]
+        l < 0.01 * sd && append!(sizes, (0.01, 0.03, 0.1) .* sd)
+        isfinite(r) && l < 0.1 * r && push!(sizes, 0.1 * r)
+        isempty(sizes) && return 0.0, 0.0
+        δs = (a > 0 ? -1 : 1) .* sizes .- l
+        effect, k = findmin(δ -> a * δ + g * δ^2, δs)
+        return δs[k], effect
+    end
+    θnew = copy(θu)
+    changed = Set{Symbol}()
+    kicked = false
+    for (s, L, G) in full
+        for p in axes(L, 1)
+            sd = norm(view(L, p, 1:p))
+            a = slope(G, L, p)
+            δ, effect = best(L[p, p], sd, get(res, (s.name, p), Inf), a, G[p, p])
+            if !(effect < -tol)
+                kick(L, p) || continue
+                δ = (a > 0 ? -1 : 1) * 0.1 * sd - L[p, p]
+                kicked = true
+            end
+            L[p, p] += δ
+            L[p, p] < 0 && (L[p:end, p] .*= -1)
+            push!(changed, s.name)
+        end
+        s.name in changed && setproperty!(θnew, s.name, L * L')
+    end
+    for (n, i, sd, ω, g) in diagonal
+        δ, effect = best(ω, ω, get(res, (n, i), Inf), 2 * g * ω, g)
+        effect < -tol || continue
+        v = sd ? abs(ω + δ) : (ω + δ)^2
+        x = getproperty(θnew, n)
+        x isa Number ? setproperty!(θnew, n, v) : (x[i] = v)
+        push!(changed, n)
+    end
+    isempty(changed) && return nothing
+    moved = ft(θnew)
+    out = copy(θt)
+    foreach(n -> setproperty!(out, n, getproperty(moved, n)), changed)
+    out = project(out)
+    # Bounds, blocks, and fixed SDs or eigenvalues can undo a move: the effect at the point that is left
+    θout = it(out)
+    total = sum((dot(G, getproperty(θout, s.name) - getproperty(θu, s.name)) for (s, _, G) in full); init = 0.0)
+    for (n, i, sd, ω, g) in diagonal
+        v = _entry(getproperty(θout, n), i)
+        total += g * ((sd ? v^2 : v) - ω^2)
+    end
+    return total < -tol || kicked ? out : nothing
 end
 
 # The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
@@ -5452,8 +5586,7 @@ end
     # the first such request on: NLopt marks gradient methods as second-order too.
     second_order = SciMLBase.requireshessian(method.optimizer)
     keep_hess = Ref(false)
-    # for the sign check after the solve
-    sinh_specs = filter(s -> s.kind === :cholesky_sinh && s.name in free_names, inv_transform.specs)
+    # for the restart check after the solve: the last gradient on the natural scale and its point
     last_grad_u = Ref{Any}(nothing)
 
     function obj_grad(z, p)
@@ -5497,7 +5630,7 @@ end
             isfinite(obj) || return (infT, ComponentArray(zeros(T, length(θt_free)), axs_free))
             grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
-        isempty(sinh_specs) || (last_grad_u[] = grad_u)
+        last_grad_u[] = (θt_free, grad_u)
         finite_seen[] = true
         grad_t_ca = apply_inv_jacobian_T(inv_transform, θt_full, grad_u)
         grad_free = similar(θt_free)
@@ -5887,35 +6020,70 @@ end
         new.final_obj - r.final_obj <= _warm_cold_tol(r.final_obj, dm, gap_noise)
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
-    function sign_check_start(r)
+    cov_specs = filter(s -> s.name in free_names, inv_transform.specs)
+    cov_targets = Ref{Any}(nothing)
+    function cov_restart_start(r)
         isfinite(r.final_obj) || return nothing
         r.sol.retcode in (SciMLBase.ReturnCode.MaxIters, SciMLBase.ReturnCode.MaxTime) && return nothing
-        obj_cache.has_grad = false
-        isfinite(obj_grad(r.sol.u, nothing)[1]) || return nothing
-        θt = _sinh_sign_start(sinh_specs, r.fitted.transformed, last_grad_u[], 0.01 * _weight_scale(dm), !r.converged)
-        θt === nothing && return nothing
-        z = _z_from_θt(θt)
-        return !use_bounds || all(lb_z .<= z .<= ub_z) ? z : nothing
+        θt, θu = r.fitted.transformed, r.fitted.untransformed
+        cov_targets[] === nothing &&
+            (cov_targets[] = _cov_targets(dm, θu, Dict(s.name => s.kind for s in inv_transform.specs)))
+        any(s -> s.kind in _FULL_COV_KINDS, cov_specs) || any(t -> t isa Vector, cov_targets[]) || return nothing
+        # the check of convergence has mostly left the gradient at the estimate
+        θt_free = _θt_from_z(r.sol.u)
+        if last_grad_u[] === nothing || last_grad_u[][1] != θt_free
+            obj_cache.has_grad = false
+            isfinite(obj_grad(r.sol.u, nothing)[1]) || return nothing
+        end
+        function project(θ)
+            use_bounds || return θ
+            out = copy(θ)
+            free = copy(θt_free)
+            foreach(n -> setproperty!(free, n, getproperty(θ, n)), free_names)
+            free .= _clamp_inside.(free, lb, ub)
+            foreach(n -> setproperty!(out, n, getproperty(free, n)), free_names)
+            return out
+        end
+        resolution() = _cov_resolution(
+            dm, cov_targets[], batch_infos, ebe_cache.bstar_cache.b_star, θu, const_cache,
+            ll_cache isa AbstractVector ? first(ll_cache) : ll_cache, hmode, ebe_cache.hess_cache
+        )
+        θnew = try
+            _cov_restart(
+                cov_specs, cov_targets[], resolution, layout.transform, inv_transform, project, θt, θu,
+                last_grad_u[][2], 0.01 * _weight_scale(dm), !r.converged
+            )
+        catch err
+            _is_numeric_error(err) || rethrow()
+            nothing   # a covariance without a Cholesky factor: the fit stays as it is
+        end
+        θnew === nothing && return nothing
+        foreach(n -> setproperty!(θt_free, n, getproperty(θnew, n)), free_names)
+        return _z_from_θt(θt_free)
     end
-    # Solve again from the changed signs, as long as that lowers the objective.
-    function sign_check_rounds(r)
-        for _ in 1:_SIGN_CHECK_ROUNDS
-            local z = sign_check_start(r)
+    # Solve again from the moved covariances, as long as that lowers the objective.
+    function cov_restart_rounds(r)
+        for _ in 1:_COV_RESTART_ROUNDS
+            local modes = copy.(ebe_cache.bstar_cache.b_star)   # of `r`, for a restart that is dropped
+            local z = cov_restart_start(r)
             z === nothing && break
             hessians[] = _NE_HESSIANS
             recording[] = true
             best_obj[] = Inf
             local s, n = solve_from(SciMLBase.remake(prob; u0 = z))
             local new = _stale_mode_rounds(evaluate, resolve, stale, restore, s, r.niter + n, usable, tie)
-            new.final_obj < r.final_obj && usable(new) || return restore(r, new.niter)
+            # an equal objective can belong to an SD that ran away in a flat direction
             local gain = r.final_obj - new.final_obj
+            local clear = gain > 0.005 * _weight_scale(dm)
+            (clear || (gain > 0 && new.converged && !r.converged)) && usable(new) ||
+                return restore(merge(r, (; accepted = modes)), new.niter)
             r = new
-            gain > 0.005 * _weight_scale(dm) || break
+            clear || break
         end
         return r
     end
     fit_end = _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable, tie)
-    isempty(sinh_specs) || ws !== nothing || mb !== nothing || (fit_end = sign_check_rounds(fit_end))
+    ws !== nothing || mb !== nothing || (fit_end = cov_restart_rounds(fit_end))
     (; sol, niter, seen, fitted, converged, warm_obj, final_obj, held, reasons) = fit_end
     _release_logs(held)
     unconverged(r) = (push!(reasons, r); converged = false)

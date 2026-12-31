@@ -1890,13 +1890,12 @@ end
     @test NL._postfit_descent_problem(fv, gv, [0.0, 0.0], nothing, nothing; along_gradient = true) isa String
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = fv, g = gv, z = [0.0, 0.0], stalled = true) === false
 
-    # An RE scale started near 0 stays there (pooled stationary point).
+    # An RE scale started near 0, a pooled stationary point, leaves it through the restart check.
     r_ok = fit_model(dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 0.1))
     @test NL.get_converged(r_ok)
-    r_stuck = @test_logs (:warn, r"random-effect scale ω") match_mode = :any fit_model(
-        dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 1.0e-6)
-    )
-    @test NL.get_converged(r_stuck) === false
+    r_small = fit_model(dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 1.0e-6))
+    @test NL.get_converged(r_small)
+    @test NL.get_objective(r_small) ≈ NL.get_objective(r_ok) atol = 1.0e-3
     # A scale that moved, or a large structural parameter, is not flagged.
     @test isempty(
         NL._postfit_param_problems(

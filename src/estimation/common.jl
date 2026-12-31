@@ -8310,9 +8310,20 @@ function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::Abstra
     return Distributions.mvnormal_c0(d) - q / 2
 end
 function _mvn_whitened_sq(C::Cholesky, x, μ)
-    L = Distributions.PDMats.chol_lower(C)
     r = x .- μ
-    z = ldiv!(similar(r, promote_type(eltype(L), eltype(r))), L, r)
+    T = promote_type(eltype(C.factors), eltype(r))
+    z = similar(r, T)
+    T <: LinearAlgebra.BlasFloat && return sum(abs2, ldiv!(z, Distributions.PDMats.chol_lower(C), r))
+    # Duals: from 5 dimensions on the generic `ldiv!` took minutes to compile for nested Duals. The partial
+    # sum stays in `z`: as a local variable it still took over a minute.
+    F, up = C.factors, C.uplo === 'U'
+    copyto!(z, r)
+    @inbounds for i in eachindex(z)
+        for j in 1:(i - 1)
+            z[i] -= (up ? F[j, i] : F[i, j]) * z[j]
+        end
+        z[i] /= F[i, i]
+    end
     return sum(abs2, z)
 end
 # ‖L \ (x - μ)‖² with L the lower Cholesky factor, unrolled in the order of the triangular
