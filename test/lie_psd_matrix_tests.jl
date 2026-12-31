@@ -1014,36 +1014,83 @@ end
     @test_throws r"sinh_width" NoLimits._validate_constant_domain(:S, specs[:S], Matrix(Diagonal([1.0, 1.0, 1.0, 1.0e-12])))
 end
 
-@testset "Sign check of the :cholesky_sinh scale" begin
+@testset "Restart check of the covariance scales" begin
     fe = @fixedEffects begin
         Ω = RealPSDMatrix(Matrix(1.0I, 3, 3); scale = :cholesky_sinh)
+        C = RealPSDMatrix(Matrix(1.0I, 3, 3))
+        E = RealPSDMatrix(Matrix(1.0I, 3, 3); scale = :expm)
+        P = RealSDCorrelationMatrix(Matrix(1.0I, 3, 3))
+        R = RealLiePSDMatrix(Matrix(1.0I, 3, 3))
+        d = RealDiagonalMatrix([1.0, 1.0])
+        ω = RealNumber(1.0, scale = :log)
     end
-    spec = NoLimits._spec_map(fe)[:Ω]
-    it = NoLimits.get_inverse_transform(fe)
-    θ0t = NoLimits.get_θ0_transformed(fe)
+    ft, it = NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    θ1 = NoLimits.get_θ0_untransformed(fe)
+    targets = [[(:d, 1, false), (:d, 2, false)], [(:ω, 1, true)], nothing]
+    none() = Dict{Tuple{Symbol, Int}, Float64}()
+    function restart(θu, g; names = keys(θu), res = none, project = identity, tol = 1.0e-6, stuck = false)
+        specs = filter(s -> s.name in names, it.specs)
+        return NoLimits._cov_restart(specs, targets, res, ft, it, project, ft(θu), θu, g, tol, stuck)
+    end
     # The best factor has L[2, 2] < 0 for the given entries below it.
     Ltrue = [1.0 0 0; 0.3 -0.2 0; 0.2 0.5 0.7]
     target = Ltrue * Ltrue'
     Q = Ω -> sum(abs2, Ω - target)
-    stopped = copy(θ0t)   # the same factor, stopped at the floor
-    stopped.Ω .= NoLimits._sinh_coords([1.0 0 0; 0.3 1.0e-4 0; 0.2 0.5 0.7], 0.1)
-    grad(θt) = ComponentArray(; Ω = 2 .* (Matrix(it(θt).Ω) - target))
-    @test iszero(apply_inv_jacobian_T(it, stopped, grad(stopped)).Ω[4])   # no slope in the coordinate of L[2, 2]
-    moved = NoLimits._sinh_sign_start([spec], stopped, grad(stopped), 1.0e-6)
-    @test Q(it(moved).Ω) < Q(it(stopped).Ω)
-    @test moved.Ω[5] ≈ -0.5   # the entry below is flipped
+    Ls = [1.0 0 0; 0.3 1.0e-4 0; 0.2 0.5 0.7]
+    for n in (:Ω, :C, :E, :P, :R)
+        stopped, g = copy(θ1), zero(θ1)
+        setproperty!(stopped, n, Ls * Ls')
+        Σ = getproperty(stopped, n)
+        setproperty!(g, n, 2 .* (Σ - target))
+        Σnew = getproperty(it(restart(stopped, g; names = (n,))), n)
+        @test Q(Σnew) < Q(Σ)
+        @test cholesky(Symmetric(Matrix(Σnew))).L[3, 2] ≈ -0.5   # the entry below is flipped
+        # nothing to gain: a zero gradient
+        @test restart(stopped, zero(g); names = (n,)) === nothing
+        # a fit that did not converge moves an entry near zero anyway, and only that one
+        kicked = restart(stopped, zero(g); names = (n,), stuck = true)
+        @test getproperty(it(kicked), n) ≈ (L = [1.0 0 0; 0.3 0.1 * hypot(0.3, 1.0e-4) 0; 0.2 0.5 0.7]; L * L') rtol = 1.0e-6
+    end
     # effect 2 (G L)[p, p] δ + G[p, p] δ² of a change of L[p, p] by δ, exact for a linear function of Σ
     G = [0.4 -0.2 0.1; -0.2 0.3 0.6; 0.1 0.6 -0.5]
     L, δ = [1.0 0 0; 0.3 0.1 0; 0.2 0.5 0.7], -0.25
     Lδ = L + δ * [0 0 0; 0 1 0; 0 0 0]
     @test dot(G, Lδ * Lδ' - L * L') ≈ 2 * (G * L)[2, 2] * δ + G[2, 2] * δ^2 rtol = 1.0e-12
-    # nothing to gain: a zero gradient, or no entry near zero
-    @test NoLimits._sinh_sign_start([spec], stopped, ComponentArray(; Ω = zeros(3, 3)), 1.0e-6) === nothing
-    @test NoLimits._sinh_sign_start([spec], θ0t, grad(θ0t), 1.0e-6) === nothing
-    # a fit that did not converge moves the entry near zero anyway, and only that one
-    kicked = NoLimits._sinh_sign_start([spec], stopped, ComponentArray(; Ω = zeros(3, 3)), 1.0e-6, true)
-    @test NoLimits._sinh_factor(kicked.Ω, 3, 0.1) ≈ [1.0 0 0; 0.3 0.1 * hypot(0.3, 1.0e-4) 0; 0.2 0.5 0.7]
-    @test NoLimits._sinh_sign_start([spec], θ0t, grad(θ0t), 1.0e-6, true) === nothing
+
+    # SDs far below the size that the data resolve go to 10 % of it, where the gradient shows a gain
+    small, g = copy(θ1), zero(θ1)
+    small.C .*= 1.0e-8
+    small.d .= [1.0e-8, 1.0]
+    small.ω = 1.0e-4
+    g.C .= -1.0e3 .* Matrix(1.0I, 3, 3)
+    g.d .= -1.0e3
+    g.ω = -1.0e3 * 2 * small.ω      # dF/dω = 2ω dF/dω²
+    res() = merge(Dict((:C, p) => 0.5 for p in 1:3), Dict((:d, 1) => 0.5, (:d, 2) => 0.5, (:ω, 1) => 0.5))
+    θnew = it(restart(small, g; res))
+    @test θnew.C ≈ 0.05^2 * I rtol = 1.0e-10
+    @test θnew.d ≈ [0.05^2, 1.0] rtol = 1.0e-10
+    @test θnew.ω ≈ 0.05 rtol = 1.0e-10
+    @test restart(small, -1 .* g; res) === nothing                                  # the gradient points to zero
+    @test restart(small, zero(g); res = () -> error("not needed")) === nothing      # no curvature without a possible gain
+    @test restart(small, g; res, project = _ -> ft(small)) === nothing              # the bounds undo the move
+
+    # the information about one column of L
+    rng = Xoshiro(3)
+    for (m, q) in ((7, 3), (2, 3))   # with fewer observations than effects H is singular
+        J, L, R = randn(rng, m, q), Matrix(cholesky(_rand_spd(q, rng)).L), Diagonal(0.1 .+ rand(rng, m))
+        H = J' * (R \ J)
+        for p in 1:q
+            L0 = copy(L)
+            L0[:, p] .= 0
+            V0 = J * L0 * L0' * J' + R
+            M = J' * (V0 \ J)
+            @test NoLimits._col_info(H, L, p) ≈ M[p, p] rtol = 1.0e-9
+            # the likelihood depends on L[p, p] on the scale 1 / √M[p, p]
+            Lδ = copy(L0)
+            Lδ[p, p] = 1 / sqrt(M[p, p])
+            @test logdet(J * Lδ * Lδ' * J' + R) - logdet(V0) ≈ log(2) rtol = 1.0e-8
+        end
+    end
 end
 
 @testset "cholesky_sinh and partial_correlation as random-effect covariance" begin
@@ -1083,6 +1130,45 @@ end
             y ~ Normal(a + η[1] + (b + η[2]) * t, σ)
         end
     end
+    lie_model(Ω0) = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealLiePSDMatrix(Ω0)
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a + η[1] + (b + η[2]) * t, σ)
+        end
+    end
+    # a scalar SD, a variance and a vector of SDs; the data have no variation in the last effect
+    diag_model(s) = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            ω = RealNumber(s, scale = :log)
+            v = RealDiagonalMatrix([s^2])
+            w = RealVector([s], scale = [:log])
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+            κ = RandomEffect(MvNormal([b], Diagonal(v)); column = :ID)
+            ζ = RandomEffect(MvNormal([0.0], w); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(η + κ[1] * t + ζ[1] * t^2, σ)
+        end
+    end
     rng = Xoshiro(1)
     C = cholesky([1.0 0.8; 0.8 1.0]).L
     df = DataFrame(ID = Int[], t = Float64[], y = Float64[])
@@ -1105,6 +1191,25 @@ end
         @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ref) atol = 1.0e-4
         @test Ωhat(res) ≈ Ωhat(ref) rtol = 1.0e-2
     end
+
+    # from SDs far too small every scale reaches the optimum, also with a constant next to it
+    tiny = 1.0e-8 .* [0.3 0.0; 0.0 0.3]
+    models = (psd_model(tiny, :cholesky), psd_model(tiny, :expm), lie_model(tiny), sd_model(tiny, Int[], Inf))
+    for m in models, method in (NoLimits.FOCEI(), NoLimits.Laplace())
+        res = fit(m, method)
+        @test NoLimits.get_converged(res)
+        @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+    end
+    σ̂ = NoLimits.get_params(ref; scale = :untransformed).σ
+    res = fit_model(data(models[1]), NoLimits.FOCEI(); constants = (; σ = σ̂), rng = Xoshiro(1))
+    @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+    # diagonal covariances
+    dmd = data(diag_model(0.5))
+    kinds = Dict(:ω => :log, :v => :log, :w => :log, :a => :identity, :b => :identity, :σ => :log)
+    targets = NoLimits._cov_targets(dmd, NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dmd))), kinds)
+    @test collect(targets) == [[(:ω, 1, true)], [(:v, 1, false)], [(:w, 1, true)]]
+    best = NoLimits.get_objective(fit(diag_model(0.5)))
+    @test NoLimits.get_objective(fit(diag_model(5.0e-4))) ≈ best atol = 1.0e-2
 
     # SDs fixed at the free estimate do not change the optimum
     v = diag(Ωhat(ref))

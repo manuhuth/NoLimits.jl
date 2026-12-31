@@ -24,8 +24,11 @@
 
 - New scale `RealPSDMatrix(...; scale = :cholesky_sinh)`: a Cholesky factor whose diagonal is close to linear in its
   coordinate below `sinh_width` (default 0.1) and logarithmic above it, so a vanishing standard deviation is reached in few
-  steps. `Laplace` and `FOCEI` check after the solve whether a diagonal entry near zero wants to change its sign, or
-  whether the fit stopped there without convergence, and then continue with that entry moved away from zero. The default scale stays `:cholesky`.
+  steps. The default scale stays `:cholesky`.
+- `Laplace` and `FOCEI` check the random-effect covariances after the solve, on every covariance scale and for diagonal
+  covariances and scalar standard deviations. A fit that stopped at a standard deviation far too small, or at a Cholesky factor
+  with a diagonal entry that wants to change its sign, goes on with that entry moved away from zero (at most three times).
+  Estimates of such fits change. Fits with constants no longer stop with an error when this check moves a `:cholesky_sinh` entry.
 - New parameter block `RealSDCorrelationMatrix`: a covariance matrix with standard deviations that are fixed
   (`fix_sds`) or bounded (`sd_lower`, `sd_upper`) and free correlations, stored as partial correlations.
 - `fit_cv` takes a `Multistart` as first argument, as `fit_model` does. Every fold runs its own multistart on
