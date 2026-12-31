@@ -6072,10 +6072,13 @@ end
             best_obj[] = Inf
             local s, n = solve_from(SciMLBase.remake(prob; u0 = z))
             local new = _stale_mode_rounds(evaluate, resolve, stale, restore, s, r.niter + n, usable, tie)
-            new.final_obj < r.final_obj && usable(new) || return restore(merge(r, (; accepted = modes)), new.niter)
+            # an equal objective can belong to an SD that ran away in a flat direction
             local gain = r.final_obj - new.final_obj
+            local clear = gain > 0.005 * _weight_scale(dm)
+            (clear || (gain > 0 && new.converged && !r.converged)) && usable(new) ||
+                return restore(merge(r, (; accepted = modes)), new.niter)
             r = new
-            gain > 0.005 * _weight_scale(dm) || break
+            clear || break
         end
         return r
     end
