@@ -6064,6 +6064,7 @@ end
     # Solve again from the moved covariances, as long as that lowers the objective.
     function cov_restart_rounds(r)
         for _ in 1:_COV_RESTART_ROUNDS
+            local modes = copy.(ebe_cache.bstar_cache.b_star)   # of `r`, for a restart that is dropped
             local z = cov_restart_start(r)
             z === nothing && break
             hessians[] = _NE_HESSIANS
@@ -6071,7 +6072,7 @@ end
             best_obj[] = Inf
             local s, n = solve_from(SciMLBase.remake(prob; u0 = z))
             local new = _stale_mode_rounds(evaluate, resolve, stale, restore, s, r.niter + n, usable, tie)
-            new.final_obj < r.final_obj && usable(new) || return restore(r, new.niter)
+            new.final_obj < r.final_obj && usable(new) || return restore(merge(r, (; accepted = modes)), new.niter)
             local gain = r.final_obj - new.final_obj
             r = new
             gain > 0.005 * _weight_scale(dm) || break
